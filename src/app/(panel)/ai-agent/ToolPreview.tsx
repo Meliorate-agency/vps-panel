@@ -60,7 +60,7 @@ function ToolBlock({ tool }: { tool: PreviewTool }) {
       <div className={local.toolHead}>
         <span className={local.toolName}>{tool.name}</span>
         <span className={local.summaryCount} title={tool.readOnly ? "Read-only tokens can call this" : "Needs a full-access token"}>
-          {tool.readOnly ? "read-only OK" : "full access"}
+          {tool.readOnly ? "read-only OK" : tool.annotations?.destructiveHint ? "full access, destructive" : "full access"}
         </span>
       </div>
       <div className={local.toolDesc}>{tool.description}</div>

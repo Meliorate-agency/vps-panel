@@ -61,6 +61,51 @@ const READ_ONLY_TOOLS = new Set([
   "tasks.list",
   "privacy.status",
   "ipv6.status",
+  "dns.ns_pair",
+  "dns.public_check",
+]);
+
+const DESTRUCTIVE_TOOLS = new Set([
+  "apps.stop",
+  "apps.update",
+  "apps.patch_env",
+  "apps.save_env_file",
+  "apps.set_domain",
+  "dns.update_record",
+  "domains.set_ipv6",
+  "firewall.deny",
+  "ipv6.set",
+  "mail.update_mailbox",
+  "privacy.set",
+  "privacy.subject_erase",
+  "sites.update",
+]);
+
+const IDEMPOTENT_TOOLS = new Set([
+  "apps.start",
+  "apps.stop",
+  "apps.set_domain",
+  "dns.create_zone",
+  "domains.set_ipv6",
+  "firewall.allow",
+  "firewall.unban",
+  "ipv6.set",
+  "mail.ensure_ssl",
+  "mail.set_default_ip_protocol",
+  "mail.set_domain_ip_preference",
+  "privacy.set",
+  "ssl.renew",
+]);
+
+const OPEN_WORLD_TOOLS = new Set([
+  "apps.create",
+  "apps.git_status",
+  "apps.update",
+  "dns.public_check",
+  "domains.ipv6",
+  "mail.domain_dns_check",
+  "mail.ip_check",
+  "ssl.renew",
 ]);
 
 /**
@@ -99,6 +144,31 @@ for (const t of ALL) {
 for (const t of ALL) t.readOnly = READ_ONLY_TOOLS.has(t.name);
 for (const name of READ_ONLY_TOOLS) {
   if (!seen.has(name)) throw new Error(`MCP tool registry: READ_ONLY_TOOLS names unknown tool "${name}"`);
+}
+
+const WRITE_HINT_SETS: [string, Set<string>][] = [
+  ["DESTRUCTIVE_TOOLS", DESTRUCTIVE_TOOLS],
+  ["IDEMPOTENT_TOOLS", IDEMPOTENT_TOOLS],
+];
+for (const [label, set] of [...WRITE_HINT_SETS, ["OPEN_WORLD_TOOLS", OPEN_WORLD_TOOLS] as [string, Set<string>]]) {
+  for (const name of set) {
+    if (!seen.has(name)) throw new Error(`MCP tool registry: ${label} names unknown tool "${name}"`);
+  }
+}
+for (const [label, set] of WRITE_HINT_SETS) {
+  for (const name of set) {
+    if (READ_ONLY_TOOLS.has(name)) throw new Error(`MCP tool registry: ${label} names read-only tool "${name}"`);
+  }
+}
+
+for (const t of ALL) {
+  const ro = READ_ONLY_TOOLS.has(t.name);
+  t.annotations = {
+    readOnlyHint: ro,
+    destructiveHint: !ro && DESTRUCTIVE_TOOLS.has(t.name),
+    idempotentHint: ro || IDEMPOTENT_TOOLS.has(t.name),
+    openWorldHint: OPEN_WORLD_TOOLS.has(t.name),
+  };
 }
 
 const BY_NAME = new Map<string, Tool>(ALL.map((t) => [t.name, t]));

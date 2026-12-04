@@ -149,6 +149,7 @@ function serializeToolsForList(scope: McpScope) {
     name: t.name,
     description: t.description,
     inputSchema: stripInternalFields(t.inputSchema),
+    annotations: t.annotations,
   }));
 }
 

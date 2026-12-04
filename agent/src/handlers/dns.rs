@@ -3,7 +3,7 @@ use crate::exec;
 use crate::ipc::OkResponse;
 use crate::state::AppState;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Json,
 };
 use mysql_async::prelude::*;
@@ -143,14 +143,14 @@ pub(crate) fn resolve_ns_pair(panel_db: &crate::db::PanelDb) -> Option<(String, 
 
 /// Returns the NS pair to use for a given zone — the configured shared pair
 /// if set, otherwise the per-zone default.
-fn ns_pair_for(zone: &str, panel_db: &crate::db::PanelDb) -> (String, String) {
+pub(crate) fn ns_pair_for(zone: &str, panel_db: &crate::db::PanelDb) -> (String, String) {
     resolve_ns_pair(panel_db).unwrap_or_else(|| (format!("ns1.{zone}"), format!("ns2.{zone}")))
 }
 
 /// True if the NS hostname lives inside this zone (and therefore needs an
 /// in-zone A record). False for an external NS host like
 /// `ns1.example.net` when reconciling `example.com`.
-fn ns_in_zone(ns_host: &str, zone: &str) -> bool {
+pub(crate) fn ns_in_zone(ns_host: &str, zone: &str) -> bool {
     ns_host == zone || ns_host.ends_with(&format!(".{zone}"))
 }
 
@@ -266,6 +266,202 @@ pub(crate) async fn zone_ns(state: &AppState, zone: &str) -> Option<Vec<String>>
             .map(|c| c.trim_end_matches('.').to_lowercase())
             .collect(),
     )
+}
+
+#[derive(Deserialize)]
+pub struct NsPairQuery {
+    #[serde(default)]
+    pub zone: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct NsPairView {
+    pub mode: &'static str,
+    pub ns1: Option<String>,
+    pub ns2: Option<String>,
+    pub server_ipv4: Option<String>,
+    pub server_ipv6: Option<String>,
+    pub zone: Option<ZoneNsView>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct ZoneNsView {
+    pub name: String,
+    pub hosted_here: bool,
+    pub served_ns: Vec<String>,
+    pub ipv6: bool,
+    pub glue: Vec<GlueHost>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct GlueHost {
+    pub host: String,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ZoneNsFacts {
+    pub name: String,
+    pub served_ns: Option<Vec<String>>,
+    pub ipv6: bool,
+}
+
+pub(crate) fn normalize_zone(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_lowercase()
+}
+
+pub async fn ns_pair(
+    State(state): State<AppState>,
+    Query(q): Query<NsPairQuery>,
+) -> AgentResult<Json<NsPairView>> {
+    let zone = match q.zone.as_deref().map(normalize_zone) {
+        Some(z) if z.is_empty() => None,
+        Some(z) if !is_valid_zone(&z) => {
+            return Err(AgentError::Invalid("invalid zone name".into()));
+        }
+        other => other,
+    };
+    let shared = resolve_ns_pair(&state.panel_db);
+    let (v4, v6) = tokio::join!(
+        crate::server_ip::resolve_ipv4(None, &state.config.panel_host),
+        crate::server_ip::server_ipv6(&state.panel_db, &state.config.panel_host),
+    );
+    let facts = match zone {
+        Some(name) => Some(zone_ns_facts(&state, name, v6.is_some()).await),
+        None => None,
+    };
+    Ok(Json(ns_pair_view(shared, facts, v4, v6)))
+}
+
+async fn zone_ns_facts(state: &AppState, name: String, server_has_v6: bool) -> ZoneNsFacts {
+    let served_ns = zone_ns(state, &name).await;
+    let ipv6 = match served_ns {
+        Some(_) => hosted_zone_ipv6(state, &name).await.unwrap_or(false),
+        None => server_has_v6 && crate::server_ip::ipv6_new_domains(&state.panel_db),
+    };
+    ZoneNsFacts {
+        name,
+        served_ns,
+        ipv6,
+    }
+}
+
+async fn hosted_zone_ipv6(state: &AppState, zone: &str) -> AgentResult<bool> {
+    let own_v6 = own_ipv6s_quick(&state.panel_db).await;
+    let mut conn = pdns_conn(state).await?;
+    let id = domain_id_of(&mut conn, zone).await?;
+    Ok(zone_ipv6_on(&mut conn, id, zone, &own_v6).await?.0)
+}
+
+pub(crate) fn ns_pair_view(
+    shared: Option<(String, String)>,
+    zone: Option<ZoneNsFacts>,
+    v4: Option<String>,
+    v6: Option<String>,
+) -> NsPairView {
+    let mode = if shared.is_some() { "shared" } else { "per_zone" };
+    let mut notes: Vec<String> = Vec::new();
+    let pair = match (&shared, &zone) {
+        (Some(p), _) => Some(p.clone()),
+        (None, Some(z)) => Some((format!("ns1.{}", z.name), format!("ns2.{}", z.name))),
+        (None, None) => None,
+    };
+    if let Some((ns1, ns2)) = &shared {
+        notes.push(format!(
+            "Every zone uses {ns1} and {ns2}. Their own domain needs the child name servers, once."
+        ));
+    } else if zone.is_none() {
+        notes.push(
+            "Each zone uses ns1 and ns2 under its own name. Ask about one zone to see the names to register for it."
+                .to_string(),
+        );
+    }
+    let zone_view = zone.map(|z| {
+        let pair = pair.clone().unwrap_or_default();
+        let glue: Vec<GlueHost> = in_zone_ns(&z.name, &pair)
+            .into_iter()
+            .map(|host| GlueHost {
+                host,
+                ipv4: v4.clone(),
+                ipv6: if z.ipv6 { v6.clone() } else { None },
+            })
+            .collect();
+        zone_notes(&z, &pair, &glue, v4.as_deref(), &mut notes);
+        ZoneNsView {
+            hosted_here: z.served_ns.is_some(),
+            served_ns: z.served_ns.clone().unwrap_or_default(),
+            ipv6: z.ipv6,
+            glue,
+            name: z.name,
+        }
+    });
+    notes.push("Both names are this one server; there is no second name server.".to_string());
+    let (ns1, ns2) = match pair {
+        Some((a, b)) => (Some(a), Some(b)),
+        None => (None, None),
+    };
+    NsPairView {
+        mode,
+        ns1,
+        ns2,
+        server_ipv4: v4,
+        server_ipv6: v6,
+        zone: zone_view,
+        notes,
+    }
+}
+
+fn zone_notes(
+    z: &ZoneNsFacts,
+    pair: &(String, String),
+    glue: &[GlueHost],
+    v4: Option<&str>,
+    notes: &mut Vec<String>,
+) {
+    let name = &z.name;
+    match &z.served_ns {
+        None => notes.push(format!(
+            "{name} is not hosted on this server yet. Add it on the Domains page before switching its name servers."
+        )),
+        Some(served) => {
+            let mut have: Vec<&str> = served.iter().map(String::as_str).collect();
+            let mut want = vec![pair.0.as_str(), pair.1.as_str()];
+            have.sort_unstable();
+            want.sort_unstable();
+            if have != want {
+                let shown = if served.is_empty() {
+                    "no name servers".to_string()
+                } else {
+                    served.join(" and ")
+                };
+                notes.push(format!(
+                    "This server serves {shown} for {name}, not {} and {}. Reconcile the zone on the Domains page.",
+                    pair.0, pair.1
+                ));
+            }
+        }
+    }
+    if glue.is_empty() {
+        return;
+    }
+    let hosts: Vec<&str> = glue.iter().map(|g| g.host.as_str()).collect();
+    let hosts = hosts.join(" and ");
+    match v4 {
+        Some(ip) => {
+            let both = if glue.len() > 1 { "both pointing" } else { "pointing" };
+            notes.push(format!(
+                "Register {hosts} as child name servers at the registrar, {both} at {ip}, before switching the domain's name servers."
+            ));
+            if let Some(ip6) = glue.first().and_then(|g| g.ipv6.as_deref()) {
+                notes.push(format!("Give them the IPv6 address {ip6} as well."));
+            }
+        }
+        None => notes.push(format!(
+            "{hosts} need child name servers at the registrar, but this server's IPv4 address is not known, so the address to give them cannot be named here."
+        )),
+    }
 }
 
 /// Programmatic counterpart to `create_zone` for in-agent callers (e.g.
@@ -1194,7 +1390,7 @@ pub async fn delete_record(
     Ok(Json(OkResponse::default()))
 }
 
-fn is_valid_zone(s: &str) -> bool {
+pub(crate) fn is_valid_zone(s: &str) -> bool {
     let re = regex::Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$").unwrap();
     re.is_match(s)
 }
@@ -2993,5 +3189,123 @@ mod tests {
         assert_eq!(plan.spf[0].1, "\"v=spf1 mx ip4:198.51.100.127 ip6:2001:db8:1::1 -all\"");
         // What had no AAAA yet gets one.
         assert!(names(&plan).contains(&"mail.example.com") && names(&plan).contains(&"ns1.example.com"));
+    }
+}
+
+#[cfg(test)]
+mod ns_pair_tests {
+    use super::{ns_pair_view, GlueHost, ZoneNsFacts};
+
+    fn pair(a: &str, b: &str) -> Option<(String, String)> {
+        Some((a.to_string(), b.to_string()))
+    }
+
+    fn facts(name: &str, served: Option<&[&str]>, ipv6: bool) -> Option<ZoneNsFacts> {
+        Some(ZoneNsFacts {
+            name: name.to_string(),
+            served_ns: served.map(|s| s.iter().map(|h| h.to_string()).collect()),
+            ipv6,
+        })
+    }
+
+    const V4: &str = "203.0.113.10";
+    const V6: &str = "2001:db8::10";
+
+    #[test]
+    fn a_stored_pair_is_shared_mode_and_needs_no_glue_in_other_zones() {
+        let view = ns_pair_view(
+            pair("ns1.host.net", "ns2.host.net"),
+            facts("example.com", Some(&["ns1.host.net", "ns2.host.net"]), false),
+            Some(V4.into()),
+            None,
+        );
+        assert_eq!(view.mode, "shared");
+        assert_eq!(view.ns1.as_deref(), Some("ns1.host.net"));
+        assert_eq!(view.ns2.as_deref(), Some("ns2.host.net"));
+        let zone = view.zone.unwrap();
+        assert!(zone.hosted_here);
+        assert!(zone.glue.is_empty());
+        assert_eq!(
+            view.notes,
+            vec![
+                "Every zone uses ns1.host.net and ns2.host.net. Their own domain needs the child name servers, once.".to_string(),
+                "Both names are this one server; there is no second name server.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_shared_pairs_own_domain_needs_its_glue() {
+        let view = ns_pair_view(
+            pair("ns1.host.net", "ns2.host.net"),
+            facts("host.net", Some(&["ns1.host.net", "ns2.host.net"]), false),
+            Some(V4.into()),
+            None,
+        );
+        assert_eq!(view.zone.unwrap().glue.len(), 2);
+    }
+
+    #[test]
+    fn without_a_pair_each_zone_gets_its_own_names_and_glue() {
+        let view = ns_pair_view(
+            None,
+            facts("example.com", Some(&["ns1.example.com", "ns2.example.com"]), true),
+            Some(V4.into()),
+            Some(V6.into()),
+        );
+        assert_eq!(view.mode, "per_zone");
+        assert_eq!(view.ns1.as_deref(), Some("ns1.example.com"));
+        let zone = view.zone.unwrap();
+        assert_eq!(
+            zone.glue,
+            vec![
+                GlueHost { host: "ns1.example.com".into(), ipv4: Some(V4.into()), ipv6: Some(V6.into()) },
+                GlueHost { host: "ns2.example.com".into(), ipv4: Some(V4.into()), ipv6: Some(V6.into()) },
+            ]
+        );
+        assert_eq!(
+            view.notes,
+            vec![
+                format!("Register ns1.example.com and ns2.example.com as child name servers at the registrar, both pointing at {V4}, before switching the domain's name servers."),
+                format!("Give them the IPv6 address {V6} as well."),
+                "Both names are this one server; there is no second name server.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_zone_with_ipv6_off_gets_no_ipv6_glue() {
+        let view = ns_pair_view(None, facts("example.com", Some(&["ns1.example.com", "ns2.example.com"]), false), Some(V4.into()), Some(V6.into()));
+        assert!(view.zone.unwrap().glue.iter().all(|g| g.ipv6.is_none()));
+    }
+
+    #[test]
+    fn per_zone_mode_without_a_zone_names_no_pair() {
+        let view = ns_pair_view(None, None, Some(V4.into()), None);
+        assert_eq!(view.mode, "per_zone");
+        assert_eq!(view.ns1, None);
+        assert_eq!(view.ns2, None);
+        assert!(view.zone.is_none());
+        assert_eq!(view.notes.len(), 2);
+    }
+
+    #[test]
+    fn a_zone_not_hosted_here_or_serving_other_names_is_pointed_out() {
+        let view = ns_pair_view(None, facts("example.com", None, false), Some(V4.into()), None);
+        let zone = view.zone.unwrap();
+        assert!(!zone.hosted_here);
+        assert!(view.notes[0].starts_with("example.com is not hosted on this server yet."));
+        let view = ns_pair_view(None, facts("example.com", Some(&["ns1.other.net"]), false), Some(V4.into()), None);
+        assert_eq!(
+            view.notes[0],
+            "This server serves ns1.other.net for example.com, not ns1.example.com and ns2.example.com. Reconcile the zone on the Domains page."
+        );
+    }
+
+    #[test]
+    fn glue_without_a_known_address_says_so() {
+        let view = ns_pair_view(None, facts("example.com", Some(&["ns1.example.com", "ns2.example.com"]), false), None, None);
+        assert!(view.notes[0].contains("this server's IPv4 address is not known"));
+        assert!(view.zone.unwrap().glue.iter().all(|g| g.ipv4.is_none()));
     }
 }

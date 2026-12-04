@@ -21,6 +21,7 @@ Adversaries we explicitly do NOT defend against:
 - Next.js runs as `vps-panel` (unprivileged). It has no `sudo`, no shell tools in its `WorkingDirectory`, and the systemd unit sets `ProtectSystem=strict`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ReadWritePaths=/var/lib/vps-panel /var/log/vps-panel /opt/vps-panel/app/.next`.
 - The only privileged path is `/run/vps-panel/agent.sock`, owned `0660 root:vps-panel`. The bearer token in `/etc/vps-panel/agent.token` (mode `0640 root:vps-panel`) is a second factor: an attacker would need both group membership AND the token.
 - The Rust agent runs as root but has a tiny attack surface: one Unix socket, one HTTP handler per typed request, no string-interpolated shell commands ever (see `exec.rs`).
+- Names taken from DNS answers (MX hosts, PTR names, SPF includes) reach `dig` only through `Dig::query` (`agent/src/handlers/mail_check.rs`), which accepts a plain host name (letters, digits, `-`, `_` and dots, no label starting with `-`) and one of A, AAAA, MX, TXT, NS or SOA, and passes it as `-t <type> -q <name>`; a reverse lookup must be an IP address. Anything else fails that one lookup, so a crafted answer such as `-f/etc/shadow` or `@host` is never read as a `dig` option.
 
 ### App isolation (defense against #2 - tenant app RCE)
 - Each deployed Node app runs as the unprivileged `apps` user with a hardened systemd unit: `ProtectSystem=strict`, `PrivateTmp=true`, `NoNewPrivileges=true`, `ReadWritePaths` limited to its source dir and a per-app data dir.
@@ -43,6 +44,14 @@ Adversaries we explicitly do NOT defend against:
 - TOTP (RFC 6238) is optional: a user enrols at `/totp`, and only accounts with it enabled are asked for a code at login.
 - Login rate limit: 5 failed attempts per IP per 15 min, 10 per email per 15 min; the wait is shown to the user.
 - Logout invalidates the JWT jti via the `sessions` revocation table. `getSession` (`src/lib/auth.ts`) checks it for every page, server action and API route; `proxy.ts` only verifies the token's signature and type.
+
+### MCP server
+- `/api/mcp` takes one bearer token, generated under Settings > MCP token and stored only as a SHA-256 hash in the panel's database (`MCP_TOKEN` in `/etc/vps-panel/.env` is a full-access fallback used only while no token is stored). A token is either read-only or full access.
+- A read-only token lists and calls only the tools in `READ_ONLY_TOOLS` (`src/lib/mcp/registry.ts`): tools that read state and return no secrets. Every other tool needs a full-access token, so a new tool is write-level until someone lists it. Left out on purpose although they only read: `apps.list_env_files` (`.env` contents), `tasks.get` (task logs can hold build output and env values), `cron.list` (command lines can hold tokens), `mail.track_delivery` (who mails whom) and `privacy.subject_search` (records about one person).
+- `tools/list` gives every tool MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), stamped by the same registry from `READ_ONLY_TOOLS`, `DESTRUCTIVE_TOOLS`, `IDEMPOTENT_TOOLS` and `OPEN_WORLD_TOOLS`. The registry refuses to load when a set names an unknown tool or when a read-only tool is marked destructive or listed as an idempotent write. The annotations are hints for the client: the panel enforces the token's scope, not the hints.
+- Two reads help an agent move a domain's name servers to this server without changing anything: `dns.ns_pair` (the name servers zones get and the child name servers to register) and `dns.public_check` (what the domain's registry, public resolvers and the delegated name servers answer). `dns.public_check` sends DNS queries only, refuses to ask a name server whose address is not public (unless it is this server's own), and stops after 22 seconds.
+- Rate limits, per client address and per panel process (they reset when the panel restarts): 120 requests a minute, and 10 failed logins in 10 minutes block the address for the rest of the window. A batch holds at most 20 requests.
+- Every tool call, refused ones included, writes an audit-log row (`mcp.call`) with the tool, the result, the client address and the token scope.
 
 ### Secret hygiene
 - `.env` lives at `/etc/vps-panel/.env` (mode `0640 root:vps-panel`).

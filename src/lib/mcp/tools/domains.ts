@@ -33,6 +33,31 @@ export const TOOLS: Tool[] = [
   },
   {
     page: "Domains",
+    name: "dns.ns_pair",
+    description:
+      "The name servers zones on this server get. mode: shared (one pair for every zone, set in Settings > DNS & SSL) or per_zone (ns1.<zone> and ns2.<zone>); ns1 and ns2 (the pair; null in per_zone mode without a zone); server_ipv4 and server_ipv6 (this server's addresses). With zone: the exact pair for that zone, whether it is hosted here, the NS records it serves, whether IPv6 is on, and glue (the child name servers to register at the registrar, with the addresses to give them). notes explain what to do in plain sentences. Both names are always this one server. Quick: no lookups of the domain itself.",
+    inputSchema: {
+      type: "object",
+      properties: { zone: { type: "string", description: "Optional zone name (e.g. example.com)." } },
+      additionalProperties: false,
+    },
+    call: async (args) => agent.dns.nsPair(optionalString(args, "zone")),
+  },
+  {
+    page: "Domains",
+    name: "dns.public_check",
+    description:
+      "Has a domain's delegation reached this server? Compares the name servers this server expects for the domain (expected_ns) with what the domain's registry lists (registry.ns, asked directly, not through a cache; registry.error when it could not be asked), what public resolvers report (public: ns, soa_mname, serial) and whether each delegated name server answers for the domain with an SOA (nameservers: host, addresses, answers, serial). status: ok (delegated here and answering), pending (the registry lists this server's names, resolvers still show the old ones; clears within 48 hours), elsewhere (the registry lists other name servers) or failed (not registered, not hosted here, or no name server answers). delegated_here, serial_matches (every answering name server has this server's SOA serial) and notes in plain sentences. Reads only, changes nothing. Slow: live DNS lookups, several seconds.",
+    inputSchema: {
+      type: "object",
+      properties: { domain: { type: "string", description: "Domain name (e.g. example.com)." } },
+      required: ["domain"],
+      additionalProperties: false,
+    },
+    call: async (args) => agent.dns.publicCheck(requireString(args, "domain")),
+  },
+  {
+    page: "Domains",
     name: "dns.create_zone",
     description:
       "Create a new PowerDNS zone with the panel's standard seed records: SOA, NS ns1/ns2, A @/www/mail/ns1/ns2, CAA letsencrypt.org, and with IPv6 on also AAAA records for the server's IPv6 address. Optional seed_ip overrides the resolved server IP (useful when DNS hasn't propagated yet). Optional ipv6 switches IPv6 on or off for the new zone; left out, the server default for new domains applies (see ipv6.status).",

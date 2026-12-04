@@ -7,6 +7,7 @@ pub mod databases;
 pub mod diag;
 pub mod docker_apps;
 pub mod dns;
+pub mod dns_check;
 pub mod files;
 pub mod firewall;
 pub mod health;
@@ -121,6 +122,8 @@ pub fn router(state: AppState) -> Router {
         .route("/dns/zones/{zone}", delete(dns::delete_zone))
         .route("/dns/zones/{zone}/sign", post(dns::sign_zone))
         .route("/dns/zones/{zone}/reconcile", post(dns::reconcile_zone))
+        .route("/dns/ns-pair", get(dns::ns_pair))
+        .route("/dns/public-check/{domain}", get(dns_check::public_check))
         // IPv6 per domain (ipv6.rs): the switch, the records it means, the checks.
         .route("/dns/zones/{zone}/ipv6", get(ipv6::get_zone).put(ipv6::put_zone))
         .route(

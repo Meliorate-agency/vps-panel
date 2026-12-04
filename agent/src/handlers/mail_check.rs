@@ -123,7 +123,8 @@ pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Lookup {
     /// A and AAAA: addresses. MX: host names, best priority first. TXT: the
-    /// text with its quoting removed. PTR and NS: host names. Names are
+    /// text with its quoting removed. PTR and NS: host names. SOA: the
+    /// primary name server, then the serial. Names are
     /// lowercase without the trailing dot.
     Records(Vec<String>),
     /// The resolvers answered: there is no such record.
@@ -135,7 +136,7 @@ pub(crate) enum Lookup {
 /// Public DNS as the checks see it. A trait so the checks run in tests
 /// against a table of answers.
 pub(crate) trait Resolver: Send + Sync {
-    /// `rtype` is A, AAAA, MX, TXT, NS or PTR; for PTR `name` is the address.
+    /// `rtype` is A, AAAA, MX, TXT, NS, SOA or PTR; for PTR `name` is the address.
     fn lookup<'a>(&'a self, name: &'a str, rtype: &'a str) -> BoxFut<'a, Lookup>;
 }
 
@@ -167,13 +168,9 @@ impl Dig {
         let mut saw_empty = false;
         let mut no_reply = 0;
         for resolver in RESOLVERS {
-            let at = format!("@{resolver}");
-            let mut args = vec!["+short", "+time=2", "+tries=1", at.as_str()];
-            if rtype == "PTR" {
-                args.extend(["-x", name]);
-            } else {
-                args.extend([name, rtype]);
-            }
+            let Some(args) = dig_args(name, rtype, resolver) else {
+                return Lookup::Failed(format!("{name} is not a name that can be looked up"));
+            };
             match tokio::time::timeout(DIG_TIMEOUT, exec::run("dig", args)).await {
                 Ok(Ok(out)) => {
                     let records = parse_dig_short(&out.stdout, rtype);
@@ -205,6 +202,44 @@ impl Dig {
         }
         Lookup::Failed(format!("dig could not look up {name}"))
     }
+}
+
+fn dig_args(name: &str, rtype: &str, resolver: &str) -> Option<Vec<String>> {
+    let mut args = vec![
+        "+short".to_string(),
+        "+time=2".to_string(),
+        "+tries=1".to_string(),
+        format!("@{resolver}"),
+    ];
+    if rtype == "PTR" {
+        let addr = name.parse::<IpAddr>().ok()?;
+        args.extend(["-x".to_string(), addr.to_string()]);
+        return Some(args);
+    }
+    if !matches!(rtype, "A" | "AAAA" | "MX" | "TXT" | "NS" | "SOA") || !is_dig_name(name) {
+        return None;
+    }
+    args.extend([
+        "-t".to_string(),
+        rtype.to_string(),
+        "-q".to_string(),
+        name.to_string(),
+    ]);
+    Some(args)
+}
+
+fn is_dig_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 impl Resolver for Dig {
@@ -250,6 +285,12 @@ fn parse_dig_short(stdout: &str, rtype: &str) -> Vec<String> {
                     out.push(unquote_txt(line));
                 }
             }
+            "SOA" => {
+                if let (true, Some((mname, serial))) = (out.is_empty(), parse_soa_short(line)) {
+                    out.push(mname);
+                    out.push(serial.to_string());
+                }
+            }
             "MX" => {
                 let mut it = line.split_whitespace();
                 if let (Some(prio), Some(host)) =
@@ -280,6 +321,19 @@ fn parse_dig_short(stdout: &str, rtype: &str) -> Vec<String> {
     }
     out.dedup();
     out
+}
+
+pub(crate) fn parse_soa_short(line: &str) -> Option<(String, u64)> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 7 {
+        return None;
+    }
+    let serial = fields[2].parse::<u64>().ok()?;
+    let mname = host_name(fields[0]);
+    if mname.is_empty() || fields[3..].iter().any(|f| f.parse::<u64>().is_err()) {
+        return None;
+    }
+    Some((mname, serial))
 }
 
 /// `"v=DKIM1; k=rsa; p=MIIB..." "...rest"` -> the text. A TXT record longer
@@ -1970,6 +2024,48 @@ mod tests {
         );
         assert!(parse_dig_short(";; communications error to 1.1.1.1#53: timed out\n", "A").is_empty());
         assert!(parse_dig_short("", "TXT").is_empty());
+    }
+
+    #[test]
+    fn dig_is_never_handed_a_name_it_would_read_as_an_option() {
+        for name in ["-f/etc/shadow", "+tcp", "@203.0.113.9", "-x", "mx.example.com -f/etc/shadow", "", ".", "a..b", "mx.-evil.com"] {
+            for rtype in ["A", "AAAA", "MX", "TXT", "NS", "SOA", "PTR"] {
+                assert_eq!(dig_args(name, rtype, "1.1.1.1"), None, "{name} {rtype}");
+            }
+        }
+        assert_eq!(dig_args("example.com", "ANY", "1.1.1.1"), None);
+        assert_eq!(
+            dig_args("_dmarc.Example.com.", "TXT", "1.1.1.1").unwrap(),
+            vec!["+short", "+time=2", "+tries=1", "@1.1.1.1", "-t", "TXT", "-q", "_dmarc.Example.com."]
+        );
+        assert_eq!(
+            dig_args("2001:db8::1", "PTR", "8.8.8.8").unwrap(),
+            vec!["+short", "+time=2", "+tries=1", "@8.8.8.8", "-x", "2001:db8::1"]
+        );
+        assert_eq!(dig_args("mail.example.com", "PTR", "8.8.8.8"), None);
+    }
+
+    #[tokio::test]
+    async fn a_crafted_answer_fails_the_lookup_without_running_dig() {
+        let dig = Dig::default();
+        assert!(matches!(dig.lookup("-f/etc/shadow", "MX").await, Lookup::Failed(_)));
+        assert!(matches!(dig.lookup("-f/etc/shadow", "PTR").await, Lookup::Failed(_)));
+        assert_eq!(dig.down(), None);
+    }
+
+    #[test]
+    fn an_soa_answer_keeps_the_primary_name_server_and_the_serial() {
+        assert_eq!(
+            parse_dig_short("NS1.Example.com. hostmaster.example.com. 2026120310 10800 3600 604800 3600\n", "SOA"),
+            vec!["ns1.example.com", "2026120310"]
+        );
+        assert_eq!(
+            parse_soa_short("ns1.example.com hostmaster.example.com 2026120310 10800 3600 604800 3600"),
+            Some(("ns1.example.com".to_string(), 2026120310))
+        );
+        assert!(parse_dig_short(";; communications error to 1.1.1.1#53: timed out\n", "SOA").is_empty());
+        assert!(parse_dig_short("example.com.\n", "SOA").is_empty());
+        assert_eq!(parse_soa_short("ns1.example.com hostmaster.example.com soon 1 2 3 4"), None);
     }
 
     #[test]

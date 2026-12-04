@@ -32,6 +32,14 @@ export type Tool = {
   /** Set by the registry from READ_ONLY_TOOLS: callable with a read-only
    *  token. */
   readOnly?: boolean;
+  annotations?: ToolAnnotations;
+};
+
+export type ToolAnnotations = {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
 };
 
 export type ToolInputSchema = {

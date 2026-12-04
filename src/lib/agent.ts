@@ -468,6 +468,18 @@ export const agent = {
       agentRequest<Ok>({ method: "PATCH", path: `/dns/records/${id}`, body }),
     deleteRecord: (id: number) =>
       agentRequest<Ok>({ method: "DELETE", path: `/dns/records/${id}` }),
+    nsPair: (zone?: string) =>
+      agentRequest<NsPair>({
+        method: "GET",
+        path: "/dns/ns-pair",
+        query: zone ? { zone } : undefined,
+        timeoutMs: READ_MS,
+      }),
+    publicCheck: (domain: string) =>
+      agentRequest<DnsPublicCheck>({
+        method: "GET",
+        path: `/dns/public-check/${encodeURIComponent(domain)}`,
+      }),
     /** One zone's IPv6: on or off, the records on means and whether each is
      *  there, and live checks of whether IPv6 will work. Slow: DNS lookups. */
     zoneIpv6: (name: string) =>
@@ -1779,6 +1791,38 @@ export type UpdateRecord = {
   name?: string;
   /** New record type (e.g. switch A → CNAME). Validated server-side. */
   type?: string;
+};
+export type NsGlueHost = {
+  host: string;
+  ipv4: string | null;
+  ipv6: string | null;
+};
+export type NsPair = {
+  mode: "shared" | "per_zone";
+  ns1: string | null;
+  ns2: string | null;
+  server_ipv4: string | null;
+  server_ipv6: string | null;
+  zone: {
+    name: string;
+    hosted_here: boolean;
+    served_ns: string[];
+    ipv6: boolean;
+    glue: NsGlueHost[];
+  } | null;
+  notes: string[];
+};
+export type DnsPublicCheck = {
+  domain: string;
+  expected_ns: string[];
+  hosted_here: boolean;
+  registry: { ns: string[] } | { error: string };
+  public: { ns: string[]; soa_mname: string | null; serial: number | null; error?: string };
+  nameservers: { host: string; addresses: string[]; answers: boolean; serial: number | null; note?: string }[];
+  delegated_here: boolean;
+  serial_matches: boolean;
+  status: "ok" | "pending" | "elsewhere" | "failed";
+  notes: string[];
 };
 export type ReconcileZoneResp = {
   added: string[];
