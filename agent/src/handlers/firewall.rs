@@ -31,7 +31,6 @@ pub struct PortReq {
     pub port: u16,
     #[serde(default = "default_proto")]
     pub proto: String,
-    /// Deny the port although closing it can cut the operator off.
     #[serde(default)]
     pub force: bool,
 }
@@ -68,9 +67,6 @@ pub struct FailedByIp {
 pub async fn status() -> AgentResult<Json<FirewallStatus>> {
     let ufw_status = exec::run("ufw", ["status", "verbose"]).await.unwrap_or_default();
     let ufw_enabled = ufw_status.stdout.contains("Status: active");
-    // `ufw show added` lists every queued rule even when ufw is inactive,
-    // so a freshly added port always appears here. `ufw status verbose`
-    // only shows rules when ufw is active.
     let added_out = exec::run("ufw", ["show", "added"]).await.unwrap_or_default();
     let rules: Vec<String> = added_out
         .stdout
@@ -157,8 +153,6 @@ pub async fn allow(Json(req): Json<PortReq>) -> AgentResult<Json<OkResponse>> {
 }
 
 pub async fn enable_ufw() -> AgentResult<Json<OkResponse>> {
-    // Allow SSH first so enabling ufw can never lock the user out, on
-    // whatever port sshd really listens on (22 was hard-coded here).
     for port in crate::handlers::ssh::effective_ports().await {
         let _ = exec::run("ufw", ["allow", &format!("{port}/tcp")]).await;
     }
@@ -166,9 +160,6 @@ pub async fn enable_ufw() -> AgentResult<Json<OkResponse>> {
     Ok(Json(OkResponse::default()))
 }
 
-/// What closing `port` would cut the operator off from: SSH, or the web ports
-/// the panel and every site are served on. `ssh_ports` are the ports sshd
-/// listens on.
 fn deny_lockout(port: u16, proto: &str, ssh_ports: &[u16]) -> Option<String> {
     if proto != "tcp" {
         return None;
@@ -193,9 +184,6 @@ fn deny_lockout(port: u16, proto: &str, ssh_ports: &[u16]) -> Option<String> {
 
 pub async fn deny(Json(req): Json<PortReq>) -> AgentResult<Json<OkResponse>> {
     validate_proto(&req.proto)?;
-    // `ufw deny` replaces an allow rule for the same port, so this is how a
-    // port gets closed. It went straight through for the SSH port and for
-    // 80 / 443; now that takes `force`.
     if !req.force {
         let ssh_ports = crate::handlers::ssh::effective_ports().await;
         if let Some(why) = deny_lockout(req.port, &req.proto, &ssh_ports) {
@@ -225,8 +213,6 @@ pub async fn jails() -> AgentResult<Json<Vec<JailRow>>> {
     Ok(Json(rows))
 }
 
-/// The jails fail2ban runs, from the `Jail list:` line of
-/// `fail2ban-client status`.
 fn parse_jail_list(status: &str) -> Vec<&str> {
     status
         .lines()
@@ -236,11 +222,6 @@ fn parse_jail_list(status: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// `fail2ban-client set <jail> ...` is only sent for a jail fail2ban runs.
-/// `set logtarget <target>`, `set dbfile <file>` and `set loglevel <level>`
-/// are commands of their own, so with one of those names in the jail's place
-/// an unban changed that setting of the server (its log went to a file
-/// called `unbanip`).
 async fn require_running_jail(jail: &str) -> AgentResult<()> {
     validate_jail(jail)?;
     let out = exec::run("fail2ban-client", ["status"]).await?;
@@ -259,14 +240,6 @@ pub async fn unban(Json(req): Json<UnbanReq>) -> AgentResult<Json<OkResponse>> {
     Ok(Json(OkResponse::default()))
 }
 
-/// Unban every IP in the given jail in one shot, then restart fail2ban so the
-/// in-memory state is fresh. `fail2ban-client set <jail> unbanip --all` clears
-/// both the runtime ban list and the persisted database for that jail; the
-/// subsequent restart guarantees no stale state in any other in-memory cache.
-///
-/// Destructive: confirm in the UI before calling. Useful as an "I've fixed
-/// the misconfigured client, let everyone retry" panic button after an iOS
-/// retry storm bans the operator's home / phone IPs.
 pub async fn unban_all(Json(req): Json<UnbanAllReq>) -> AgentResult<Json<OkResponse>> {
     require_running_jail(&req.jail).await?;
     exec::run(
@@ -274,21 +247,10 @@ pub async fn unban_all(Json(req): Json<UnbanAllReq>) -> AgentResult<Json<OkRespo
         ["set", &req.jail, "unbanip", "--all"],
     )
     .await?;
-    // Restart (not reload) so any in-memory failure counter resets too.
-    // Reload would clear the bans but keep the per-IP "Found" counters that
-    // can re-trigger a ban in seconds. Restart wipes the slate.
     exec::run("systemctl", ["restart", "fail2ban"]).await?;
     Ok(Json(OkResponse::default()))
 }
 
-/// Per-IP failure breakdown for a given jail, derived by parsing
-/// `/var/log/fail2ban.log` for `[<jail>] Found <ip>` entries. Returns the
-/// distinct source IPs sorted by attempt count (descending), with the most
-/// recent timestamp each was seen at.
-///
-/// Useful for the operator to see *who* is contributing to a jail's total
-/// failed count without having to grep the log by hand. Capped at 100 rows
-/// to keep the response bounded on a server under heavy brute-force.
 pub async fn failed_by_ip(Path(jail): Path<String>) -> AgentResult<Json<Vec<FailedByIp>>> {
     validate_jail(&jail)?;
     let mut content = String::new();
@@ -305,9 +267,6 @@ pub async fn failed_by_ip(Path(jail): Path<String>) -> AgentResult<Json<Vec<Fail
             continue;
         };
         let rest = &line[idx + needle.len()..];
-        // Lines look like `... [dovecot] Found 203.0.113.5 - 2026-05-24 13:27:45`
-        // — strip after the IP. fail2ban-client status reports per-IP attempts
-        // through `Found` matches, which is what builds toward the ban threshold.
         let ip = rest
             .split_whitespace()
             .next()
@@ -317,12 +276,9 @@ pub async fn failed_by_ip(Path(jail): Path<String>) -> AgentResult<Json<Vec<Fail
         if ip.is_empty() || !is_valid_ip(&ip) {
             continue;
         }
-        // Timestamp is the first 19 chars of the log line: `YYYY-MM-DD HH:MM:SS`.
         let ts = line.get(0..19).unwrap_or("").to_string();
         let entry = counts.entry(ip).or_insert((0, ts.clone()));
         entry.0 += 1;
-        // Keep the latest timestamp; since the log is append-only and read
-        // top-to-bottom, every iteration is at least as new as the previous.
         if ts > entry.1 {
             entry.1 = ts;
         }
@@ -338,25 +294,10 @@ pub async fn failed_by_ip(Path(jail): Path<String>) -> AgentResult<Json<Vec<Fail
 
 const OPERATOR_IGNOREIP_PATH: &str = "/etc/fail2ban/jail.d/zz-vps-panel-operator.conf";
 
-// Wizard policy file: sorts AFTER zz-vps-panel.conf (the base install file) and
-// AFTER zz-vps-panel-operator.conf (the ignoreip mirror), so fail2ban applies it
-// last and the operator's choices win for [DEFAULT] thresholds and which jails
-// are enabled. The triple-z prefix is deliberate: '-' (0x2D) sorts before '.'
-// (0x2E), so `zz-vps-panel-policy.conf` would be loaded BEFORE `zz-vps-panel.conf`
-// and the base file would override. `zzz-` is the simplest fix that keeps the
-// install.sh filename unchanged.
 const POLICY_PATH: &str = "/etc/fail2ban/jail.d/zzz-vps-panel-policy.conf";
 
-// The jails the wizard surfaces as toggleable. install.sh's base file enables
-// all of these by default; the wizard's policy file writes an explicit
-// enabled=true|false for every one in this list so unchecking a jail in the UI
-// actually disables it. Keeps the operator's choice meaningful.
 const KNOWN_JAILS: &[&str] = &["sshd", "postfix-sasl", "dovecot"];
 
-/// Jails the panel used to enable that can never ban anyone: nothing in its
-/// nginx uses basic auth or limit_req, and nginx logs to files the systemd
-/// backend never reads. Never written, even when an old saved policy lists
-/// them.
 const RETIRED_JAILS: &[&str] = &["nginx-http-auth", "nginx-limit-req"];
 
 #[derive(Deserialize)]
@@ -367,25 +308,15 @@ pub struct Fail2banPolicyReq {
     pub jails: Vec<String>,
 }
 
-/// Writes the operator's fail2ban policy choices to a jail.d override file and
-/// reloads fail2ban. Idempotent. Sorts after the install.sh base file so it
-/// wins on conflicts; preserves the dovecot per-jail safety overrides shipped
-/// with the base config (this file does NOT set `[dovecot]`).
 pub async fn set_fail2ban_policy(
     Json(req): Json<Fail2banPolicyReq>,
 ) -> AgentResult<Json<OkResponse>> {
     let body = policy_body(&req)?;
     fs_atomic::write(std::path::Path::new(POLICY_PATH), body.as_bytes(), 0o644).await?;
-    // Reload (not restart) so existing bans persist. Best-effort: if fail2ban
-    // isn't running yet (fresh install), the file is on disk for the next start.
     let _ = exec::run("systemctl", ["reload", "fail2ban"]).await;
     Ok(Json(OkResponse::default()))
 }
 
-/// The policy file for `req`, or why it is refused. A jail name becomes a
-/// `[section]` with `enabled = true`, so only the jails the panel knows are
-/// taken: `DEFAULT` there switched on every jail fail2ban ships, and
-/// `INCLUDES` is special to its config parser too.
 fn policy_body(req: &Fail2banPolicyReq) -> AgentResult<String> {
     validate_duration(&req.bantime, "bantime")?;
     validate_duration(&req.findtime, "findtime")?;
@@ -416,8 +347,6 @@ fn policy_body(req: &Fail2banPolicyReq) -> AgentResult<String> {
     body.push_str(&format!("findtime = {}\n", req.findtime));
     body.push_str(&format!("maxretry = {}\n", req.maxretry));
 
-    // Explicit enabled=true|false for every known jail so unchecking a box in
-    // the wizard actually turns the jail off.
     for jail in KNOWN_JAILS {
         let on = req.jails.iter().any(|j| j == jail);
         body.push_str(&format!("\n[{jail}]\nenabled = {}\n", if on { "true" } else { "false" }));
@@ -426,8 +355,6 @@ fn policy_body(req: &Fail2banPolicyReq) -> AgentResult<String> {
 }
 
 fn validate_duration(s: &str, label: &str) -> AgentResult<()> {
-    // fail2ban accepts seconds (int) or with unit suffix: s/m/h/d/w. Examples:
-    // "600", "10m", "1h", "2d". Reject anything else to keep the conf parseable.
     if s.is_empty() || s.len() > 16 {
         return Err(AgentError::Invalid(format!("{label} must be 1..=16 chars")));
     }
@@ -448,20 +375,6 @@ fn validate_duration(s: &str, label: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// Reads `panel.ip_allowlist` from the panel SQLite DB and mirrors those IPs
-/// into the dovecot jail's `ignoreip` so the operator can never lock themselves
-/// out by misconfiguring a mail client during setup.
-///
-/// Writes `/etc/fail2ban/jail.d/zz-vps-panel-operator.conf` and reloads
-/// fail2ban. Idempotent — safe to call on every settings.ip_allowlist write.
-///
-/// The override targets the `[dovecot]` jail (not `[DEFAULT]`) because
-/// fail2ban resolves jail-specific `ignoreip` over the default — a `[DEFAULT]`
-/// override in a separate jail.d file does NOT merge into an already-set
-/// dovecot ignoreip from another file. Confirmed empirically in the field.
-///
-/// Best-effort on fail2ban reload: if the daemon isn't installed or is down,
-/// the file write still wins and the next fail2ban start picks it up.
 pub async fn sync_operator_ignoreip(
     State(state): State<AppState>,
 ) -> AgentResult<Json<OkResponse>> {
@@ -485,16 +398,11 @@ pub async fn sync_operator_ignoreip(
         0o644,
     )
     .await?;
-    // Reload (not restart) so existing in-memory bans persist. If fail2ban
-    // isn't installed/running, swallow the error — the file is on disk and
-    // will be picked up next time fail2ban starts.
     let _ = exec::run("systemctl", ["reload", "fail2ban"]).await;
     Ok(Json(OkResponse::default()))
 }
 
 fn read_operator_allowlist(db: &crate::db::PanelDb) -> Vec<String> {
-    // Mirrors the pattern used by ssl::resolve_acme_email — read a single
-    // settings row, treat "row missing" as "empty value".
     let raw: String = db
         .with(|conn| {
             conn.query_row(
@@ -512,10 +420,6 @@ fn read_operator_allowlist(db: &crate::db::PanelDb) -> Vec<String> {
     allowlist_entries(&raw)
 }
 
-/// The entries of a stored `panel.ip_allowlist` that are an IP address or a
-/// CIDR range, normalized. The rest is left out and logged: the list went
-/// into `ignoreip` as stored, and the panel checking it on save does not
-/// cover a row saved before it did, or anything else that writes panel.db.
 fn allowlist_entries(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for entry in raw
@@ -558,9 +462,6 @@ fn is_valid_ip(s: &str) -> bool {
     s.parse::<std::net::IpAddr>().is_ok()
 }
 
-/// The values after `key` on its line. Everything after the key, not the
-/// text up to the next colon: that cut a banned IPv6 address down to its
-/// first group (`2001`), which showed in the list and could not be unbanned.
 fn parse_field_list(content: &str, key: &str) -> Vec<String> {
     content
         .lines()
@@ -590,13 +491,11 @@ mod tests {
     #[test]
     fn denying_the_ssh_or_web_ports_needs_force() {
         use super::{deny_lockout, PortReq};
-        // sshd moved to 2222: that port is guarded, 22 no longer is.
         let ssh = [2222];
         assert!(deny_lockout(2222, "tcp", &ssh).unwrap().contains("SSH"));
         assert!(deny_lockout(22, "tcp", &ssh).is_none());
         assert!(deny_lockout(80, "tcp", &ssh).unwrap().contains("HTTP"));
         assert!(deny_lockout(443, "tcp", &ssh).unwrap().contains("HTTPS"));
-        // Nothing listens for these over udp.
         assert!(deny_lockout(2222, "udp", &ssh).is_none());
         assert!(deny_lockout(443, "udp", &ssh).is_none());
         assert!(deny_lockout(3306, "tcp", &ssh).is_none());
@@ -623,14 +522,12 @@ mod tests {
         assert!(body.contains("\n[sshd]\nenabled = true\n"));
         assert!(body.contains("\n[postfix-sasl]\nenabled = false\n"));
         assert!(body.contains("\n[dovecot]\nenabled = true\n"));
-        // The only [DEFAULT] is the thresholds; it never gets `enabled`.
         assert_eq!(body.matches("[DEFAULT]").count(), 2);
         assert_eq!(body.matches("enabled").count(), 3);
 
         for bad in ["DEFAULT", "INCLUDES", "default", "recidive", "sshd]\n[DEFAULT", ""] {
             assert!(policy_body(&policy(&["sshd", bad])).is_err(), "{bad:?}");
         }
-        // A retired jail in an old saved policy is dropped, not refused.
         let body = policy_body(&policy(&["sshd", "nginx-http-auth"])).unwrap();
         assert!(!body.contains("nginx"));
     }
@@ -640,7 +537,6 @@ mod tests {
         use super::parse_jail_list;
         let status = "Status\n|- Number of jail:\t3\n`- Jail list:\tdovecot, postfix-sasl, sshd\n";
         assert_eq!(parse_jail_list(status), vec!["dovecot", "postfix-sasl", "sshd"]);
-        // The names an unban must not be sent for are never in it.
         assert!(!parse_jail_list(status).contains(&"logtarget"));
         assert!(parse_jail_list("Status\n|- Number of jail:\t0\n`- Jail list:\t\n").is_empty());
         assert!(parse_jail_list("").is_empty());

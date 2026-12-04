@@ -4,19 +4,10 @@ import { useCallback, useEffect, useState } from "react";
 import { listDirsAction } from "@/server-actions/terminal";
 import styles from "./terminal.module.css";
 
-/**
- * Lazy directory tree rooted at `/`.
- *
- * Loads one level at a time — expanding a node fetches only its children — so
- * opening the page never walks the filesystem. Directories only: this picks a
- * working directory, it isn't a file manager (that's /files).
- */
-
 function join(parent: string, name: string): string {
   return parent === "/" ? `/${name}` : `${parent}/${name}`;
 }
 
-/** Every ancestor of `path`, root first: /a/b/c -> ["/", "/a", "/a/b"]. */
 function ancestorsOf(path: string): string[] {
   const out = ["/"];
   const segments = path.split("/").filter(Boolean);
@@ -35,7 +26,6 @@ export default function FsTree({
   selected: string;
   onSelect: (path: string) => void;
 }) {
-  // path -> child directory names. Presence in the map means "loaded".
   const [children, setChildren] = useState<Record<string, string[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set(["/"]));
   const [loading, setLoading] = useState<Set<string>>(new Set());
@@ -56,14 +46,10 @@ export default function FsTree({
         return rest;
       });
     } else {
-      // Unreadable directories are normal (/proc/<pid>, mountpoints with no
-      // permission). Record it against the node rather than failing the tree.
       setErrors((prev) => ({ ...prev, [path]: res.error }));
     }
   }, []);
 
-  // Reveal the selection: expand every ancestor and load what's missing. This
-  // is what makes `cd /srv/apps` typed in the console walk the tree open.
   useEffect(() => {
     const ancestors = ancestorsOf(selected);
     setExpanded((prev) => {
@@ -74,8 +60,6 @@ export default function FsTree({
     for (const a of ancestors) {
       if (!(a in children) && !loading.has(a)) void load(a);
     }
-    // `children`/`loading` deliberately omitted: including them re-runs this on
-    // every load completion, which re-triggers the loads it just finished.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected, load]);
 

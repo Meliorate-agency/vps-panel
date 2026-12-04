@@ -24,21 +24,6 @@ export type SaveThemeResult =
   | { ok: true; id: string }
   | { ok: false; error: string };
 
-/**
- * Persist the panel theme.
- *
- * Stores the CONFIG (accent + the three dials + any hand-pinned shades), never
- * the derived palette - so the palette can't go stale against a change in
- * `deriveTheme`, and a shade the operator did not pin keeps tracking the
- * accent.
- *
- * `parseThemeConfig` is the gate, and it is total: it drops unknown keys,
- * clamps the dials to 0-1, and runs every colour through `normalizeHex` so
- * nothing but `#rrggbb` survives. That matters because these values end up
- * inside an inline `style` attribute on every page. Re-serialising the PARSED
- * config (rather than the submitted string) is what guarantees only clean data
- * reaches the database.
- */
 export async function setThemeAction(
   _prev: ActionResult | null,
   fd: FormData,
@@ -67,19 +52,9 @@ export async function setThemeAction(
         : ""
     }`,
   });
-  // The palette is injected by the ROOT layout, so every route in every group
-  // renders it - revalidate the whole tree, the way the timezone change does.
   revalidatePath("/", "layout");
   return { ok: true };
 }
-
-/* -------------------------------------------------------------------------
- * Saved-theme library (`panel.themes`)
- *
- * Independent of the ACTIVE theme in `panel.theme`: saving a theme into the
- * library does not apply it, and applying one does not touch the library.
- * The root layout never reads the library at all.
- * ---------------------------------------------------------------------- */
 
 function writeLibrary(list: SavedTheme[]): void {
   db()
@@ -90,13 +65,11 @@ function writeLibrary(list: SavedTheme[]): void {
     .run(THEME_LIBRARY_SETTING_KEY, serializeThemeLibrary(list));
 }
 
-/** Case-insensitive, so "Dragon" and "dragon" can't both sit in the grid. */
 function nameTaken(list: SavedTheme[], name: string, exceptId?: string): boolean {
   const k = name.toLowerCase();
   return list.some((t) => t.id !== exceptId && t.name.toLowerCase() === k);
 }
 
-/** Save the submitted config into the library under a new name. */
 export async function saveThemeAsAction(
   rawName: string,
   rawConfig: string,
@@ -129,7 +102,6 @@ export async function saveThemeAsAction(
   return { ok: true, id };
 }
 
-/** Point a saved theme at a different config, keeping its name and id. */
 export async function updateSavedThemeAction(
   id: string,
   rawConfig: string,
@@ -182,11 +154,6 @@ export async function renameSavedThemeAction(
   return { ok: true };
 }
 
-/**
- * Remove a saved theme. Deliberately does NOT touch `panel.theme`: if the
- * operator is currently running this theme, deleting the bookmark should not
- * repaint their panel out from under them.
- */
 export async function deleteSavedThemeAction(id: string): Promise<ActionResult> {
   const s = await requireAdmin();
   const list = getThemeLibrary();

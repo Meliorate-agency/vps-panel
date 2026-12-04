@@ -6,13 +6,10 @@ import mail from "./mailIp.module.css";
 import local from "./ipv6.module.css";
 import Ipv6Form from "./Ipv6Form";
 
-/** The status, or why it could not be read: no made-up defaults, or the form
- *  would save them. */
 export async function loadIpv6Status(): Promise<Ipv6Status | { error: string }> {
   try {
     return await agent.ipv6.status();
   } catch (e: unknown) {
-    // An agent older than this setting answers with a bare 404.
     if (e instanceof AgentError && e.status === 404 && !e.body) {
       return { error: "the agent on this server does not have this setting yet. Update the panel." };
     }
@@ -20,8 +17,6 @@ export async function loadIpv6Status(): Promise<Ipv6Status | { error: string }> 
   }
 }
 
-/** Settings > DNS & SSL > IPv6: the address domains publish, and the default
- *  for new domains. Each domain is switched on its own page. */
 export default function Ipv6Section({ status }: { status: Ipv6Status | { error: string } }) {
   return (
     <div className={styles.section} id="ipv6">
@@ -46,7 +41,6 @@ export default function Ipv6Section({ status }: { status: Ipv6Status | { error: 
   );
 }
 
-/** The address in effect and where it comes from, or what to do without one. */
 function InEffect({ status }: { status: Ipv6Status }) {
   const { address, source, candidates, setting, domains_on, domains_total } = status;
   let line: React.ReactNode;

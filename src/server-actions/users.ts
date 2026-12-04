@@ -9,9 +9,6 @@ import { hashPassword } from "@/lib/crypto";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
 
-// Linux account names: useradd's default NAME_REGEX. Kept in lockstep with
-// the same constant in agent/src/handlers/system.rs::is_safe_unix_name so the
-// panel can reject obvious bad input before the round trip to the socket.
 const UNIX_NAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 
 export type PanelUserRow = {
@@ -26,11 +23,6 @@ const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const VALID_ROLES = ["admin", "user"] as const;
 type Role = (typeof VALID_ROLES)[number];
 
-/**
- * Read helper: returns every panel-login user (`users` table) ordered by id.
- * Used by the /users page server component to render the table. `async`
- * to satisfy "use server" — the SQLite read itself is synchronous.
- */
 export async function listPanelUsers(): Promise<PanelUserRow[]> {
   await requireSession();
   return db()
@@ -41,11 +33,6 @@ export async function listPanelUsers(): Promise<PanelUserRow[]> {
     .all() as PanelUserRow[];
 }
 
-/**
- * Create a new panel-login user. Admin-only — non-admins shouldn't be
- * able to grant access to the panel. On success the operator can immediately
- * sign in with the new credentials.
- */
 export async function createPanelUserAction(
   _prev: ActionResult | null,
   fd: FormData,
@@ -112,13 +99,6 @@ export async function createPanelUserAction(
   }
 }
 
-/**
- * Admin-reset for another panel user's password. Revokes all live sessions
- * for that user so the next request bounces them to /login — prevents a
- * stale session from outliving the password change. The current user can't
- * reset their OWN password here (use /settings → change password, which
- * requires the existing password as a defense-in-depth check).
- */
 export async function resetPanelUserPasswordAction(
   userId: number,
   _prev: ActionResult | null,
@@ -156,7 +136,6 @@ export async function resetPanelUserPasswordAction(
     db()
       .prepare(`UPDATE users SET password_hash = ? WHERE id = ?`)
       .run(hash, userId);
-    // Force re-login on every device for the targeted user.
     db()
       .prepare(`UPDATE sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0`)
       .run(userId);
@@ -181,16 +160,6 @@ export async function resetPanelUserPasswordAction(
   }
 }
 
-/**
- * Delete a panel user. Self-protection plus a last-admin guard so the
- * operator can't lock themselves out of the panel by removing the only
- * account that can log in. Sessions for the deleted user are explicitly
- * marked revoked first so any open browser tab gets bounced on its next
- * request, even if the DELETE FROM sessions cascades silently.
- *
- * A refusal is returned, not thrown: Next replaces a thrown message in a
- * production build, and the dialog promises the reason.
- */
 export async function deletePanelUserAction(userId: number): Promise<ActionResult> {
   const s = await requireSession();
   if (s.role !== "admin") return { ok: false, error: "admin role required" };
@@ -225,12 +194,6 @@ export async function deletePanelUserAction(userId: number): Promise<ActionResul
   return { ok: true };
 }
 
-// Reset the OS-level `root` password via the agent. Audit-logged. The actual
-// password is never stored anywhere by the panel — it only travels:
-//   browser  -- HTTPS -->  panel  -- unix socket -->  agent  --> chpasswd
-// SSH accepts it only when PasswordAuthentication is on and PermitRootLogin
-// is yes; otherwise it is only for the Hetzner/OVH web console. The /users
-// page reads the live sshd settings and says which case applies.
 export async function setRootPasswordAction(
   _prev: ActionResult | null,
   fd: FormData,
@@ -274,15 +237,6 @@ export async function setRootPasswordAction(
   }
 }
 
-// ─── Linux (system) users ────────────────────────────────────────────────
-
-/**
- * Read helper for the /users page server component: returns every Linux user
- * the agent's filter considers a candidate (root + UID >= 33, minus service
- * blocklist). The page splits these into "human" (root + UID >= 1000) and
- * service users for display. Empty list on socket / agent error so the page
- * still renders.
- */
 export async function listSystemUsers(): Promise<SystemUserRow[]> {
   await requireSession();
   try {
@@ -292,13 +246,6 @@ export async function listSystemUsers(): Promise<SystemUserRow[]> {
   }
 }
 
-/**
- * Create a Linux account via the agent (`useradd -m` + `chpasswd`, optional
- * `usermod -aG sudo`). Admin-only — anyone with shell access on the host can
- * pivot to root if they're in the sudo group, so this is a privileged op.
- * The password travels: browser → HTTPS → panel → unix socket → agent →
- * chpasswd; it is never persisted by the panel.
- */
 export async function createSystemUserAction(
   _prev: ActionResult | null,
   fd: FormData,
@@ -360,12 +307,6 @@ export async function createSystemUserAction(
   }
 }
 
-/**
- * Reset an existing Linux user's password. Admin-only. Refuses `root`
- * (operators use the dedicated /system/root-password endpoint via
- * setRootPasswordAction). The agent does the same check; mirrored here so we
- * fail fast with a clearer message.
- */
 export async function setSystemUserPasswordAction(
   name: string,
   _prev: ActionResult | null,
@@ -423,13 +364,6 @@ export async function setSystemUserPasswordAction(
   }
 }
 
-/**
- * Delete a Linux account via the agent's `userdel` wrapper. Admin-only.
- * `removeHome=true` passes `-r` to wipe /home/<name> and the mail spool;
- * default false leaves the home dir intact in case the operator changes
- * their mind. The agent itself refuses to touch `root` and reserved system
- * accounts; we mirror those guards client-side for a faster, clearer error.
- */
 export async function deleteSystemUserAction(
   name: string,
   removeHome: boolean,

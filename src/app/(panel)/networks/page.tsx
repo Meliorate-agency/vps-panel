@@ -86,7 +86,6 @@ function memberRow(
         )}
       </div>
     ),
-    // Location under the latency, from the IP the server's address resolves to.
     latency: (
       <div className={local.latency}>
         {rtt && <span className={local.nowrap}>{rtt}</span>}
@@ -208,8 +207,6 @@ function NetworkCard({
 }
 
 export default async function NetworksPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const id = nodeIdentity();
   const own = ownUrl();

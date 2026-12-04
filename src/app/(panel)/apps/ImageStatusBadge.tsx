@@ -8,18 +8,12 @@ import styles from "@/components/page.module.css";
 
 type UpdateResult = { ok: true; taskId: string } | { ok: false; error: string };
 
-/**
- * The Updates cell of a Docker app on /apps: whether the registry has a newer
- * build of its image tag. "Update" pulls it and moves the app onto it (rolled
- * back if it does not come up), then opens the task log.
- */
 export default function ImageStatusBadge({
   appName,
   status,
   updateAction,
 }: {
   appName: string;
-  /** undefined when the check failed outright. */
   status: DockerImageStatus | undefined;
   updateAction: (name: string) => Promise<UpdateResult>;
 }) {

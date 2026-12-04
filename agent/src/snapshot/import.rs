@@ -1,15 +1,3 @@
-//! Importing a server snapshot on a freshly installed panel: this server
-//! takes over everything the old one hosted.
-//!
-//! The files go back where they were (site configs, app units, certificates
-//! and app env files hold no IP address, so the same paths work here), the
-//! databases are loaded, the DNS zones move to this server's addresses, and
-//! then nginx, the apps, mail and the rest are started. Each step is written
-//! to a journal, so a failed import is resumed where it stopped, or
-//! discarded. A snapshot is trusted like a backup: importing one gives it
-//! the server (it brings root's SSH keys, units and cron jobs), so only
-//! import snapshots you made.
-
 use super::archive;
 use super::format::{self, Manifest, OpenError};
 use super::merge;
@@ -28,9 +16,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Root-only staging, outside the panel's own folder; on the same
-/// filesystem as /srv and /var on a usual VPS, so files are renamed into
-/// place rather than copied.
 pub const IMPORT_DIR: &str = "/var/lib/vps-panel-import";
 
 #[derive(Deserialize)]
@@ -43,8 +28,6 @@ pub struct PreflightReq {
 pub struct ImportReq {
     pub name: String,
     pub passphrase: String,
-    /// This server replaces the old one for good: it takes the old server's
-    /// My Networks identity and networks too.
     #[serde(default)]
     pub replaces_old: bool,
 }
@@ -52,7 +35,6 @@ pub struct ImportReq {
 #[derive(Serialize, Clone, Debug)]
 pub struct Check {
     pub id: &'static str,
-    /// "ok", "warn" or "block".
     pub level: &'static str,
     pub message: String,
 }
@@ -62,8 +44,6 @@ pub struct Preflight {
     pub manifest: Manifest,
     pub checks: Vec<Check>,
     pub can_import: bool,
-    /// An earlier import of this snapshot stopped part way: importing again
-    /// continues it.
     pub resumable: bool,
     pub done_steps: Vec<String>,
 }
@@ -77,64 +57,35 @@ struct Journal {
     created_dbs: Vec<String>,
     created_pg_dbs: Vec<String>,
     created_users: Vec<String>,
-    /// Paths this import put in place (for discard).
     placed: Vec<String>,
-    /// uid / gid -> name on the old server (from the archive's headers).
     uid_names: BTreeMap<u32, String>,
     gid_names: BTreeMap<u32, String>,
-    /// Zone ids (pdns) taken over, for the DNS moves.
     zone_ids: Vec<i64>,
     zones: Vec<String>,
-    /// The schemas (pdns, mail) whose rows are merged into this server's:
-    /// a resumed dns-mail step does not merge them again.
     merged_schemas: Vec<String>,
-    /// Folders (Docker volumes, Redis) emptied for the snapshot's copy: a
-    /// resumed step does not empty them again, which would delete what the
-    /// first attempt had already moved in.
     emptied: Vec<String>,
-    /// What this server had where the snapshot put its own files: moved
-    /// aside under the staging's `replaced/`; Discard puts them back.
     replaced: Vec<String>,
-    /// Mail domains (virtual_domains ids) this import created, for Discard.
     mail_domain_ids: Vec<i64>,
-    /// This panel's own zone as it was, when the snapshot's copy of it took
-    /// its place (make_way_for_own_zone), for Discard.
     own_zone: Option<SavedZone>,
-    /// The panel hostname's records are back in the snapshot's copy of the
-    /// own zone (keep_own_host_records): a resume does not do it again.
     own_host_kept: bool,
-    /// The MariaDB accounts of users.sql this server did not have before it
-    /// ran, as written there. None until the mariadb step gets to users.sql;
-    /// Discard drops these and no other.
     new_db_accounts: Option<Vec<String>>,
-    /// A Discard of this import stopped part way: only Discard again goes
-    /// on from here, an import would redo what it already undid.
     discarding: bool,
     notes: Vec<String>,
     finished: bool,
 }
 
-/// One PowerDNS zone as it was: enough to make it again.
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 struct SavedZone {
-    /// Its domains.id here: a zone of that name with another id is the
-    /// snapshot's copy, which an earlier attempt took.
     id: i64,
     name: String,
-    /// domains.type (NATIVE, MASTER, ...).
     kind: String,
-    /// The panel hostname that lives in it: its A/AAAA stay this server's.
     host: String,
     records: Vec<ZoneRecord>,
-    /// kind, content.
     meta: Vec<(Option<String>, Option<String>)>,
-    /// Its DNSSEC keys: without them a signed zone comes back unsigned while
-    /// the parent zone still has its DS record.
     keys: Vec<ZoneKey>,
 }
 
-/// One pdns.records row.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 struct ZoneRecord {
@@ -147,10 +98,8 @@ struct ZoneRecord {
     auth: Option<i64>,
 }
 
-/// name, type, content, ttl, prio, disabled, auth, as read from pdns.records.
 type ZoneRecordRow = (Option<String>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
-/// flags, active, published, content of a cryptokeys row.
 type CryptoKeyRow = (i64, Option<i64>, Option<i64>, Option<String>);
 
 impl From<ZoneRecordRow> for ZoneRecord {
@@ -159,7 +108,6 @@ impl From<ZoneRecordRow> for ZoneRecord {
     }
 }
 
-/// One pdns.cryptokeys row.
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 struct ZoneKey {
@@ -182,8 +130,6 @@ async fn load_journal(stem: &str) -> Option<Journal> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// An import of this snapshot stopped part way: it can be continued or
-/// discarded.
 pub(crate) async fn unfinished(stem: &str) -> bool {
     load_journal(stem).await.is_some_and(|j| !j.finished)
 }
@@ -192,7 +138,6 @@ async fn save_journal(j: &Journal) -> AgentResult<()> {
     crate::fs_atomic::write(&journal_path(&j.snapshot), &serde_json::to_vec_pretty(j).unwrap_or_default(), 0o600).await
 }
 
-/// The snapshot file, made here or pulled.
 async fn locate(stem: &str) -> AgentResult<PathBuf> {
     if !format::is_valid_stem(stem) {
         return Err(AgentError::Invalid("not a snapshot name".into()));
@@ -221,8 +166,6 @@ async fn read_manifest(path: &Path, passphrase: &str) -> AgentResult<Manifest> {
         .map_err(|e| AgentError::Other(anyhow::anyhow!("manifest: {e}")))?
         .map_err(open_error)
 }
-
-// --------------------------------------------------------------- preflight
 
 pub async fn preflight(State(state): State<AppState>, Json(req): Json<PreflightReq>) -> AgentResult<Json<Preflight>> {
     let path = locate(&req.name).await?;
@@ -342,7 +285,6 @@ async fn checks(state: &AppState, m: &Manifest, resuming: bool, file_size: u64) 
     out
 }
 
-/// What makes this panel not fresh: anything an import would collide with.
 async fn occupied(state: &AppState) -> Vec<String> {
     let mut busy = Vec::new();
     let counts = state.panel_db.with(|c| {
@@ -383,7 +325,6 @@ async fn occupied(state: &AppState) -> Vec<String> {
         }
         let panel_host = state.config.panel_host.to_lowercase();
         let zones: Vec<String> = conn.query("SELECT name FROM pdns.domains").await.unwrap_or_default();
-        // The zone of this panel's own name (the setup wizard can make it).
         let foreign: Vec<String> = zones
             .into_iter()
             .filter(|z| {
@@ -397,8 +338,6 @@ async fn occupied(state: &AppState) -> Vec<String> {
     }
     busy
 }
-
-// ----------------------------------------------------------------- import
 
 pub async fn start(State(state): State<AppState>, Json(req): Json<ImportReq>) -> AgentResult<Json<crate::ipc::TaskAccepted>> {
     super::export::refuse_overlap(&state)?;
@@ -436,8 +375,6 @@ pub async fn start(State(state): State<AppState>, Json(req): Json<ImportReq>) ->
             Ok(()) => {
                 task.log("the import is done; the panel restarts in a few seconds and asks you to sign in with the old server's login");
                 task.finish(true);
-                // Every startup check (privacy, mail routing, webmail) runs
-                // against what was imported; this task has ended by then.
                 let _ = exec::run(
                     "systemd-run",
                     [
@@ -494,8 +431,6 @@ async fn run(
             "accounts" => step_accounts(&stage, j, task).await?,
             "files" => step_files(state, &stage, j, task).await?,
             "panel-a" => {
-                // This panel's records as they were, for Discard. Taken once:
-                // a resumed step must not copy what part A already wrote.
                 let before = stage.join("panel-before.db");
                 if !before.exists() {
                     let target = before.to_string_lossy().into_owned();
@@ -522,8 +457,6 @@ async fn run(
     j.finished = true;
     save_journal(j).await?;
     summary(m, j, task);
-    // The staging held a decrypted copy of everything: it goes now. The
-    // journal goes with it.
     let _ = tokio::fs::remove_dir_all(&stage).await;
     Ok(())
 }
@@ -553,10 +486,7 @@ fn summary(m: &Manifest, j: &Journal, task: &TaskHandle) {
     }
 }
 
-// ------------------------------------------------------------------ steps
-
 async fn step_unpack(file: &Path, passphrase: &str, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
-    // A half unpack from an earlier attempt starts over.
     for sub in ["fs", "db", "panel", "system"] {
         let _ = tokio::fs::remove_dir_all(stage.join(sub)).await;
     }
@@ -585,7 +515,6 @@ async fn step_unpack(file: &Path, passphrase: &str, stage: &Path, j: &mut Journa
 
 type Unpacked = (BTreeMap<u32, String>, BTreeMap<u32, String>, Vec<String>);
 
-/// The paths the snapshot's sections start at (from the staged manifest).
 fn manifest_roots(stage: &Path) -> Vec<String> {
     let m: Manifest = std::fs::read(stage.join(format::MANIFEST))
         .ok()
@@ -594,12 +523,6 @@ fn manifest_roots(stage: &Path) -> Vec<String> {
     m.sections.into_iter().flat_map(|s| s.paths).collect()
 }
 
-/// The folders above each section root (/etc above /etc/nginx, /var/lib
-/// above /var/lib/rspamd/dkim) have no entry in the archive: the unpack
-/// made them with the agent's umask (0770, root's). They become 0755
-/// root:root, what such a folder is on a fresh server, in case one is
-/// created here. Folders inside a root keep the mode they had. Returns
-/// how many were set.
 fn normalize_implicit_dirs(fs_root: &Path, roots: &[String]) -> usize {
     use std::os::unix::fs::PermissionsExt;
     let within_root = |p: &Path| roots.iter().any(|r| p.starts_with(r));
@@ -661,8 +584,6 @@ fn unpack(file: &Path, passphrase: &str, stage: &Path) -> AgentResult<Unpacked> 
                 groups.entry(gid as u32).or_insert_with(|| g.to_string());
             }
         }
-        // unpack_in refuses `..` and absolute paths: nothing lands outside
-        // the staging folder.
         if !entry.unpack_in(stage)? {
             return Err(AgentError::Invalid(format!("the snapshot holds a path outside its folders: {name}")));
         }
@@ -691,7 +612,6 @@ async fn container_exists(name: &str) -> bool {
     exec::run("docker", ["inspect", "--type=container", name]).await.is_ok()
 }
 
-/// A's quick-install containers (named like their recipe).
 const CONTAINER_RECIPES: &[&str] = &["qdrant", "pgadmin", "phpmyadmin", "roundcube", "n8n"];
 
 fn old_containers(stage: &Path) -> Vec<String> {
@@ -706,7 +626,6 @@ fn old_containers(stage: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Runs a quick-install recipe and waits for its task.
 async fn install(state: &AppState, slug: &str, task: &TaskHandle) -> AgentResult<()> {
     task.log(format!("installing {slug}"));
     let accepted = crate::handlers::quick_install::run(State(state.clone()), AxPath(slug.to_string())).await?;
@@ -764,7 +683,6 @@ async fn group_exists(name: &str) -> bool {
     exec::run("getent", ["group", name]).await.is_ok()
 }
 
-/// Accounts made on the old server's /users page, with their passwords.
 async fn step_accounts(stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let users = read_json(&stage.join("system/users.json"));
     for u in users.as_array().cloned().unwrap_or_default() {
@@ -801,16 +719,11 @@ async fn step_accounts(stage: &Path, j: &mut Journal, task: &TaskHandle) -> Agen
     Ok(())
 }
 
-/// Where each part of fs/ goes, and how.
 enum Place {
-    /// Into place; the snapshot's copy wins over one already here.
     Put,
-    /// Kept only for reference (this server's own configuration stays).
     Skip,
 }
 
-/// What the import does with `fs/<path>`; checked from the most specific
-/// rule down.
 fn placement(path: &str, own_panel_host: &str) -> Place {
     const SKIP: &[&str] = &[
         "/etc/postfix",
@@ -831,7 +744,6 @@ fn placement(path: &str, own_panel_host: &str) -> Place {
         return Place::Skip;
     }
     if path.starts_with("/etc/fail2ban/jail.d/") {
-        // The operator's ban policy; the rest is this install's own.
         return if path.ends_with("zzz-vps-panel-policy.conf") { Place::Put } else { Place::Skip };
     }
     if !own_panel_host.is_empty() && path == format!("/etc/vps-panel/certs/{own_panel_host}") {
@@ -840,10 +752,6 @@ fn placement(path: &str, own_panel_host: &str) -> Place {
     Place::Put
 }
 
-/// Moves `from` (a staged tree) onto `to`, merging folders.
-/// `aside`: where something this server has at a path goes when the
-/// snapshot's copy replaces it (recorded in `replaced`), so Discard can put
-/// it back; None removes it.
 fn place_tree(
     from: &Path,
     to: &Path,
@@ -867,22 +775,12 @@ fn place_tree(
             placed.push(rel);
         }
         Some(t) if from_meta.is_dir() && t.is_dir() && !t.file_type().is_symlink() => {
-            // A folder this server has already keeps its own mode and owner.
-            // Copying the staged folder's onto it turned /etc, /var and /root
-            // into 0770 root:root (the archive has no entry for a section's
-            // parent folders; the unpack made them with the agent's umask):
-            // no other user could read /etc/passwd, and MariaDB's socket
-            // logins, nginx's workers and the rest stopped working.
             for e in std::fs::read_dir(from)? {
                 let e = e?;
                 place_tree(&e.path(), &to.join(e.file_name()), placed, own_panel_host, aside, replaced)?;
             }
         }
         Some(t) => {
-            // A file (or a folder of another kind) here already: the
-            // snapshot's copy replaces it. Discard deleted the snapshot's
-            // copy and so left the server without the file it had (a fresh
-            // install's cron file, a MariaDB drop-in): it is kept aside.
             match aside {
                 Some(dir) => {
                     let keep = dir.join(rel.trim_start_matches('/'));
@@ -902,14 +800,6 @@ fn place_tree(
     Ok(())
 }
 
-/// Replaces `live`'s content with the staged copy at `staged` (a Docker
-/// volume's data, Redis's folder). `live` is emptied once, and that is in the
-/// journal (under `key`) before anything moves; then every staged entry is
-/// moved in and the staged folder removed. A resumed import so moves only what
-/// is still staged and never empties `live` again: emptying it a second time
-/// deleted what the first attempt had already moved in, with no copy left.
-/// `keep_owner` gives `live` the staged folder's owner (a volume's: the
-/// container's user).
 async fn fill_from_stage(staged: &Path, live: &Path, key: &str, keep_owner: bool, j: &mut Journal) -> AgentResult<()> {
     if !j.emptied.iter().any(|k| k == key) {
         let live2 = live.to_path_buf();
@@ -927,7 +817,6 @@ async fn fill_from_stage(staged: &Path, live: &Path, key: &str, keep_owner: bool
     Ok(())
 }
 
-/// Removes everything inside `dir`, not `dir` itself.
 fn empty_dir(dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -937,8 +826,6 @@ fn empty_dir(dir: &Path) {
     }
 }
 
-/// Moves every entry of `staged` into `live`, then removes `staged`. An entry
-/// an interrupted move left half done in `live` is replaced by the staged one.
 fn move_children(staged: &Path, live: &Path, keep_owner: bool) -> std::io::Result<usize> {
     std::fs::create_dir_all(live)?;
     if keep_owner {
@@ -963,7 +850,6 @@ fn move_children(staged: &Path, live: &Path, keep_owner: bool) -> std::io::Resul
     Ok(n)
 }
 
-/// rename(2), or a copy when the staging is on another filesystem.
 fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
@@ -979,8 +865,6 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The old server's uid / gid -> this server's, by name. Numbers that mean
-/// the same here are left out.
 fn owner_maps(j: &Journal) -> (HashMap<u32, u32>, HashMap<u32, u32>, Vec<String>) {
     let mut uids = HashMap::new();
     let mut gids = HashMap::new();
@@ -1012,7 +896,6 @@ fn owner_maps(j: &Journal) -> (HashMap<u32, u32>, HashMap<u32, u32>, Vec<String>
     (uids, gids, unknown)
 }
 
-/// Gives every file under `root` this server's owner of the same name.
 fn remap_owners(root: &Path, uids: &HashMap<u32, u32>, gids: &HashMap<u32, u32>) -> u64 {
     if uids.is_empty() && gids.is_empty() {
         return 0;
@@ -1041,9 +924,6 @@ async fn step_files(state: &AppState, stage: &Path, j: &mut Journal, task: &Task
     let own_host = crate::server_ip::panel_host_now(&state.config.panel_host).await.to_lowercase();
     let fs2 = fs_root.clone();
     let host2 = own_host.clone();
-    // What was moved before an error comes back with it: those trees still
-    // get this server's owners and go in the journal (for discard), since a
-    // resumed import will not find them in the staging again.
     let aside = stage.join("replaced");
     let (placed, replaced, failed) = tokio::task::spawn_blocking(move || {
         let mut placed = Vec::new();
@@ -1088,8 +968,6 @@ async fn step_files(state: &AppState, stage: &Path, j: &mut Journal, task: &Task
     Ok(())
 }
 
-/// root's SSH: the old server's keys are ADDED (never replacing the key
-/// that reaches this server), its deploy keys and Host aliases come over.
 async fn merge_root_ssh(stage: &Path, task: &TaskHandle) {
     let from = stage.join("fs/root/.ssh");
     let Ok(mut rd) = tokio::fs::read_dir(&from).await else { return };
@@ -1104,7 +982,6 @@ async fn merge_root_ssh(stage: &Path, task: &TaskHandle) {
                 let mut ours = tokio::fs::read_to_string(&target).await.unwrap_or_default();
                 let mut added = 0;
                 if name == "config" {
-                    // Whole Host blocks the config does not have yet.
                     for block in host_blocks(&theirs) {
                         if !ours.contains(block.lines().next().unwrap_or("")) {
                             if !ours.is_empty() && !ours.ends_with('\n') {
@@ -1146,7 +1023,6 @@ async fn merge_root_ssh(stage: &Path, task: &TaskHandle) {
     }
 }
 
-/// `Host ...` blocks of an ssh config, each with its lines.
 fn host_blocks(config: &str) -> Vec<String> {
     let mut blocks: Vec<String> = Vec::new();
     for line in config.lines() {
@@ -1176,7 +1052,6 @@ async fn step_mariadb(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jour
     if !dir.exists() {
         return Ok(());
     }
-    // Databases first (the grants name them), accounts after.
     j.created_dbs = m.inventory.mariadb_databases.clone();
     save_journal(j).await?;
     let mut rd = tokio::fs::read_dir(&dir).await?;
@@ -1194,10 +1069,6 @@ async fn step_mariadb(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jour
     }
     let users = dir.join("users.sql");
     if users.exists() {
-        // users.sql leaves an account this server has alone (CREATE USER IF
-        // NOT EXISTS), so Discard may drop only the ones it makes. Which
-        // those are is taken once, before it runs: a resume finds the first
-        // attempt's accounts here already.
         if j.new_db_accounts.is_none() {
             let sql = tokio::fs::read_to_string(&users).await?;
             let mut conn = state.mariadb.pool().get_conn().await?;
@@ -1229,18 +1100,11 @@ async fn step_dns_mail(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jou
         if !data.exists() {
             continue;
         }
-        // Merged by an earlier attempt of this step: merging again would
-        // find every name here already and take nothing.
         if j.merged_schemas.iter().any(|s| s == schema) {
             task.log(format!("{schema}: merged earlier"));
-            // The attempt that merged it may have stopped before its scratch
-            // copy went.
             let mut conn = pool.get_conn().await?;
             conn.query_drop(format!("DROP DATABASE IF EXISTS `{scratch}`")).await?;
             drop(conn);
-            // A resume whose first attempt merged pdns but stopped before this
-            // server's hostname records went back: they go back now, before
-            // the mail part can stop the step again (no-op once done).
             if schema == "pdns" {
                 keep_own_host(pool, j).await?;
             }
@@ -1258,12 +1122,7 @@ async fn step_dns_mail(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jou
             }
         }
         let merged = merge::merge_schema(pool, scratch, live, parent, "name", children).await?;
-        // What the merge took goes in the journal before anything else can
-        // fail: a resume then does not merge again (which would take nothing
-        // and lose these ids), and the ids are what the IP moves and Discard
-        // work on.
         if schema == "pdns" {
-            // ids (by old id) and taken are in the same order.
             for (id, zone) in merged.ids.values().zip(&merged.taken) {
                 record_zone(j, *id, zone);
             }
@@ -1271,7 +1130,6 @@ async fn step_dns_mail(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jou
         if schema == "mail" {
             j.mail_domain_ids.extend(merged.ids.values().copied());
         }
-        // A zone this import took earlier is not "this server's own".
         let kept: Vec<&String> = merged
             .skipped
             .iter()
@@ -1285,9 +1143,6 @@ async fn step_dns_mail(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jou
         }
         j.merged_schemas.push(schema.to_string());
         save_journal(j).await?;
-        // Right away, not after the mail part: if that fails, the panel
-        // hostname must not go on resolving to the old server, which would
-        // keep the operator from the panel that resumes or discards.
         if schema == "pdns" {
             keep_own_host(pool, j).await?;
         }
@@ -1300,11 +1155,8 @@ async fn step_dns_mail(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jou
         ));
     }
 
-    // A resume whose pdns merge an earlier attempt recorded, but which stopped
-    // before the hostname's records were back: done here (a no-op once done).
     keep_own_host(pool, j).await?;
 
-    // The zones move to this server's addresses.
     let own = crate::handlers::dns::own_addrs(state).await;
     let old_v4: Vec<String> = m.source.ipv4.iter().cloned().collect();
     match &own.v4 {
@@ -1344,26 +1196,14 @@ async fn step_dns_mail(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jou
             ));
         }
     }
-    // DNSSEC zones are signed again for their moved records.
     for zone in &j.zones {
         let _ = exec::run("pdnsutil", ["rectify-zone", zone.as_str()]).await;
     }
-    // PowerDNS learns of zones written straight into its database only when
-    // its zone list refreshes (every 5 minutes): until then it answered
-    // REFUSED for them, and its packet cache kept that answer. Rediscover
-    // first, then empty the cache.
     let _ = exec::run("pdns_control", ["rediscover"]).await;
     let _ = exec::run("pdns_control", ["purge"]).await;
     Ok(())
 }
 
-/// This panel's own zone (the one its hostname is in: the occupancy check
-/// lets a fresh panel have it) when the snapshot has a zone of that name too.
-/// The merge skips a name that is here already, so the old server's records
-/// for the domain (its sites, MX, DKIM, SPF) were dropped and only a note
-/// said so. The zone as it is goes in the journal (Discard makes it again)
-/// and out of PowerDNS, so the merge takes the snapshot's; the records for
-/// this panel's hostname are put back after it (keep_own_host_records).
 async fn make_way_for_own_zone(
     state: &AppState,
     pool: &mysql_async::Pool,
@@ -1372,7 +1212,6 @@ async fn make_way_for_own_zone(
 ) -> AgentResult<Option<String>> {
     let mut conn = pool.get_conn().await?;
     let saved = match j.own_zone.clone() {
-        // Saved by an earlier attempt: only its removal may be left to do.
         Some(saved) => saved,
         None => {
             let host = state.config.panel_host.to_lowercase();
@@ -1421,8 +1260,6 @@ async fn make_way_for_own_zone(
     let Some(id) = id else {
         return Ok(None);
     };
-    // A zone of that name that is not the saved one is the snapshot's copy,
-    // which an earlier attempt of this step took: it stays.
     if !is_servers_own_zone(id, &saved, &j.zone_ids) {
         return Ok(None);
     }
@@ -1438,9 +1275,6 @@ async fn make_way_for_own_zone(
     )))
 }
 
-/// The panel hostname keeps this server's addresses in the snapshot's copy
-/// of its zone. Only once the pdns merge is in the journal, and only once: a
-/// call that finds it done (or the merge not yet recorded) does nothing.
 async fn keep_own_host(pool: &mysql_async::Pool, j: &mut Journal) -> AgentResult<()> {
     let Some(saved) = j.own_zone.clone() else {
         return Ok(());
@@ -1454,7 +1288,6 @@ async fn keep_own_host(pool: &mysql_async::Pool, j: &mut Journal) -> AgentResult
         .await?;
     drop(conn);
     if let Some(id) = found.filter(|id| !is_servers_own_zone(*id, &saved, &j.zone_ids)) {
-        // Taken by an attempt that stopped before its ids were saved.
         if !j.zone_ids.contains(&id) {
             record_zone(j, id, &saved.name);
             save_journal(j).await?;
@@ -1466,16 +1299,11 @@ async fn keep_own_host(pool: &mysql_async::Pool, j: &mut Journal) -> AgentResult
     Ok(())
 }
 
-/// The A/AAAA records of this panel's hostname, as they were in its own
-/// zone, in the snapshot's copy of that zone (`zone_id`) in place of what
-/// the snapshot has for that name.
 async fn keep_own_host_records(pool: &mysql_async::Pool, zone_id: i64, saved: &SavedZone) -> AgentResult<()> {
     let ours = own_host_records(saved);
     if ours.is_empty() {
         return Ok(());
     }
-    // One transaction that removes what it adds: running it again (a resume
-    // after it failed) leaves the same records.
     let mut conn = pool.get_conn().await?;
     let mut tx = conn.start_transaction(mysql_async::TxOpts::default()).await?;
     for kind in ["A", "AAAA"] {
@@ -1499,7 +1327,6 @@ async fn keep_own_host_records(pool: &mysql_async::Pool, zone_id: i64, saved: &S
     Ok(())
 }
 
-/// The A/AAAA records of the panel hostname in a saved zone.
 fn own_host_records(saved: &SavedZone) -> Vec<&ZoneRecord> {
     saved
         .records
@@ -1509,9 +1336,6 @@ fn own_host_records(saved: &SavedZone) -> Vec<&ZoneRecord> {
         .collect()
 }
 
-/// Whether the zone `found` (of the saved zone's name) is this server's own
-/// one rather than the snapshot's copy of it. A journal from before ids were
-/// saved tells them apart by the ids this import took.
 fn is_servers_own_zone(found: i64, saved: &SavedZone, taken: &[i64]) -> bool {
     if saved.id != 0 {
         found == saved.id
@@ -1520,8 +1344,6 @@ fn is_servers_own_zone(found: i64, saved: &SavedZone, taken: &[i64]) -> bool {
     }
 }
 
-/// A zone the import took, in the journal. A zone of that name there
-/// already gets the new id: the old one names a zone that is gone.
 fn record_zone(j: &mut Journal, id: i64, zone: &str) {
     match j.zones.iter().position(|z| z.eq_ignore_ascii_case(zone)) {
         Some(at) if at < j.zone_ids.len() => j.zone_ids[at] = id,
@@ -1532,15 +1354,11 @@ fn record_zone(j: &mut Journal, id: i64, zone: &str) {
     }
 }
 
-/// Puts a saved zone back as it was (Discard), with its DNSSEC keys. A zone
-/// of that name that is not the saved one is the snapshot's copy, which the
-/// removal of the import's zones missed: it goes first.
 async fn restore_zone(conn: &mut mysql_async::Conn, saved: &SavedZone) -> AgentResult<()> {
     let here: Option<i64> = conn
         .exec_first("SELECT id FROM pdns.domains WHERE name = ?", (&saved.name,))
         .await?;
     if let Some(id) = here {
-        // A journal from before ids were saved cannot tell: leave it.
         if saved.id == 0 || id == saved.id {
             return Ok(());
         }
@@ -1581,10 +1399,6 @@ async fn restore_zone(conn: &mut mysql_async::Conn, saved: &SavedZone) -> AgentR
     Ok(())
 }
 
-/// The MariaDB accounts users.sql makes (`CREATE USER IF NOT EXISTS
-/// <account>`), as (account as written, user name, host). Only accounts
-/// written the way the export writes them: a quoted name and host, nothing
-/// else.
 fn created_accounts(sql: &str) -> Vec<(String, String, String)> {
     sql.lines()
         .filter_map(|line| {
@@ -1606,9 +1420,6 @@ fn created_accounts(sql: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// Of the accounts users.sql makes, the ones not among `here` (User, Host of
-/// mysql.user) and not a service account: the ones the import creates. A
-/// host differing only in case counts as here, so such an account is kept.
 fn new_accounts(listed: &[(String, String, String)], here: &[(String, String)]) -> Vec<String> {
     listed
         .iter()
@@ -1626,7 +1437,6 @@ async fn step_postgres(m: &Manifest, stage: &Path, j: &mut Journal, task: &TaskH
     let _ = exec::run("systemctl", ["start", "postgresql"]).await;
     let roles = dir.join("roles.sql");
     if roles.exists() {
-        // Errors such as an existing role are expected; psql goes on.
         let p = roles.to_string_lossy().into_owned();
         exec::run("bash", ["-c", r#"runuser -u postgres -- psql -X -q < "$1""#, "roles", p.as_str()]).await?;
     }
@@ -1640,7 +1450,6 @@ async fn step_postgres(m: &Manifest, stage: &Path, j: &mut Journal, task: &TaskH
         }
         let p = e.path().to_string_lossy().into_owned();
         task.log(format!("restoring PostgreSQL {n}"));
-        // From stdin: the staging is root's, the restore runs as postgres.
         if let Err(e) = exec::run(
             "bash",
             ["-c", r#"runuser -u postgres -- pg_restore --create --exit-on-error -d postgres < "$1""#, "restore", p.as_str()],
@@ -1684,8 +1493,6 @@ async fn step_docker(state: &AppState, stage: &Path, j: &mut Journal, task: &Tas
             let name = e.file_name().to_string_lossy().into_owned();
             let data = e.path().join("_data");
             let placed_key = format!("docker-volume:{name}");
-            // Filled by an earlier attempt of this step (its staged copy is
-            // gone by then).
             if !data.exists() || j.placed.contains(&placed_key) {
                 continue;
             }
@@ -1698,7 +1505,6 @@ async fn step_docker(state: &AppState, stage: &Path, j: &mut Journal, task: &Tas
             exec::run("docker", args.iter().map(String::as_str)).await?;
             let mount = exec::run("docker", ["volume", "inspect", "-f", "{{.Mountpoint}}", name.as_str()]).await?.stdout;
             let mount = PathBuf::from(mount.trim());
-            // Numeric owners stay: they are the container's users.
             fill_from_stage(&data, &mount, &placed_key, true, j).await?;
             j.placed.push(placed_key);
             save_journal(j).await?;
@@ -1714,8 +1520,6 @@ async fn step_docker(state: &AppState, stage: &Path, j: &mut Journal, task: &Tas
             ));
         }
     }
-    // Redis: its data folder is left out of the files step (placement skips
-    // it while redis-server runs) and filled here with the server stopped.
     let redis = stage.join("fs/var/lib/redis");
     const REDIS_KEY: &str = "redis:/var/lib/redis";
     if redis.exists() && !j.placed.iter().any(|p| p == REDIS_KEY) && has_cmd("redis-server").await {
@@ -1728,8 +1532,6 @@ async fn step_docker(state: &AppState, stage: &Path, j: &mut Journal, task: &Tas
         save_journal(j).await?;
         task.log("Redis data put back");
     }
-    // Docker apps: their image pulled or built again, from the restored
-    // settings and source.
     let apps: Vec<(String, String, u16, String)> = state
         .panel_db
         .with(|c| {
@@ -1763,7 +1565,6 @@ async fn step_docker(state: &AppState, stage: &Path, j: &mut Journal, task: &Tas
 
 async fn step_services(state: &AppState, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let _ = exec::run("systemctl", ["daemon-reload"]).await;
-    // A site whose config nginx refuses is set aside, not the import.
     let mut quarantined = Vec::new();
     for _ in 0..50 {
         match exec::run("nginx", ["-t"]).await {
@@ -1820,8 +1621,6 @@ async fn step_services(state: &AppState, j: &mut Journal, task: &TaskHandle) -> 
     Ok(())
 }
 
-/// A rule line from `ufw show added` (`ufw allow 8080/tcp comment 'x'`) as
-/// arguments, quotes respected.
 pub(crate) fn ufw_args(line: &str) -> Option<Vec<String>> {
     let rest = line.trim().strip_prefix("ufw ")?;
     let mut args = Vec::new();
@@ -1847,7 +1646,6 @@ pub(crate) fn ufw_args(line: &str) -> Option<Vec<String>> {
 }
 
 async fn step_settings(state: &AppState, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
-    // Firewall: the old server's extra allow rules.
     let fw = read_json(&stage.join("system/firewall.json"));
     let ours = exec::run("ufw", ["show", "added"]).await.map(|o| o.stdout).unwrap_or_default();
     let mut added = 0;
@@ -1866,8 +1664,6 @@ async fn step_settings(state: &AppState, stage: &Path, j: &mut Journal, task: &T
         task.log(format!("firewall: {added} allow rule(s) of the old server added"));
     }
 
-    // SSH server: port, idle timeout, password and root login, through the
-    // panel's own checks (they refuse a change nobody could log in after).
     if let Ok(text) = tokio::fs::read_to_string(stage.join("fs/etc/ssh/sshd_config.d/00-vps-panel.conf")).await {
         let mut port = None;
         let mut idle = None;
@@ -1902,7 +1698,6 @@ async fn step_settings(state: &AppState, stage: &Path, j: &mut Journal, task: &T
     }
 
     let settings = read_json(&stage.join("system/settings.json"));
-    // Swap, when this server has none.
     let swap_here = tokio::fs::read_to_string("/proc/swaps").await.unwrap_or_default().lines().count() > 1;
     let swap_kib: u64 = settings
         .get("swaps")
@@ -1922,7 +1717,6 @@ async fn step_settings(state: &AppState, stage: &Path, j: &mut Journal, task: &T
             Err(e) => j.notes.push(format!("swap was not made ({e})")),
         }
     }
-    // The MCP token (AI agents), if the old server had one in its .env.
     if let Some(token) = settings.pointer("/env/MCP_TOKEN").and_then(Value::as_str) {
         if let Err(e) = set_env_key(state, "MCP_TOKEN", token).await {
             j.notes.push(format!("MCP_TOKEN was not set ({e})"));
@@ -1943,7 +1737,6 @@ async fn wait_task(state: &AppState, id: &str) {
     }
 }
 
-/// Sets one `KEY=value` line of /etc/vps-panel/.env, keeping the rest.
 async fn set_env_key(state: &AppState, key: &str, value: &str) -> AgentResult<()> {
     if value.contains('\n') {
         return Err(AgentError::Invalid("value with a newline".into()));
@@ -1991,22 +1784,11 @@ async fn step_panel_b(state: &AppState, stage: &Path, replaces_old: bool, task: 
     Ok(())
 }
 
-// ----------------------------------------------------------------- discard
-
 #[derive(Deserialize)]
 pub struct DiscardReq {
     pub name: String,
 }
 
-/// Undoes what an unfinished import did, from its journal: its databases,
-/// accounts and placed files go, and its staging. Packages it installed
-/// stay. Reinstalling the server is the sure way back.
-///
-/// The staging holds the only copies of what the import replaced (this
-/// panel's own zone, the files moved aside, the panel records): when one of
-/// them cannot be put back, or something the import added cannot be removed,
-/// the staging stays with the journal, which keeps only what is still to do,
-/// and Discard says so and can be run again.
 pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>) -> AgentResult<Json<crate::ipc::OkResponse>> {
     if state.tasks.any_live_with_prefix("snapshots.") {
         return Err(AgentError::Conflict("a snapshot task is running".into()));
@@ -2022,12 +1804,9 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
         return Err(AgentError::Conflict("that import finished; there is nothing to discard".into()));
     }
     let stage = staging(&req.name);
-    // From here on the import cannot be resumed: it would redo what this
-    // undoes.
     j.discarding = true;
     let _ = save_journal(&j).await;
     let mut not_back: Vec<String> = Vec::new();
-    // The units it put in place stop before their files go.
     for p in &j.placed {
         if let Some(unit) = p.strip_prefix("/etc/systemd/system/") {
             if !unit.contains('/') && (unit.ends_with(".service") || unit.ends_with(".timer")) {
@@ -2037,10 +1816,6 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
     }
     match state.mariadb.pool().get_conn().await {
         Ok(mut conn) => {
-            // Each list keeps only what could not be removed, for a second
-            // Discard to try again; what went is dropped from it. Deleting
-            // by id again is safe: InnoDB never hands out an auto-increment
-            // id twice, so a kept id cannot name the zone put back below.
             for db in std::mem::take(&mut j.created_dbs) {
                 if crate::handlers::databases::is_reserved_db(&db) {
                     continue;
@@ -2049,8 +1824,6 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
                     j.created_dbs.push(db);
                 }
             }
-            // Only the accounts users.sql made: one this server had already
-            // stays (the service accounts are never in the list).
             if let Some(accounts) = j.new_db_accounts.take() {
                 let mut left = Vec::new();
                 for account in accounts {
@@ -2068,8 +1841,6 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
                     j.zones.push(names.get(at).cloned().unwrap_or_default());
                 }
             }
-            // Mail domains it made; their mailboxes and forwarders go with
-            // them (ON DELETE CASCADE).
             for id in std::mem::take(&mut j.mail_domain_ids) {
                 if conn.exec_drop("DELETE FROM mail.virtual_domains WHERE id = ?", (id,)).await.is_err() {
                     j.mail_domain_ids.push(id);
@@ -2078,12 +1849,9 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
             if let Some(what) = not_removed(&j) {
                 not_back.push(format!("what the import added could not all be removed ({what})"));
             }
-            // This panel's own zone, which the snapshot's copy replaced.
             if let Some(saved) = j.own_zone.clone() {
                 match restore_zone(&mut conn, &saved).await {
                     Ok(()) => {
-                        // Sets auth and ordername the way PowerDNS needs them
-                        // to sign the zone with its keys again.
                         if let Err(e) = exec::run("pdnsutil", ["rectify-zone", saved.name.as_str()]).await {
                             tracing::warn!(zone = %saved.name, error = %e, "discard: could not rectify the zone");
                         }
@@ -2108,12 +1876,9 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
     }
     let _ = exec::run("pdns_control", ["rediscover"]).await;
     let _ = exec::run("pdns_control", ["purge"]).await;
-    // The panel's records as they were before part A: its apps, sites and
-    // domains go, so the panel counts as freshly installed again.
     let before = stage.join("panel-before.db");
     if before.exists() {
         match state.panel_db.with(|c| merge::restore_panel_part_a(c, &before)) {
-            // Back: a second Discard has nothing to put back here.
             Ok(()) => {
                 let _ = tokio::fs::remove_file(&before).await;
             }
@@ -2133,15 +1898,9 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
         let _ = exec::run("userdel", [u.as_str()]).await;
     }
     j.created_users.clear();
-    // A path that also held something of this server's is left to the loop
-    // over `replaced` below, which swaps the original back in: removing it
-    // here would, on a second Discard, delete the original put back.
     let mut not_removed_paths = Vec::new();
     for p in std::mem::take(&mut j.placed).into_iter().rev() {
         if let Some(vol) = p.strip_prefix("docker-volume:") {
-            // Best effort, and not kept for another try: Discard does not
-            // remove the containers the import set up, and a volume one of
-            // them uses cannot go. Keeping it would make every Discard fail.
             if exec::run("docker", ["volume", "rm", vol]).await.is_err() {
                 tracing::warn!(volume = %vol, "discard: Docker volume left in place (a container uses it)");
             }
@@ -2151,7 +1910,6 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
             continue;
         }
         let path = Path::new(&p);
-        // Only what the import put there, never a top-level system folder.
         if path.components().count() < 3 {
             continue;
         }
@@ -2160,12 +1918,10 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
         } else {
             tokio::fs::remove_file(path).await
         };
-        // Kept for a second Discard while it is still there.
         if removed.is_err() && tokio::fs::symlink_metadata(path).await.is_ok() {
             not_removed_paths.push(p);
         }
     }
-    // In the order they were placed, as a second Discard walks them backwards.
     not_removed_paths.reverse();
     if !not_removed_paths.is_empty() {
         not_back.push(format!(
@@ -2176,13 +1932,11 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
     }
     j.placed = not_removed_paths;
     let _ = save_journal(&j).await;
-    // What this server had where the snapshot's files went.
     let mut left = Vec::new();
     for p in std::mem::take(&mut j.replaced) {
         let kept = stage.join("replaced").join(p.trim_start_matches('/'));
         let path = PathBuf::from(&p);
         if tokio::fs::symlink_metadata(&kept).await.is_err() {
-            // Put back by an earlier Discard.
             continue;
         }
         if !matches!(tokio::task::spawn_blocking(move || put_back(&kept, &path)).await, Ok(Ok(()))) {
@@ -2208,8 +1962,6 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
     Ok(Json(crate::ipc::OkResponse::default()))
 }
 
-/// Removes a zone the import took, with its records, in one transaction: a
-/// zone is either gone or still whole for a second Discard.
 async fn delete_zone(conn: &mut mysql_async::Conn, id: i64) -> AgentResult<()> {
     let mut tx = conn.start_transaction(mysql_async::TxOpts::default()).await?;
     for t in ["records", "domainmetadata", "cryptokeys", "comments"] {
@@ -2220,8 +1972,6 @@ async fn delete_zone(conn: &mut mysql_async::Conn, id: i64) -> AgentResult<()> {
     Ok(())
 }
 
-/// What a Discard could not remove from MariaDB (kept in the journal for the
-/// next one), for its message; None when all of it went.
 fn not_removed(j: &Journal) -> Option<String> {
     let mut parts = Vec::new();
     if !j.created_dbs.is_empty() {
@@ -2248,11 +1998,6 @@ fn not_removed(j: &Journal) -> Option<String> {
     }
 }
 
-/// Puts back what this server had at `path`, kept aside at `kept` when the
-/// snapshot's copy took its place. While `kept` is there, whatever is at
-/// `path` is the snapshot's copy (or what a stopped copy of the original
-/// left), so it goes first; a top-level path such as /srv included, as the
-/// original takes its place.
 fn put_back(kept: &Path, path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => std::fs::remove_dir_all(path)?,
@@ -2266,7 +2011,6 @@ fn put_back(kept: &Path, path: &Path) -> std::io::Result<()> {
     move_path(kept, path)
 }
 
-/// Discard still has MariaDB work to do from this journal.
 fn mariadb_left(j: &Journal) -> bool {
     !j.created_dbs.is_empty()
         || j.new_db_accounts.as_ref().is_some_and(|a| !a.is_empty())
@@ -2334,7 +2078,6 @@ mod tests {
         std::fs::write(to.join("apps/shop/app.js"), b"old").unwrap();
         std::fs::write(to.join("apps/keep.txt"), b"here").unwrap();
         use std::os::unix::fs::PermissionsExt;
-        // The staged parent made by the unpack (0770), the folder here 0755.
         std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o770)).unwrap();
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut placed = Vec::new();
@@ -2361,7 +2104,6 @@ mod tests {
         std::fs::create_dir_all(&live).unwrap();
         std::fs::write(live.join("dump.rdb"), b"fresh install").unwrap();
         std::fs::write(live.join("stray"), b"x").unwrap();
-        // First attempt: emptied, then filled; the staged folder is gone.
         empty_dir(&live);
         assert_eq!(move_children(&staged, &live, false).unwrap(), 2);
         assert_eq!(std::fs::read(live.join("dump.rdb")).unwrap(), b"old server");
@@ -2369,8 +2111,6 @@ mod tests {
         assert!(!live.join("stray").exists());
         assert!(!staged.exists(), "nothing left staged for a resume to move again");
 
-        // An interrupted fill: one entry moved, one half copied. The resume
-        // (no second emptying) keeps the moved one and replaces the half one.
         let staged = tmp.path().join("stage2/vol/_data");
         let live = tmp.path().join("live2/vol");
         std::fs::create_dir_all(&staged).unwrap();
@@ -2430,8 +2170,6 @@ mod tests {
             ("root".to_string(), "localhost".to_string()),
             ("blog".to_string(), "localhost".to_string()),
         ];
-        // `app`@`localhost` was made on the Databases page before the import;
-        // `app`@`%` is another account; root is a service account.
         assert_eq!(new_accounts(&created_accounts(sql), &here), vec!["`shop`@`localhost`", "`app`@`%`"]);
         assert!(new_accounts(&created_accounts(sql), &[]).iter().all(|a| !a.contains("root")));
     }
@@ -2471,12 +2209,9 @@ mod tests {
     #[test]
     fn a_resume_never_takes_the_snapshots_copy_for_this_servers_zone() {
         let saved = own_zone_saved(7);
-        // The server's own zone is the saved id; the copy an earlier attempt
-        // took has a new one, whether or not its id reached the journal.
         assert!(is_servers_own_zone(7, &saved, &[]));
         assert!(!is_servers_own_zone(42, &saved, &[]));
         assert!(!is_servers_own_zone(42, &saved, &[42]));
-        // A journal from before ids were saved goes by the ids taken.
         let old = SavedZone { id: 0, ..saved };
         assert!(is_servers_own_zone(7, &old, &[42]));
         assert!(!is_servers_own_zone(42, &old, &[42]));
@@ -2524,8 +2259,6 @@ mod tests {
     fn discard_puts_the_original_back_over_the_snapshots_copy() {
         let tmp = tempfile::tempdir().unwrap();
         let aside = tmp.path().join("stage/replaced");
-        // This server's /srv was a link to a data volume; the snapshot's /srv
-        // folder took its place.
         let data = tmp.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let live = tmp.path().join("live");
@@ -2547,7 +2280,6 @@ mod tests {
         assert_eq!(std::fs::read_link(&srv).unwrap(), data, "the link is back");
         assert!(std::fs::symlink_metadata(&kept).is_err());
 
-        // A file whose snapshot copy an earlier Discard already removed.
         let kept = aside.join("etc/cron.d/job");
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, b"fresh install").unwrap();
@@ -2570,15 +2302,12 @@ mod tests {
             not_removed(&j).as_deref(),
             Some("databases shop; MariaDB accounts `shop`@`localhost`; DNS zones example.com; 1 mail domain(s)")
         );
-        // A journal whose zone names fell out of step still says how many.
         j.zones.clear();
         assert!(not_removed(&j).unwrap().contains("1 DNS zone(s)"));
     }
 
     #[test]
     fn redis_is_left_out_of_the_files_step() {
-        // The docker step puts it back (fill_from_stage), with redis-server
-        // stopped; place_tree must not be what moves it.
         assert!(matches!(placement("/var/lib/redis", ""), Place::Skip));
         assert!(matches!(placement("/var/lib/redis/dump.rdb", ""), Place::Skip));
     }
@@ -2600,7 +2329,6 @@ mod tests {
         for implicit in ["etc", "etc/systemd", "var", "var/lib", "var/lib/rspamd"] {
             assert_eq!(mode(implicit), 0o755, "{implicit}");
         }
-        // Roots and what is inside them are archive entries: untouched.
         assert_eq!(mode("etc/nginx"), 0o770);
         assert_eq!(mode("var/lib/rspamd/dkim"), 0o770);
     }

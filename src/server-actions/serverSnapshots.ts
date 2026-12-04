@@ -24,7 +24,6 @@ function plain(e: unknown): string {
   return agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
 }
 
-/** What a snapshot would hold and whether it fits on the disk. */
 export async function estimateSnapshotAction(includeDrive: boolean): Promise<EstimateResult> {
   await requireAdmin();
   try {
@@ -34,11 +33,6 @@ export async function estimateSnapshotAction(includeDrive: boolean): Promise<Est
   }
 }
 
-/**
- * Starts the export. The passphrase goes to the agent in the request body
- * and nowhere else: not into the audit row (not even hashed), a URL, the
- * database or a log.
- */
 export async function createSnapshotAction(
   passphrase: string,
   includeDrive: boolean,
@@ -63,10 +57,6 @@ export type LinkResult =
   | { ok: true; url: string; expiresAt: number; warning: string | null }
   | { ok: false; error: string };
 
-/**
- * A one-time link another server pulls `name` with. The link is returned
- * once; only a hash of its secret is kept.
- */
 export async function createLinkAction(name: string, ttlHours: number): Promise<LinkResult> {
   const s = await requireAdmin();
   if (!SNAPSHOT_NAME.test(name)) return { ok: false, error: "not a snapshot name" };
@@ -98,11 +88,6 @@ export async function revokeLinkAction(id: string): Promise<DeleteResult> {
   return { ok: true };
 }
 
-/**
- * On the NEW server: fetch a snapshot from the old one's link. The link is
- * `https://<panel>/api/snapshot-pull/<id>#<secret>`; the secret (fragment)
- * goes to the agent apart from the address and is not audited.
- */
 export async function pullSnapshotAction(link: string): Promise<StartResult> {
   const s = await requireAdmin();
   let url: URL;
@@ -132,8 +117,6 @@ export async function pullSnapshotAction(link: string): Promise<StartResult> {
 
 export type PreflightResult = { ok: true; preflight: ImportPreflight } | { ok: false; error: string };
 
-/** Opens a snapshot with its passphrase and says what it holds and whether
- *  this panel can import it. Changes nothing. */
 export async function preflightImportAction(name: string, passphrase: string): Promise<PreflightResult> {
   await requireAdmin();
   if (!SNAPSHOT_NAME.test(name)) return { ok: false, error: "not a snapshot name" };
@@ -145,10 +128,6 @@ export async function preflightImportAction(name: string, passphrase: string): P
   }
 }
 
-/**
- * Imports a snapshot: this server takes over everything the old one
- * hosted, its panel logins included. The passphrase goes to the agent only.
- */
 export async function startImportAction(name: string, passphrase: string, replacesOld: boolean): Promise<StartResult> {
   const s = await requireAdmin();
   if (!SNAPSHOT_NAME.test(name)) return { ok: false, error: "not a snapshot name" };
@@ -169,7 +148,6 @@ export async function startImportAction(name: string, passphrase: string, replac
   }
 }
 
-/** Undoes an import that stopped part way (its journal says what it did). */
 export async function discardImportAction(name: string): Promise<DeleteResult> {
   const s = await requireAdmin();
   if (!SNAPSHOT_NAME.test(name)) return { ok: false, error: "not a snapshot name" };
@@ -189,8 +167,6 @@ export async function deleteSnapshotAction(name: string): Promise<DeleteResult> 
   if (!SNAPSHOT_NAME.test(name)) return { ok: false, error: "not a snapshot name" };
   try {
     await agent.serverSnapshots.delete(name);
-    // A link for a file that is gone must not work for a new file that
-    // gets the same name.
     revokeLinksFor(name);
     writeAudit({ actorId: s.userId, action: "snapshots.delete", target: name, result: "ok" });
     revalidatePath("/server-snapshots");

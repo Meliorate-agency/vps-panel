@@ -11,13 +11,6 @@ type TaskSnapshot = {
   log: string[];
 };
 
-/**
- * Button for the SSL actions that hand back an agent task id (Renew, Issue
- * SSL for a mail host). Runs the server action, then follows the task by
- * polling /api/tasks/<id> until it settles and refreshes the page so the
- * badge next to it shows the new expiry. A failed task surfaces its last
- * log line inline instead of leaving the operator guessing.
- */
 export default function SslTaskButton({
   label,
   pendingLabel,
@@ -65,7 +58,6 @@ export default function SslTaskButton({
           }
         }
       } catch {
-        // transient - keep polling
       }
       window.setTimeout(poll, 3_000);
     };
@@ -96,8 +88,6 @@ export default function SslTaskButton({
       taskId.current = res.taskId;
       setPhase("running");
     } else {
-      // Nothing to wait for (already covered, or the agent answered
-      // synchronously). Refresh so the row reflects whatever changed.
       setNote(res.message ?? null);
       setPhase("done");
       router.refresh();

@@ -39,11 +39,6 @@ function when(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
-/**
- * The Server snapshots page: makes one encrypted file of the whole server,
- * lists the files, links, downloads and deletes them, and on a freshly
- * installed panel imports one.
- */
 export default function ServerSnapshots({
   snapshots,
   links,
@@ -51,7 +46,6 @@ export default function ServerSnapshots({
 }: {
   snapshots: ServerSnapshot[];
   links: LinkView[];
-  /** This panel hosts nothing yet: Import is offered (only then can it run). */
   fresh: boolean;
 }) {
   const [panel, setPanel] = useState<null | "create" | "pull" | { link: string } | { importing: string }>(null);
@@ -131,8 +125,6 @@ export default function ServerSnapshots({
                     : ""}
                 </button>
               )}
-              {/* An unfinished import is offered even though the panel no
-                  longer looks fresh: its first steps put apps and sites in. */}
               {(fresh || s.import_unfinished) && (
                 <button
                   className={styles.btnGhost}
@@ -204,8 +196,6 @@ function CreateSnapshot({ onClose }: { onClose: () => void }) {
       await navigator.clipboard.writeText(pass);
       setCopied(true);
     } catch {
-      // Plain http (a fresh install before its certificate) has no
-      // clipboard API: show it so it can be copied by hand.
       setShow(true);
     }
   };
@@ -384,7 +374,6 @@ const TTL_CHOICES: { hours: number; label: string }[] = [
   { hours: 168, label: "7 days" },
 ];
 
-/** One-time links another server pulls this snapshot with. */
 function LinkPanel({
   snapshot,
   links,
@@ -407,7 +396,6 @@ function LinkPanel({
       await navigator.clipboard.writeText(made.url);
       setCopied(true);
     } catch {
-      // Plain http has no clipboard API: the field is selected instead.
       (document.getElementById("snapshot-link") as HTMLInputElement | null)?.select();
     }
   };
@@ -512,7 +500,6 @@ function LinkPanel({
   );
 }
 
-/** On the new server: fetch a snapshot from the old one's link. */
 function PullSnapshot({ onClose }: { onClose: () => void }) {
   const router = useRouter();
   const [link, setLink] = useState("");
@@ -586,11 +573,6 @@ const STEP_NAMES: Record<string, string> = {
   "panel-b": "logins",
 };
 
-/**
- * Import a snapshot: THIS server takes over everything the snapshot's
- * server hosted, its panel logins included. Only on a freshly installed
- * panel (the agent's checks refuse anything else).
- */
 function ImportPanel({ snapshot, onClose }: { snapshot: ServerSnapshot | undefined; onClose: () => void }) {
   const router = useRouter();
   const [pass, setPass] = useState("");
@@ -614,8 +596,6 @@ function ImportPanel({ snapshot, onClose }: { snapshot: ServerSnapshot | undefin
           onComplete={(s) => {
             setFinished(s);
             if (s === "succeeded") {
-              // The agent restarts the panel a few seconds after; the old
-              // server's logins are the ones that work from now on.
               window.setTimeout(() => window.location.assign("/login"), 15000);
             } else {
               router.refresh();

@@ -18,10 +18,6 @@ export type ActionResult<T = undefined> =
   | { ok: true; data?: T }
   | { ok: false; error: string };
 
-// The actions a button runs directly (Disable DNS, Adopt, DNSSEC sign, the
-// record and cascade deletes) return a failure as `{ ok: false, error }`:
-// thrown, the message is replaced by Next in a production build and the
-// operator gets the page's error screen instead of the agent's reason.
 export async function deleteZoneAction(zone: string): Promise<ActionResult> {
   const s = await requireAdmin();
   try {
@@ -141,9 +137,6 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
   const s = await requireAdmin();
   const target = zone.trim().toLowerCase();
 
-  // The cascade wipes every site vhost under the zone. One of them being an
-  // app's routing slot means the app must be unassigned first, otherwise its
-  // unit keeps listening for a name that no longer routes anywhere.
   const boundApps = db()
     .prepare(
       `SELECT name, subdomain FROM apps
@@ -162,11 +155,6 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
     );
   }
 
-  // 1. Collect every nginx vhost under this zone so the cascade also wipes
-  //    agent-only files (mail.<zone> ACME helpers, manually-deployed external
-  //    vhosts, etc.) — not just rows in the panel `sites` table. Otherwise the
-  //    /domains list keeps showing a "parent only" synthetic apex with an
-  //    orphan "Remove from agent" row underneath after the cascade.
   const trackedSites = db()
     .prepare(
       `SELECT domain FROM sites WHERE domain = ? OR domain LIKE ? ESCAPE '\\'`,
@@ -176,9 +164,6 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
   const agentVhosts = await agent.sites.list().catch(() => []);
   const agentManaged = agentVhosts
     .filter((v) => v.domain === target || v.domain.endsWith(`.${target}`))
-    // panel-host can't be deleted via /sites/:domain (the agent refuses); app
-    // vhosts are managed via /apps and removing them here would orphan the
-    // backing systemd unit. Mirror the UI's canRemove logic from page.tsx.
     .filter((v) => v.kind === "site" || v.kind === "external")
     .map((v) => v.domain);
 
@@ -188,7 +173,6 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
 
   let siteResult: "deleted" | "missing" | "error" = "missing";
   let sitesDeleted = 0;
-  // Sites gone from the server so far, for the message when a later step fails.
   const removed: string[] = [];
   const alreadyRemoved = () =>
     removed.length > 0 ? ` (already removed: ${removed.join(", ")})` : "";
@@ -200,8 +184,6 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
       removed.push(domain);
     } catch (e) {
       if (e instanceof AgentError && e.status === 404) {
-        // vhost wasn't on disk for some reason; treat as missing, keep going
-        // so we still purge the SQLite row.
       } else {
         const msg = e instanceof Error ? e.message : String(e);
         writeAudit({
@@ -215,17 +197,10 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
         return { ok: false, error: `Could not remove the site ${domain}: ${msg}${alreadyRemoved()}` };
       }
     }
-    // This site's rows go as soon as the server no longer has it. Left for
-    // step 3, a failure further down kept the rows of every site removed up
-    // to then: /domains listed sites, and /redirects rules, that nothing
-    // served any more.
     db().prepare(`DELETE FROM sites WHERE domain = ?`).run(domain);
     db().prepare(`DELETE FROM redirects WHERE domain = ?`).run(domain);
   }
 
-  // 2. Drop the PowerDNS zone — this wipes the zone itself plus every record
-  //    inside it (apex A, www, mail, ns1, ns2, MX, SPF, DMARC, DKIM TXT, …),
-  //    so we don't need to enumerate subdomain records separately.
   let dnsResult: "deleted" | "missing" | "error" = "missing";
   try {
     await agent.dns.deleteZone(target);
@@ -247,11 +222,6 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
     }
   }
 
-  // 3. Purge panel SQLite rows for the apex and any subdomain sites we just
-  //    deleted on the agent side. Mailboxes, DKIM key files, /var/vmail data
-  //    and any Let's Encrypt cert under /etc/vps-panel/certs/ are
-  //    intentionally LEFT IN PLACE: the operator may re-add the domain
-  //    later and they want the mailbox archive + reusable cert to survive.
   db()
     .prepare(
       `DELETE FROM sites WHERE domain = ? OR domain LIKE ? ESCAPE '\\'`,
@@ -301,7 +271,6 @@ export async function createRecordAction(
     name: String(fd.get("name") ?? "").trim(),
     type: String(fd.get("type") ?? "A").trim().toUpperCase(),
     content: String(fd.get("content") ?? "").trim(),
-    // An emptied TTL field means the default (the agent's 3600), not 0.
     ttl: fd.get("ttl") ? Number(fd.get("ttl")) : undefined,
     prio: Number(fd.get("prio") ?? 0),
   };
@@ -327,24 +296,16 @@ export async function updateRecordAction(
   const submittedType =
     fd.get("type") !== null ? String(fd.get("type")).trim().toUpperCase() : "";
   const originalType = String(fd.get("original_type") ?? "").trim().toUpperCase();
-  // Only send a type the user actually changed. Re-sending an unchanged (or
-  // browser-substituted) type is how an SOA edit once turned into an A record.
   const changedType =
     submittedType !== "" && submittedType !== originalType ? submittedType : undefined;
   const body: UpdateRecord = {
     content: fd.get("content") ? String(fd.get("content")) : undefined,
     ttl: fd.get("ttl") ? Number(fd.get("ttl")) : undefined,
     disabled: fd.get("disabled") === "on" ? true : fd.get("disabled") === "off" ? false : undefined,
-    // Empty-string priority comes through as "" rather than null; treat that
-    // as "leave unchanged" so non-MX records aren't forced back to 0 every
-    // edit. Only send a numeric prio when the user actually typed one.
     prio:
       rawPrio !== null && String(rawPrio).trim() !== ""
         ? Number(rawPrio)
         : undefined,
-    // Name "@" is valid (= apex) so we send "" through to the agent which
-    // treats empty/"@" identically. Skip the field only when the form
-    // didn't include it at all.
     name: rawName !== null ? String(rawName).trim() : undefined,
     type: changedType,
   };

@@ -7,17 +7,6 @@ import StatusBadge from "@/components/StatusBadge/StatusBadge";
 
 type ActionResult = { ok: true } | { ok: false; error: string };
 
-/**
- * Per-database pgvector control shown in the Postgres databases table.
- *
- * Three states:
- *  - package not installed on the server (`available === false`) → disabled
- *    Enable button pointing at the install card; the extension can't be
- *    created until the apt package lands.
- *  - installed but not enabled on this DB → Enable button (CREATE EXTENSION).
- *  - enabled → green badge + Disable (DROP EXTENSION, behind a confirm because
- *    it can fail when vector columns still depend on it).
- */
 export default function PgVectorButton({
   database,
   enabled,
@@ -57,8 +46,6 @@ export default function PgVectorButton({
     });
   };
 
-  // Package not installed yet — nothing to enable. The install card in the
-  // strip above is the way to get the package; spell that out in the tooltip.
   if (!available) {
     return (
       <button

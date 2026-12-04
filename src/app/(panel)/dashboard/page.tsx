@@ -11,13 +11,9 @@ import { requireSession } from "@/lib/auth";
 export const dynamic = "force-dynamic";
 
 export default async function DashboardPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const [info, apps, certs, address] = await Promise.all([
     agent.sysinfo().catch(() => null),
-    // null = the agent did not answer, which must not read as "0 apps" or
-    // "all healthy".
     agent.apps.list().catch(() => null),
     agent.ssl.list().catch(() => null),
     getServerAddress().catch(() => ({ domain: null, ip: null })),
@@ -25,8 +21,6 @@ export default async function DashboardPage() {
   const hasAddress = !!(address.domain || address.ip);
 
   const runningApps = apps?.filter((a) => a.sub === "running").length ?? 0;
-  // Orphan certs (site removed, cert kept) are not "expiring" in any sense
-  // the operator can act on - the agent flags them serving=false.
   const servingCerts = certs?.filter((c) => c.serving !== false) ?? [];
   const expiredCerts = servingCerts.filter((c) => c.days_remaining < 0).length;
   const expiringCerts = servingCerts.filter(
@@ -136,8 +130,6 @@ export default async function DashboardPage() {
 
       <div className={grid.chartRow}>
         <HealthChart label="Load 1m" fetchValue={fetchLoadOne} />
-        {/* Memory is a percentage: the chart's top is 100, not the highest
-            sample so far, which drew a flat line along the top edge. */}
         <HealthChart
           label="Memory used"
           fetchValue={fetchMemUsedPct}

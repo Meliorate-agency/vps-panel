@@ -1,12 +1,3 @@
-//! The databases of a server snapshot, dumped into the export's staging
-//! folder before the archive is written.
-//!
-//! Not one `--all-databases` dump: that one carries the `mysql` schema, and
-//! replaying it on another server would replace that server's own `pdns` and
-//! `mail` accounts, whose passwords live in its PowerDNS, Postfix and Dovecot
-//! configuration. So: the operators' accounts and grants, one dump per
-//! operator database, and the panel's `pdns` / `mail` schemas as data only.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::ipc::tasks::TaskHandle;
@@ -14,7 +5,6 @@ use crate::state::AppState;
 use mysql_async::prelude::*;
 use std::path::{Path, PathBuf};
 
-/// One staged file and where it goes in the archive.
 pub struct Staged {
     pub archive_path: String,
     pub path: PathBuf,
@@ -39,8 +29,6 @@ pub async fn dump_all(state: &AppState, staging: &Path, task: &TaskHandle) -> Ag
 async fn dump_mariadb(state: &AppState, staging: &Path, task: &TaskHandle, dumps: &mut Dumps) -> AgentResult<()> {
     let mut conn = state.mariadb.pool().get_conn().await?;
 
-    // Accounts and grants, without MariaDB's own accounts and the panel's
-    // service accounts (databases::RESERVED_USERS). Roles have no CREATE USER.
     let accounts: Vec<(String, String, String)> = match conn
         .query("SELECT User, Host, IFNULL(is_role, 'N') FROM mysql.user")
         .await
@@ -108,9 +96,6 @@ async fn dump_mariadb(state: &AppState, staging: &Path, task: &TaskHandle, dumps
         dumps.mariadb_databases.push(db);
     }
 
-    // The panel's DNS and mail data, rows only: the importing server has the
-    // schemas already (made by its installer, with its own accounts), and a
-    // newer schema there still takes these rows (column names spelled out).
     for schema in ["pdns", "mail"] {
         if !schema_exists(state, schema).await {
             continue;
@@ -137,8 +122,6 @@ async fn dump_mariadb(state: &AppState, staging: &Path, task: &TaskHandle, dumps
     Ok(())
 }
 
-/// `CREATE USER` -> `CREATE USER IF NOT EXISTS`, so loading the accounts
-/// twice (a resumed import) does not stop at the first one.
 pub(crate) fn if_not_exists(create: &str) -> String {
     let trimmed = create.trim_start();
     let upper = trimmed.to_ascii_uppercase();
@@ -161,7 +144,6 @@ async fn schema_exists(state: &AppState, schema: &str) -> bool {
     .is_some()
 }
 
-/// A database name as a file name (names may hold almost anything).
 fn file_safe(name: &str) -> String {
     let mut out = String::new();
     for b in name.bytes() {
@@ -174,7 +156,6 @@ fn file_safe(name: &str) -> String {
     out
 }
 
-/// `cmd args | zstd > out`, root-only, failing when either side fails.
 async fn dump_to_zst(out: &Path, cmd: &str, args: &[&str]) -> AgentResult<()> {
     let target = out.to_string_lossy().into_owned();
     let mut argv: Vec<&str> = vec![
@@ -222,8 +203,6 @@ async fn dump_postgres(staging: &Path, task: &TaskHandle, dumps: &mut Dumps) -> 
         task.log(format!("dumping PostgreSQL database {db}"));
         let out = staging.join(format!("postgres-{}.dump", file_safe(db)));
         let target = out.to_string_lossy().into_owned();
-        // -Fc: compressed, restorable table by table, with --create the
-        // database itself (owner, encoding, settings).
         exec::run(
             "sh",
             [
@@ -241,9 +220,6 @@ async fn dump_postgres(staging: &Path, task: &TaskHandle, dumps: &mut Dumps) -> 
     Ok(())
 }
 
-/// pg_dumpall --roles-only without the roles PostgreSQL makes itself
-/// (`postgres`, `pg_*`): the importing server has them already, and
-/// re-creating `postgres` fails.
 pub(crate) fn filter_pg_roles(dump: &str) -> String {
     let mut out = String::new();
     for line in dump.lines() {
@@ -258,13 +234,11 @@ pub(crate) fn filter_pg_roles(dump: &str) -> String {
     out
 }
 
-/// The role a `CREATE ROLE` / `ALTER ROLE` / `COMMENT ON ROLE` line is about.
 fn role_of(line: &str) -> Option<String> {
     let rest = ["CREATE ROLE ", "ALTER ROLE ", "COMMENT ON ROLE "]
         .iter()
         .find_map(|p| line.strip_prefix(p))?;
     if let Some(quoted) = rest.strip_prefix('"') {
-        // "name" with "" for a quote inside.
         let mut name = String::new();
         let mut chars = quoted.chars().peekable();
         while let Some(c) = chars.next() {
@@ -285,8 +259,6 @@ fn role_of(line: &str) -> Option<String> {
     }
 }
 
-/// A consistent copy of panel.db without what only means something here:
-/// signed-in sessions, sign-in attempts (addresses) and task logs.
 async fn dump_panel(state: &AppState, staging: &Path, task: &TaskHandle, dumps: &mut Dumps) -> AgentResult<()> {
     task.log("copying panel.db");
     let path = staging.join("panel.db");
@@ -298,7 +270,6 @@ async fn dump_panel(state: &AppState, staging: &Path, task: &TaskHandle, dumps: 
     tokio::task::spawn_blocking(move || -> AgentResult<()> {
         let conn = rusqlite::Connection::open(&copy)?;
         for table in ["sessions", "login_attempts", "tasks"] {
-            // A table an older panel never had is fine.
             let _ = conn.execute(&format!("DELETE FROM {table}"), []);
         }
         conn.execute_batch("VACUUM")?;
@@ -309,8 +280,6 @@ async fn dump_panel(state: &AppState, staging: &Path, task: &TaskHandle, dumps: 
     crate::fs_atomic::chmod(&path, 0o600).await?;
     dumps.files.push(Staged { archive_path: "panel/panel.db".into(), path });
 
-    // My Networks: carried so a server that REPLACES this one can keep its
-    // place in its networks. The import only takes it when told so.
     let key = state.config.panel_db_path.with_file_name("node-identity.key");
     if tokio::fs::metadata(&key).await.is_ok() {
         let staged = staging.join("node-identity.key");

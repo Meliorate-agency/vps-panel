@@ -14,8 +14,6 @@ type UpdateResult =
   | { ok: true; data?: { password?: string } }
   | { ok: false; error: string };
 
-/** Why webmail can't open yet: Roundcube is not installed, or it has no
- *  public domain. null when a domain proxies to it. */
 export type WebmailOff = "install" | "domain" | null;
 
 type Props = {
@@ -31,19 +29,6 @@ type Props = {
 
 type View = "menu" | "edit" | "delete";
 
-/**
- * Mobile-only kebab + centered action modal for one mailbox row.
- *
- * Desktop already has all the per-row controls spread across cells (Copy
- * config, Open mailbox, Edit, Delete). On phones those collapse into a
- * single 3-dot button rendered here, which opens a centered modal with
- * the same four actions plus a Close button. Edit and Delete swap the
- * modal body to their own sub-views so the whole flow stays inside one
- * dialog.
- *
- * Visibility is owned by CSS: the wrapper `.mobileKebab` is `display:
- * none` above 768px so this component is invisible on desktop.
- */
 export default function MailboxActions({
   email,
   server,
@@ -59,15 +44,12 @@ export default function MailboxActions({
   const [view, setView] = useState<View>("menu");
   const [copied, setCopied] = useState(false);
 
-  // Edit form state (driven by useActionState so the form posts naturally).
   const [editState, editFormAction, editPending, editFormRef] = useFormActionState<
     UpdateResult | null
   >(updateAction, null);
 
-  // Edit form: controlled password so "Generate" can fill it in.
   const [editPassword, setEditPassword] = useState("");
 
-  // Delete state — typed-confirm requires the user to type the email.
   const [deleteTyped, setDeleteTyped] = useState("");
   const [deletePending, startDelete] = useTransition();
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -84,10 +66,6 @@ export default function MailboxActions({
     setEditPassword("");
   }
 
-  // Quota-only change succeeded → close the modal + refresh the row.
-  // Password change succeeded → keep the dialog open so the operator can
-  // copy the generated password from the notice; close happens on their
-  // explicit click. The field itself is cleared.
   useEffect(() => {
     if (editState?.ok === true && !editState.data?.password) {
       closeAll();
@@ -130,7 +108,6 @@ export default function MailboxActions({
     if (deleteTyped !== email || deletePending) return;
     setDeleteError(null);
     startDelete(async () => {
-      // A refusal stays in the dialog instead of closing it as if done.
       try {
         const res = await deleteAction();
         if (res && !res.ok) {
@@ -147,8 +124,6 @@ export default function MailboxActions({
     });
   }
 
-  // The dialogs are portaled: the table card's backdrop-filter would trap
-  // their fixed positioning inside the table, under the cards below it.
   return (
     <div className={local.mobileKebab}>
       <button

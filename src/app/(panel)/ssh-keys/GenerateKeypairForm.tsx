@@ -22,13 +22,7 @@ export default function GenerateKeypairForm({
   users: SshUserOption[];
 }) {
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
-  // Controlled so we can sanitize keystrokes — strip uppercase/spaces and
-  // reject invalid chars before they even reach the server validator.
   const [name, setName] = useState("");
-  // root first: the common reason to mint a key here is a private app
-  // repository, and app repositories are mirrored as root. A keypair made
-  // for another account puts its Host alias in that account's ~/.ssh/config,
-  // where the deploy never looks.
   const [user, setUser] = useState(
     () => users.find((u) => u.name === "root")?.name ?? users[0]?.name ?? "",
   );

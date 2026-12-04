@@ -12,9 +12,7 @@ type InfoResult = { ok: true; data?: DockerImageInfo } | { ok: false; error: str
 type InstallResult = { ok: true; data: { taskId: string; slug: string } } | { ok: false; error: string };
 type PortSite = { domain: string; upstream_port: number };
 
-/** The form's fields as strings, as the inputs hold them. */
 export type DockerFormValues = {
-  /** "image": pulled from a registry. "git": built from a Dockerfile. */
   source: "image" | "git";
   image: string;
   repo_url: string;
@@ -30,23 +28,19 @@ export type DockerFormValues = {
 
 type Props = {
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
-  /** What a pulled registry image declares. */
   imageInfo: (image: string) => Promise<InfoResult>;
-  /** What an app's last build from Git declares. */
   buildInfo: (name: string) => Promise<InfoResult>;
   docker: DockerStatus;
 } & (
   | {
       mode: "new";
       portSites: PortSite[];
-      /** Host aliases with a deploy key on root, for private repositories. */
       rootKeypairs: string[];
       installDocker: (prev: InstallResult | null, fd: FormData) => Promise<InstallResult>;
     }
   | {
       mode: "edit";
       name: string;
-      /** The app's routing slot; null while it has no domain. */
       slot: { domain: string; port: number } | null;
       initial: DockerFormValues;
     }
@@ -66,20 +60,6 @@ const EMPTY: DockerFormValues = {
   env: "",
 };
 
-/**
- * Deploy a Docker app (mode "new", on /apps/new?method=docker), or change a
- * Docker app's settings and redeploy it (mode "edit", on its page). Submits
- * to deployAppAction with runtime=docker.
- * - From a registry: Pull fetches the image and reads what it declares
- *   (port, folders) into the empty fields; Deploy starts it.
- * - From Git: Pull clones the repository into /srv/apps/<name>, Build runs
- *   its Dockerfile (and reads what the result declares), Deploy starts it.
- *   Saving changed build settings in edit mode pulls and builds again.
- *
- * The form is submitted by hand (FormData from the form + the clicked
- * button's step), not through `<form action>`, so React never resets the
- * fields after a step.
- */
 export default function DockerForm(props: Props) {
   const router = useRouter();
   const editing = props.mode === "edit";
@@ -91,7 +71,6 @@ export default function DockerForm(props: Props) {
   const portSites = props.mode === "new" ? props.portSites : [];
   const [slotKey, setSlotKey] = useState(portSites[0] ? `${portSites[0].domain}|${portSites[0].upstream_port}` : "");
   const [info, setInfo] = useState<DockerImageInfo | null>(null);
-  // A build of this app exists (from Git): Deploy can start it.
   const [built, setBuilt] = useState(editing);
   const lastStep = useRef<string>("deploy");
   const fromGit = values.source === "git";
@@ -107,8 +86,6 @@ export default function DockerForm(props: Props) {
   const set = (key: keyof DockerFormValues) => (e: { target: { value: string } }) =>
     setValues((v) => ({ ...v, [key]: e.target.value }));
 
-  // Fill the port and folders from what the image declares, without
-  // overwriting anything the operator typed.
   const applyInfo = (i: DockerImageInfo) => {
     setInfo(i);
     setValues((v) => ({
@@ -118,9 +95,6 @@ export default function DockerForm(props: Props) {
     }));
   };
 
-  // An image already on the server, or an earlier build of this app,
-  // describes itself without a Pull or Build. applyInfo only calls state
-  // setters, so it is not a dependency.
   const { imageInfo, buildInfo } = props;
   const probe = fromGit ? name : values.image.trim();
   useEffect(() => {
@@ -149,7 +123,6 @@ export default function DockerForm(props: Props) {
     const submitter = (e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
     const fd = new FormData(e.currentTarget);
     let step = submitter?.value || "deploy";
-    // New build settings only take effect in a new build.
     if (editing && fromGit && step === "deploy" && buildChanged) step = "all";
     fd.set("step", step);
     lastStep.current = step;
@@ -451,7 +424,6 @@ export default function DockerForm(props: Props) {
             className={styles.input}
             type="number"
             min={0}
-            // An emptied box reached the action as Number("") = 0: no limit.
             required
             value={values.memory_mb}
             onChange={set("memory_mb")}
@@ -600,7 +572,6 @@ export default function DockerForm(props: Props) {
   );
 }
 
-/** Shown instead of the form until Docker is on the server. */
 function InstallDocker({
   action,
 }: {

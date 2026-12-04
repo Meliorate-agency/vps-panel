@@ -98,8 +98,6 @@
   margin-top: 3px;
 }
 
-/* Shown above the table while Roundcube can't be opened: what is missing,
- * plus a link to the page that fixes it. Same colours as networks' .warnBox. */
 .webmailNotice {
   display: flex;
   flex-wrap: wrap;
@@ -120,8 +118,6 @@
   text-decoration: none;
 }
 
-/* The per-row webmail icon while it can't open: the same box as the
- * btnGhost link it stands in for, dimmed and not a link. */
 .webmailOff {
   display: inline-flex;
   align-items: center;
@@ -135,7 +131,6 @@
   cursor: not-allowed;
 }
 
-/* Track delivery: address + period + button on one row, wrapping on phones. */
 .trackForm {
   display: flex;
   flex-wrap: wrap;
@@ -155,13 +150,6 @@
   color: var(--text-dim);
   overflow-wrap: anywhere;
 }
-
-/* ─── Mobile responsive ──────────────────────────────────────────────
- * Above 768px the table renders 4 columns (Email · Quota · Copy · Actions)
- * exactly like before. Below 768px the Quota + Copy columns disappear,
- * the inline desktop action buttons hide, and the email cell grows a
- * stacked quota line. A single 3-dot kebab in the actions cell opens a
- * centered modal with the four actions. */
 
 .desktopActions {
   display: flex;
@@ -262,20 +250,12 @@
   margin-bottom: 10px;
 }
 
-/* The Table cells need column-hiding on mobile. The `.mailboxTable` class
- * is applied to a wrapper around the Table component so we can reach
- * its rendered <th>/<td> by index. Columns: 1=Email, 2=Quota, 3=Copy,
- * 4=Actions. */
 .mailboxTable th:nth-child(2),
 .mailboxTable td:nth-child(2),
 .mailboxTable th:nth-child(3),
 .mailboxTable td:nth-child(3) {
-  /* visible by default */
 }
 
-/* The table card's backdrop-filter makes it a stacking context, so the Edit
- * popover of the last rows, which hangs below the table, was painted over by
- * the Forwarders card after it. Lift the whole table above the cards below. */
 .mailboxTable {
   position: relative;
   z-index: 1;
@@ -303,27 +283,16 @@
     display: none;
   }
 
-  /* Override the 200px inline width on the actions <th> so the email
-   * column gets the full remaining row width and the kebab sits flush
-   * at the right edge. */
   .mailboxTable th:nth-child(4),
   .mailboxTable td:nth-child(4) {
     width: 48px !important;
     text-align: right;
   }
 
-  /* Pop the editPanel out of the per-row absolute positioning on phones
-   * so the existing desktop `<details>` Edit popover doesn't accidentally
-   * surface — desktop-only inline buttons are hidden by `.desktopActions`,
-   * but we belt-and-brace it here. */
   .editPanel {
     display: none;
   }
 }
-
-/* ─── Domain filter chips ────────────────────────────────────────────
- * Sits between the "Add mailbox" form and the table. Hidden entirely by
- * MailboxTable when only one domain has mailboxes (nothing to filter). */
 
 .domainFilter {
   display: flex;
@@ -370,8 +339,6 @@
   color: var(--accent);
 }
 
-/* Password field + Generate button on one line (Edit popover, mobile
- * edit view). The input takes the remaining width; the button never wraps. */
 .pwRow {
   display: flex;
   gap: 6px;

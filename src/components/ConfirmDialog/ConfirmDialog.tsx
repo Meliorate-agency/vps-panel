@@ -15,21 +15,8 @@ type Props = {
   cancelLabel?: string;
   tone?: "default" | "danger";
   pending?: boolean;
-  /**
-   * Suppress the built-in Cancel/Confirm action row. Use when the dialog is
-   * displaying a streaming task or some other in-progress UI that needs to
-   * own its own controls (e.g. a "Close" button only enabled after the task
-   * settles).
-   */
   hideActions?: boolean;
-  /**
-   * Block ESC and backdrop-click dismissal. Set true while a destructive
-   * background task is mid-flight so the user can't accidentally close the
-   * dialog before the task finishes.
-   */
   lockDismiss?: boolean;
-  /** 760px instead of 560px, for dialogs that hold a whole screen's worth
-   *  (the Tailscale dialog). */
   wide?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -50,20 +37,13 @@ export default function ConfirmDialog({
   onCancel,
 }: Props) {
   const confirmBtn = useRef<HTMLButtonElement>(null);
-  // Latest onCancel via a ref so the key/scroll-lock effect below doesn't list
-  // it as a dependency. Callers pass an inline arrow (new reference every
-  // render), and re-running that effect on every render also re-ran the focus
-  // call — which stole focus from inputs in the dialog on each keystroke.
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
 
-  // Focus the confirm button when the dialog OPENS — not on every render.
   useEffect(() => {
     if (open && !hideActions) confirmBtn.current?.focus();
   }, [open, hideActions]);
 
-  // ESC-to-dismiss + body scroll lock while open. Depends only on values that
-  // genuinely change the behavior; onCancel is read through its ref.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -78,11 +58,6 @@ export default function ConfirmDialog({
     };
   }, [open, pending, lockDismiss]);
 
-  // Rendered into <body>. Cards, table wrappers and the quick-install cards
-  // blur their background (backdrop-filter), which makes them the containing
-  // block of a fixed-position descendant: a dialog opened from a table row
-  // or a card was sized and clipped to that card instead of the viewport.
-  // False on the server and while hydrating, so the markup still matches.
   const canPortal = useSyncExternalStore(
     noSubscribe,
     () => true,
@@ -105,12 +80,6 @@ export default function ConfirmDialog({
         className={`${styles.dialog} ${wide ? styles.wide : ""}`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Safety-net ✕ in the top-right. On mobile (especially iOS
-         *  Safari) the dialog can fill the visible viewport when the
-         *  address bar is expanded, leaving no backdrop area to tap for
-         *  dismissal. This button is always reachable inside the
-         *  dialog itself. lockDismiss honours the same gate the
-         *  backdrop click does. */}
         {!lockDismiss && (
           <button
             type="button"

@@ -1,13 +1,3 @@
-//! Forwarders: rows in `mail.virtual_aliases`, which Postfix's
-//! `virtual_alias_maps` reads. `source` is a full address (a forwarder) or
-//! `@domain` (the domain's catch-all: any address there that is neither a
-//! mailbox nor a forwarder of its own). One row forwards to one destination, so
-//! a source with three destinations has three rows.
-//!
-//! The map query (install.sh, update.sh::enable_forwarders) also returns a
-//! mailbox's own address, so a forwarder on a mailbox keeps a copy there and a
-//! catch-all never takes mail meant for a real mailbox.
-
 use crate::error::{AgentError, AgentResult};
 use crate::handlers::mail::{mail_conn, mailbox_parts, postmaster_once_admin_address_exists};
 use crate::ipc::OkResponse;
@@ -19,8 +9,6 @@ use axum::{
 use mysql_async::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// More than this many destinations on one source is a mailing list, not a
-/// forwarder.
 const MAX_DESTINATIONS: usize = 20;
 
 #[derive(Serialize)]
@@ -38,11 +26,9 @@ pub struct CreateAlias {
 
 #[derive(Serialize)]
 pub struct CreateAliasResp {
-    /// Destinations added; ones already forwarded to are skipped.
     pub added: u32,
 }
 
-/// GET /mail/aliases
 pub async fn list(State(state): State<AppState>) -> AgentResult<Json<Vec<AliasRow>>> {
     let mut conn = mail_conn(&state).await?;
     let rows: Vec<(u32, String, String)> = conn
@@ -58,7 +44,6 @@ pub async fn list(State(state): State<AppState>) -> AgentResult<Json<Vec<AliasRo
     ))
 }
 
-/// Checked, lowercased source and its domain. `@example.com` is the catch-all.
 fn alias_source(raw: &str) -> AgentResult<(String, String)> {
     let source = raw.trim().to_lowercase();
     if let Some(domain) = source.strip_prefix('@') {
@@ -72,7 +57,6 @@ fn alias_source(raw: &str) -> AgentResult<(String, String)> {
     Ok((email, domain))
 }
 
-/// Checked, lowercased destinations: no blanks, no repeats, never the source.
 fn alias_destinations(source: &str, raw: &[String]) -> AgentResult<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for d in raw.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
@@ -96,7 +80,6 @@ fn alias_destinations(source: &str, raw: &[String]) -> AgentResult<Vec<String>> 
     Ok(out)
 }
 
-/// POST /mail/aliases
 pub async fn create(
     State(state): State<AppState>,
     Json(req): Json<CreateAlias>,
@@ -133,13 +116,10 @@ pub async fn create(
         added += 1;
     }
     drop(conn);
-    // A forwarder on the admin email lets it receive mail, so its domain
-    // can now get the postmaster@ forwarder that was refused before.
     postmaster_once_admin_address_exists(&state, &source, &domain).await;
     Ok(Json(CreateAliasResp { added }))
 }
 
-/// DELETE /mail/aliases/{id}
 pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<u32>,

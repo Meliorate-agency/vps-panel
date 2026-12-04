@@ -45,17 +45,10 @@ export async function POST(req: NextRequest) {
     .get(userId) as { email: string; role: string; totp_enabled: number } | undefined;
   if (!user) return new NextResponse("user gone", { status: 401 });
 
-  // A session that still owes its TOTP code never turns into a full one
-  // here. If two-factor was switched off meanwhile (the agent's password
-  // reset clears it), the password that opened this session may be the old
-  // one: sign in again.
   if (payload.needsTotp && !user.totp_enabled) {
     return new NextResponse("sign in again", { status: 401 });
   }
   const needsTotp = Boolean(payload.needsTotp);
-  // Carry Remember-me forward across the refresh cycle. Without this the
-  // first refresh after a remembered login would silently downgrade the
-  // 30-day cookie back to the configured `panel.session_ttl_minutes` default.
   const remember = Boolean(payload.remember);
 
   const { accessSeconds, refreshSeconds } = remember
@@ -87,14 +80,7 @@ export async function POST(req: NextRequest) {
     .setExpirationTime(now + refreshSeconds)
     .sign(secret);
 
-  // The new pair belongs to the same sign-in, so signing out reaches it
-  // (rows from before families existed start one here).
   const family = session.family ?? randomUUID();
-  // A refresh token is good for one exchange. Claiming it only if it is still
-  // unrevoked, in the same transaction as the inserts, means two refreshes
-  // sent at once with the same cookie cannot both mint a new chain: the
-  // second gets 401 (the keep-alive ignores it; the first one's cookies are
-  // already in the browser).
   const tx = db().transaction(() => {
     const claimed = db()
       .prepare(`UPDATE sessions SET revoked = 1 WHERE jti = ? AND revoked = 0`)

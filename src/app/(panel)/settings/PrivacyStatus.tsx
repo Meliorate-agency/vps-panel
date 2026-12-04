@@ -9,24 +9,16 @@ import mail from "./mailIp.module.css";
 import { Busy, errorText } from "./mailIpParts";
 import local from "./privacy.module.css";
 
-/** What the agent reports, or why it could not be read. */
 export type StatusOrError = PrivacyStatus | { error: string };
 
 type Value = {
   status: StatusOrError;
   checking: boolean;
-  /** Asks the server again; the answer replaces `status`. */
   check: () => void;
 };
 
 const Context = createContext<Value | null>(null);
 
-/**
- * Holds what the agent reports about the privacy settings for the cards of
- * Settings > Privacy. It starts with what the page read; "Check again" asks
- * once more without reloading the page. When the page re-renders (after a
- * save), what it read then is the newest and takes over.
- */
 export function PrivacyStatusProvider({
   initial,
   checkAction,
@@ -38,7 +30,6 @@ export function PrivacyStatusProvider({
 }) {
   const [status, setStatus] = useState<StatusOrError>(initial);
   const [checking, setChecking] = useState(false);
-  // Only the newest answer counts, and none that is older than the page.
   const seq = useRef(0);
 
   const seen = useRef(initial);
@@ -84,12 +75,10 @@ export function CheckAgainButton() {
   );
 }
 
-/** The parts with these ids, or every part with none of `not`. */
 export function pickParts(status: PrivacyStatus, pick: { ids: string[] } | { not: string[] }): PrivacyPart[] {
   return status.parts.filter((p) => ("ids" in pick ? pick.ids.includes(p.id) : !pick.not.includes(p.id)));
 }
 
-/** The status could not be read: why, and a way to try again. */
 export function StatusUnavailable({ what, error }: { what: "settings" | "retention"; error: string }) {
   return (
     <>
@@ -106,11 +95,6 @@ export function StatusUnavailable({ what, error }: { what: "settings" | "retenti
   );
 }
 
-/**
- * "What the server does now": for each part the agent reports, what the
- * settings ask for, what holds, and when the two differ, why. Words on the
- * badge, so the state does not rest on its colour.
- */
 export function PartList({ parts }: { parts: PrivacyPart[] }) {
   return (
     <div className={mail.block}>

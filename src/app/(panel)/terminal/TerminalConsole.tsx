@@ -12,15 +12,12 @@ import {
   recordCommandAction,
 } from "@/server-actions/terminal";
 
-/** One finished or in-flight command in the scrollback. */
 type Block = {
   id: number;
   cwd: string;
   command: string;
-  /** Recorded per block so scrollback stays truthful after the picker changes. */
   runAs: string;
   lines: Line[];
-  /** Earliest lines dropped to keep the block under MAX_BLOCK_LINES. */
   dropped: number;
   exitCode: number | null;
   running: boolean;
@@ -28,8 +25,6 @@ type Block = {
 
 type Line = { text: string; stream: "out" | "err" | "notice" };
 
-/** Lines kept per command. A chatty command (`find /`, a long build, `yes`)
- *  otherwise grew the page by a DOM node per line until the tab froze. */
 const MAX_BLOCK_LINES = 5000;
 
 type Frame =
@@ -38,25 +33,11 @@ type Frame =
   | { t: "notice"; d: string }
   | { t: "exit"; code: number };
 
-/**
- * The app a path belongs to, if any. `/srv/apps/myapp/db` -> "myapp".
- *
- * Derived from the path rather than looked up, because it only needs to be
- * right often enough to offer the env toggle — the agent skips env files that
- * turn out not to exist, so a wrong guess costs nothing.
- */
 function appOf(cwd: string): string | null {
   const m = /^\/srv\/apps\/([^/]+)/.exec(cwd);
   return m ? m[1] : null;
 }
 
-/**
- * The env files to source for `app`, in load order.
- *
- * Both halves matter and neither is reachable from a plain `bash -lc`: the
- * systemd EnvironmentFile is what the running service sees, and the project
- * `.env*` files are what the app's own framework loads.
- */
 function envFilesFor(app: string): string[] {
   return [
     `/etc/vps-panel/apps/${app}.env`,
@@ -65,9 +46,6 @@ function envFilesFor(app: string): string[] {
   ];
 }
 
-/** Resolve a `cd` argument against the current directory, without a server
- *  round trip. `..`, `.`, `~`, absolute and relative forms all land where a
- *  shell would put them. */
 function resolveCd(cwd: string, arg: string): string {
   const target = arg.trim() || "/root";
   const base = target.startsWith("/")
@@ -86,15 +64,6 @@ function resolveCd(cwd: string, arg: string): string {
   return `/${out.join("/")}`.replace(/\/+/g, "/").replace(/(.)\/$/, "$1");
 }
 
-/**
- * A multi-line paste as one command line. The box is a single-line input, so
- * the browser would drop the line breaks and `cmd1⏎cmd2` would run as
- * `cmd1cmd2` (or `cmd1 cmd2`). Instead the non-empty lines are joined with
- * ` && `, so they run in order and stop at the first that fails. A line
- * ending in `\`, `&&`, `||` or `|` carries on into the next one with a
- * space, and lines that are only a `#` comment are left out (one would
- * comment out everything after it). `lines` is how many commands came out.
- */
 function joinPastedLines(text: string): { command: string; lines: number } {
   const commands: string[] = [];
   let pending = "";
@@ -123,7 +92,6 @@ export default function TerminalConsole({
   initialPath: string;
   initialHistory: HistoryRow[];
   hostname: string;
-  /** Linux accounts offered in the "Run as" picker. */
   users: string[];
 }) {
   const [cwd, setCwd] = useState(initialPath);
@@ -134,11 +102,7 @@ export default function TerminalConsole({
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [input, setInput] = useState("");
   const [running, setRunning] = useState(false);
-  // Where Up/Down are in this session's own command list (separate from the
-  // saved per-folder history on the right).
   const [recallIndex, setRecallIndex] = useState<number | null>(null);
-  // A multi-line paste was joined into the box: shows the note under it.
-  // Cleared whenever the box is emptied or replaced.
   const [joinedLines, setJoinedLines] = useState(false);
   useEffect(() => {
     if (input === "") setJoinedLines(false);
@@ -151,13 +115,8 @@ export default function TerminalConsole({
   const blockId = useRef(0);
   const sessionCommands = useRef<string[]>([]);
 
-  // Leaving the page stops the running command: the stream would otherwise
-  // keep it alive until its timeout (up to 30 minutes), with no Stop button
-  // to reach it when the page is opened again. The agent kills the command's
-  // process group when the connection closes.
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  // The saved history pane is per folder — swapping folders swaps the list.
   useEffect(() => {
     let cancelled = false;
     historyAction(cwd)
@@ -172,8 +131,6 @@ export default function TerminalConsole({
     };
   }, [cwd]);
 
-  // Keep the newest output in view, but only when already near the bottom, so
-  // scrolling up to read something isn't yanked away by a chatty command.
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -203,11 +160,6 @@ export default function TerminalConsole({
       const cmd = command.trim();
       if (!cmd || running) return;
 
-      // `cd` can't work as a real command — every run is its own `bash -lc`,
-      // so the directory would snap back immediately. Treat it as a navigation
-      // instruction for the tree instead, which is what the operator means.
-      // A cd chained to more (`cd /srv && ls`, a joined paste) runs as a
-      // command: the rest is meant to run in that directory.
       if ((cmd === "cd" || cmd.startsWith("cd ")) && !/[;&|]/.test(cmd)) {
         const target = resolveCd(cwd, cmd.slice(2));
         setCwd(target);
@@ -245,12 +197,9 @@ export default function TerminalConsole({
       setRunning(true);
       sessionCommands.current.unshift(cmd);
 
-      // Recorded up front so a command that fails or gets stopped is still
-      // recallable — usually the one you most want back.
       recordCommandAction(runCwd, cmd)
         .then(setHistory)
         .catch(() => {
-          /* history is a convenience; never fail the run over it */
         });
 
       const controller = new AbortController();
@@ -276,7 +225,6 @@ export default function TerminalConsole({
           try {
             message = (JSON.parse(text) as { error?: string }).error ?? message;
           } catch {
-            // non-JSON error body — show it raw
           }
           appendLine(id, message, "err");
           setBlocks((prev) =>
@@ -285,8 +233,6 @@ export default function TerminalConsole({
           return;
         }
 
-        // NDJSON: one frame per line. Chunks split anywhere, so hold the
-        // partial tail until its newline arrives.
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -296,7 +242,6 @@ export default function TerminalConsole({
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";
-          // One state update per chunk, not one per line.
           const added: Line[] = [];
           let exitCode: number | null = null;
           for (const line of lines) {
@@ -331,17 +276,9 @@ export default function TerminalConsole({
         inputRef.current?.focus();
       }
     },
-    // runAs, loadEnv and timeoutSecs are read inside: without them here the
-    // callback kept the first render's values, so switching "run as" to
-    // `apps` still ran commands as root (and left root-owned build files).
     [cwd, running, appendLine, appendLines, runAs, loadEnv, timeoutSecs],
   );
 
-  /**
-   * Up/Down through this session's commands, newest first, like a shell.
-   * Computed from the current index rather than inside a setState updater —
-   * an updater must be pure, and React may run it twice in development.
-   */
   const recall = (direction: 1 | -1) => {
     const list = sessionCommands.current;
     if (list.length === 0) return;
@@ -502,8 +439,6 @@ export default function TerminalConsole({
             onPaste={(e) => {
               const text = e.clipboardData.getData("text");
               if (!/[\r\n]/.test(text)) return;
-              // Never runs anything: the joined line lands in the box for
-              // the operator to read, and Run (or Enter) is still theirs.
               e.preventDefault();
               const { command, lines } = joinPastedLines(text);
               const el = e.currentTarget;

@@ -8,18 +8,6 @@ import { writeAudit } from "@/lib/audit";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-/**
- * Runs one shell command and streams its output back as NDJSON.
- *
- * A server action can't do this: its result is serialised once at the end, so
- * output would only appear after the command finished. This proxies the
- * agent's streaming body straight through instead.
- *
- * The audit row is written BEFORE the command is dispatched, deliberately. A
- * command that reboots the box, kills the panel, or fills the disk would never
- * come back to write its own record afterwards — and that's exactly the
- * command you'd want a record of.
- */
 export async function POST(req: NextRequest) {
   const session = await getSession();
   if (!session || session.needsTotp) {
@@ -52,10 +40,6 @@ export async function POST(req: NextRequest) {
   }
 
   const runAs = (body.run_as ?? "").trim();
-  // Env files are paths, so they get the same treatment as any other path the
-  // browser supplies: absolute only, no traversal. The agent skips missing
-  // ones, but it will happily source anything it's handed — sourcing a file is
-  // executing it, so the panel decides the list, not a crafted request.
   const envFiles = (body.env_files ?? [])
     .filter((f) => typeof f === "string" && f.startsWith("/") && !f.includes(".."))
     .slice(0, 8);
@@ -104,9 +88,6 @@ export async function POST(req: NextRequest) {
           return;
         }
 
-        // The operator hit Stop or closed the tab: closing the connection
-        // reaches the agent, which drops the response body and kills the
-        // command's whole process group.
         const stream = relayBody(res, () => upstream.destroy());
 
         resolve(

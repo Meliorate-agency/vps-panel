@@ -7,17 +7,6 @@ import { getSession } from "@/lib/auth";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-/**
- * Streams a file out of the agent to the browser.
- *
- * A plain server action can't do this — action results are serialised, so a
- * 2 GB video would have to be materialised in memory first. This proxies the
- * agent's response body straight through instead.
- *
- * All the path safety lives in the agent (`files::download`): it canonicalises
- * the leaf as well as the parent so a symlink can't read out of the root, and
- * refuses protected paths. This route only checks the session and relays.
- */
 export async function GET(req: NextRequest) {
   const session = await getSession();
   if (!session || session.needsTotp) {
@@ -48,8 +37,6 @@ export async function GET(req: NextRequest) {
       (res) => {
         const status = res.statusCode ?? 500;
         if (status >= 400) {
-          // Error bodies are small JSON — buffer them so the message reaches
-          // the UI instead of an opaque status code.
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
           res.on("end", () =>

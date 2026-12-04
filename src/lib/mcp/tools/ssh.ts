@@ -2,13 +2,6 @@ import "server-only";
 import { agent } from "@/lib/agent";
 import { requireString, type Tool } from "../types";
 
-/**
- * SSH tools are READ-ONLY in v1. Adding / removing public keys, writing
- * authorized_keys, generating keypairs, and reading private keys are all
- * intentionally excluded — those are credential-issuance operations that
- * shouldn't be delegated to an AI without an explicit second-factor flow
- * we don't have yet.
- */
 export const TOOLS: Tool[] = [
   {
     page: "SSH keys",

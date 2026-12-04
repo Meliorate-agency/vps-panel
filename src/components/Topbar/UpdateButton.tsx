@@ -78,17 +78,12 @@ export default function UpdateButton() {
     });
   }, []);
 
-  // Run the check exactly once on mount. The user can re-check manually from
-  // the popover.
   useEffect(() => {
     if (checkedOnce.current) return;
     checkedOnce.current = true;
     runCheck();
   }, [runCheck]);
 
-  // Close popover on outside click. Skip while the install-confirm modal is
-  // open — the modal's own backdrop click owns dismissal and we don't want
-  // its overlay to register as "outside" and yank the popover shut too.
   const popRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open || confirmOpen) return;

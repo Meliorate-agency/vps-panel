@@ -1,28 +1,3 @@
-//! Docker image apps (runtime "docker"). One app is one container, run by the
-//! app's own systemd unit `vps-app-<name>.service`, so
-//! Start/Stop/Restart, the Apps list, the Logs page, the crash-loop limit and
-//! the "service failed" alert work exactly as they do for Node apps.
-//!
-//! What an app owns:
-//! - `/etc/vps-panel/apps/<name>.docker.json`: its settings (DockerSpec), the
-//!   source of truth. Its existence is what makes an app a Docker app.
-//! - `/etc/vps-panel/apps/<name>.env`: the container's environment (--env-file).
-//! - `vps-app-<name>.service`: rendered from the two plus the slot port.
-//! - image tags `vps-app-<name>:current` (what the unit runs) and `:previous`
-//!   (what Update rolls back to), container `vps-app-<name>`.
-//! - built from Git (DockerSpec.build): the checkout `/srv/apps/<name>` (the
-//!   same mirror, deploy keys and apps-owned checkout as a Node app) and the
-//!   tag `vps-app-<name>:build` (the last build, labelled with its commit).
-//! - named volumes `vps-app-<name>-<path>` (label vps-panel.app=<name>) for the
-//!   folders kept across restarts and updates. Backups include them
-//!   (backups.rs: /var/lib/docker/volumes).
-//!
-//! The container publishes only on 127.0.0.1:<slot port> and nginx routes the
-//! domain to it. Docker's publishing skips ufw, so a 0.0.0.0 publish would be
-//! public whatever the firewall says: there is no option for it. There are no
-//! free-form docker flags either, so privileged mode, the host network, the
-//! Docker socket and host paths cannot be asked for.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
@@ -40,19 +15,12 @@ use std::path::PathBuf;
 use tokio::time::Duration;
 
 const APPS_ETC_DIR: &str = "/etc/vps-panel/apps";
-/// Both on the agent's PATH, where its own `docker` calls find the binary.
 const DOCKER_CANDIDATES: &[&str] = &["/usr/bin/docker", "/usr/local/bin/docker"];
 const MAX_VOLUMES: usize = 10;
-/// Threads count as processes: generous enough for a JVM, still a ceiling
-/// for a fork bomb.
 const PIDS_LIMIT: u32 = 4096;
-/// First starts can run migrations or warm up a JVM.
 const START_WAIT_SECS: u64 = 90;
-/// `docker manifest inspect` against the registry.
 const REGISTRY_TIMEOUT_SECS: u64 = 10;
 const APPS_BASE_DIR: &str = "/srv/apps";
-/// A build that runs longer is stopped (the CLI is killed; the old image
-/// keeps running). A Node app's npm steps have the same limit (apps.rs).
 pub(crate) const BUILD_TIMEOUT_SECS: u64 = 30 * 60;
 const MAX_BUILD_ARGS: usize = 50;
 const COMMIT_LABEL: &str = "vps-panel.commit";
@@ -73,40 +41,27 @@ fn default_dockerfile() -> String {
     "Dockerfile".into()
 }
 
-/// Build the image from the app's Git checkout instead of pulling one.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct BuildSpec {
-    /// Folder of the repo sent to the build, relative to its root.
     #[serde(default = "default_context")]
     pub context: String,
-    /// Relative to `context`, as in Docker Compose.
     #[serde(default = "default_dockerfile")]
     pub dockerfile: String,
-    /// `--build-arg`s, for the Dockerfile's ARG lines. They end up in the
-    /// image's history: not for secrets.
     #[serde(default)]
     pub args: Vec<EnvKv>,
 }
 
-/// A Docker app's settings, saved as `<name>.docker.json`.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct DockerSpec {
-    /// e.g. `louislam/uptime-kuma:1`, `ghcr.io/owner/app:1.4`. Empty when
-    /// the image is built from Git (`build`).
     #[serde(default)]
     pub image: String,
-    /// The port the app listens on inside the container.
     pub container_port: u16,
-    /// Folders inside the container kept in named volumes.
     #[serde(default)]
     pub volumes: Vec<String>,
-    /// 0 = no limit.
     #[serde(default = "default_memory_mb")]
     pub memory_mb: u32,
-    /// 0 = no limit.
     #[serde(default = "default_cpus")]
     pub cpus: f64,
-    /// Set: built from the Dockerfile in /srv/apps/<name> (a Git checkout).
     #[serde(default)]
     pub build: Option<BuildSpec>,
 }
@@ -140,7 +95,6 @@ fn build_tag(name: &str) -> String {
     format!("{VPS_APP_PREFIX}{name}:build")
 }
 
-/// The checkout a Git-built app's image comes from.
 pub fn source_dir(name: &str) -> String {
     format!("{APPS_BASE_DIR}/{name}")
 }
@@ -149,7 +103,6 @@ fn unit_name(name: &str) -> String {
     format!("{VPS_APP_PREFIX}{name}.service")
 }
 
-/// `/app/data` -> `app-data`.
 fn volume_slug(path: &str) -> String {
     let mut out = String::new();
     for ch in path.chars() {
@@ -166,10 +119,6 @@ pub fn volume_name(app: &str, path: &str) -> String {
     format!("{VPS_APP_PREFIX}{app}-{}", volume_slug(path))
 }
 
-/// The app a volume was made for (its vps-panel.app label, "" when it has
-/// none); None when there is no such volume. Names can run together (app
-/// blog's /api/uploads and app blog-api's /uploads are both
-/// vps-app-blog-api-uploads), so the label, not the name, says whose data it is.
 async fn volume_owner(volume: &str) -> Option<String> {
     let out = exec::run("docker", ["volume", "inspect", "-f", "{{index .Labels \"vps-panel.app\"}}", volume])
         .await
@@ -178,9 +127,6 @@ async fn volume_owner(volume: &str) -> Option<String> {
     Some(if owner == "<no value>" { String::new() } else { owner.to_string() })
 }
 
-/// Trimmed image, folders without a trailing slash, blank and repeated
-/// folders dropped; build paths without `./` or a trailing slash, an empty
-/// context or Dockerfile back to the default, blank build args dropped.
 pub fn normalize_spec(mut spec: DockerSpec) -> DockerSpec {
     spec.image = spec.image.trim().to_string();
     if let Some(b) = spec.build.as_mut() {
@@ -214,8 +160,6 @@ pub fn normalize_spec(mut spec: DockerSpec) -> DockerSpec {
     spec
 }
 
-/// Everything but the container port, which Pull and Build may not know yet
-/// (see require_port).
 pub fn validate_spec(spec: &DockerSpec) -> AgentResult<()> {
     match &spec.build {
         Some(build) => {
@@ -258,7 +202,6 @@ pub fn validate_spec(spec: &DockerSpec) -> AgentResult<()> {
     Ok(())
 }
 
-/// Deploying needs the port the app listens on inside the container.
 pub fn require_port(spec: &DockerSpec) -> AgentResult<()> {
     if spec.container_port == 0 {
         return Err(AgentError::Invalid(
@@ -290,9 +233,6 @@ fn validate_build(build: &BuildSpec) -> AgentResult<()> {
     Ok(())
 }
 
-/// A path inside the repo: relative, plain characters, no `.`/`..`
-/// segments, nothing that could start with `-`. Where it really leads is
-/// checked again on disk before a build (resolve_build_paths).
 fn validate_repo_path(p: &str, what: &str) -> AgentResult<()> {
     let bad = |why: &str| AgentError::Invalid(format!("{what} {p:?} {why}"));
     if p.is_empty() || p.len() > 200 {
@@ -330,9 +270,6 @@ fn validate_volume_path(p: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// A Docker image reference: `[host[:port]/]path[:tag][@sha256:<hex>]`, the
-/// path made of Docker's lowercase components. Nothing that could start
-/// with `-` (it is passed as an argument) or carry systemd's `%`/`$`.
 pub fn validate_image(image: &str) -> AgentResult<()> {
     let bad = || {
         AgentError::Invalid(format!(
@@ -352,7 +289,6 @@ pub fn validate_image(image: &str) -> AgentResult<()> {
             return Err(bad());
         }
     }
-    // A ':' after the last '/' starts the tag; one before it is a registry port.
     let name_start = rest.rfind('/').map_or(0, |i| i + 1);
     let (repo, tag) = match rest[name_start..].find(':') {
         Some(i) => (&rest[..name_start + i], Some(&rest[name_start + i + 1..])),
@@ -389,8 +325,6 @@ pub fn validate_image(image: &str) -> AgentResult<()> {
     if path.is_empty() || !path.iter().all(|c| is_path_component(c)) {
         return Err(bad());
     }
-    // The app's own tags live under vps-app-*: running one would run another
-    // app's image.
     if !has_host && path.len() == 1 && path[0].starts_with(VPS_APP_PREFIX) {
         return Err(AgentError::Invalid(format!(
             "{image:?} is the panel's own tag for an app - use the image it was deployed from"
@@ -399,8 +333,6 @@ pub fn validate_image(image: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// Lowercase letters and digits, separated by one `.`, one or two `_`, or
-/// any number of `-`.
 fn is_path_component(c: &str) -> bool {
     let b = c.as_bytes();
     let alnum = |x: u8| x.is_ascii_lowercase() || x.is_ascii_digit();
@@ -425,13 +357,11 @@ fn is_path_component(c: &str) -> bool {
     true
 }
 
-/// 1.0 -> "1", 0.5 -> "0.5".
 fn format_cpus(cpus: f64) -> String {
     let s = format!("{cpus:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// The systemd unit for a Docker app. Pure, so it is unit-tested.
 pub fn render_unit(name: &str, port: u16, spec: &DockerSpec, docker: &str) -> String {
     let container = container_name(name);
     let mut run: Vec<String> = vec![
@@ -490,7 +420,6 @@ WantedBy=multi-user.target
     )
 }
 
-/// The docker binary the unit runs (an absolute path).
 fn docker_bin() -> AgentResult<&'static str> {
     DOCKER_CANDIDATES
         .iter()
@@ -516,7 +445,6 @@ async fn write_config(name: &str, spec: &DockerSpec) -> AgentResult<()> {
     fs_atomic::write(&config_path(name), format!("{body}\n").as_bytes(), 0o640).await
 }
 
-/// `sha256:...` of a local image (a tag or a reference), or None.
 async fn image_id(reference: &str) -> Option<String> {
     exec::run("docker", ["image", "inspect", "--format", "{{.Id}}", reference])
         .await
@@ -542,15 +470,11 @@ async fn pull(image: &str, task: &TaskHandle) -> AgentResult<()> {
     Ok(())
 }
 
-/// The ports and folders an image declares, from `docker image inspect`.
 #[derive(Serialize, Debug, PartialEq)]
 pub struct ImageInfo {
     pub id: String,
-    /// TCP ports from EXPOSE, sorted.
     pub exposed_ports: Vec<u16>,
-    /// Folders from VOLUME, sorted: data the image expects to keep.
     pub volumes: Vec<String>,
-    /// The user the image runs as ("" = root).
     pub user: String,
 }
 
@@ -613,8 +537,6 @@ pub async fn verify_up(unit: &str, port: u16) -> Result<(), String> {
     apps::verify_unit_up(unit, port, Duration::from_secs(START_WAIT_SECS), Readiness::HttpAnswer).await
 }
 
-/// POST /apps for runtime "docker". From a registry: pull, deploy, all (pull +
-/// deploy). Built from Git: pull (the checkout), build, deploy, all.
 pub async fn run_deploy(
     cfg: &crate::config::Config,
     acme_email: &str,
@@ -632,8 +554,6 @@ pub async fn run_deploy(
     let name = req.name.as_str();
     let src = source_dir(name);
     let repo_url = req.repo_url.as_deref();
-    // Each stage is boxed: together in one state machine they overflowed a
-    // 2 MiB thread stack in debug builds.
     match (&spec.build, req.step.as_deref().unwrap_or("all")) {
         (_, "install") => Err(AgentError::Invalid("a Docker app has no install step".into())),
         (None, "pull") => pull_and_describe(&spec.image, task).await,
@@ -659,7 +579,6 @@ pub async fn run_deploy(
     }
 }
 
-/// Start the app on `source_ref` (a registry image, or the app's `:build`).
 async fn deploy(
     cfg: &crate::config::Config,
     acme_email: &str,
@@ -692,15 +611,10 @@ async fn deploy(
         })
     })?;
 
-    // The settings file is what makes this a Docker app, and with it what
-    // says the env file is in docker's form. Before the first deploy there is
-    // none: an env file already there was written for systemd (patch_env, or
-    // a Node deploy of the name that never got its unit) and is rewritten.
     let first_deploy = !is_docker_app(name);
     task.log(format!("writing {}", config_path(name).display()));
     write_config(name, spec).await?;
     if let Err(e) = apps::write_deploy_env(cfg, req.env.as_deref(), true, first_deploy, &env_path, task).await {
-        // Not left behind over an env file that is still systemd's.
         if first_deploy {
             let _ = fs_atomic::remove_if_exists(&config_path(name)).await;
         }
@@ -715,7 +629,6 @@ async fn deploy(
                 exec::run("docker", ["volume", "create", "--label", &format!("vps-panel.app={name}"), &volume])
                     .await?;
             }
-            // This app's (or one made before volumes were labelled).
             Some(owner) if owner.is_empty() || owner == name => {}
             Some(owner) => {
                 return Err(AgentError::Conflict(format!(
@@ -725,8 +638,6 @@ async fn deploy(
         }
     }
 
-    // Keep the image the app ran until now as :previous, so a redeploy onto
-    // another image can still be rolled back by hand.
     if let Some(cur) = image_id(&current_tag(name)).await {
         if cur != new_id {
             tag(&current_tag(name), &previous_tag(name), task).await?;
@@ -741,8 +652,6 @@ async fn deploy(
     task.log(format!("systemctl enable + restart {unit}"));
     let _ = exec::run("systemctl", ["enable", &unit]).await;
     if let Err(e) = apps::app_systemctl(&["restart"], &unit).await {
-        // `docker run` failing in ExecStartPre (a port already taken, a bad
-        // flag) only shows in the journal.
         apps::log_journal_tail(&unit, 40, task).await;
         let _ = exec::run("systemctl", ["disable", "--now", &unit]).await;
         if !unit_existed {
@@ -768,10 +677,6 @@ async fn deploy(
     Ok(())
 }
 
-/// The build folder and Dockerfile as real paths, both inside the checkout.
-/// Checked on disk because the repo decides what they are: a symlinked
-/// Dockerfile pointing at /etc/shadow would otherwise be read by the docker
-/// CLI, which runs as root.
 fn resolve_build_paths(src: &str, build: &BuildSpec) -> AgentResult<(PathBuf, PathBuf)> {
     let root = std::fs::canonicalize(src)
         .map_err(|_| AgentError::Invalid(format!("{src} does not exist yet: Pull first")))?;
@@ -794,7 +699,6 @@ fn resolve_build_paths(src: &str, build: &BuildSpec) -> AgentResult<(PathBuf, Pa
     Ok((context, dockerfile))
 }
 
-/// The commit a checkout is on, read as its owner.
 async fn head_commit(src: &str) -> Option<String> {
     let owner = app_git::owner_of(std::path::Path::new(src)).ok()?;
     app_git::owner_git(owner.as_ref(), Some(src), None, &["rev-parse", "HEAD"])
@@ -808,7 +712,6 @@ fn short_commit(c: &str) -> &str {
     &c[..c.len().min(7)]
 }
 
-/// One label of a local image, or None.
 async fn image_label(reference: &str, label: &str) -> Option<String> {
     let format = format!("{{{{index .Config.Labels \"{label}\"}}}}");
     exec::run("docker", ["image", "inspect", "--format", &format, reference])
@@ -818,8 +721,6 @@ async fn image_label(reference: &str, label: &str) -> Option<String> {
         .filter(|v| !v.is_empty() && v != "<no value>")
 }
 
-/// BuildKit (`docker buildx`) when it is there or can be installed; the
-/// legacy builder otherwise, which cannot run `RUN --mount` lines.
 async fn ensure_buildkit(task: &TaskHandle) -> bool {
     if exec::run("docker", ["buildx", "version"]).await.is_ok() {
         return true;
@@ -839,10 +740,6 @@ async fn ensure_buildkit(task: &TaskHandle) -> bool {
     false
 }
 
-/// `docker build` the app's checkout into `vps-app-<name>:build`, labelled
-/// with the commit. Base images are pulled again (`--pull`) so an update also
-/// picks up their security fixes. The running app is not touched. Returns the
-/// new image id.
 async fn build_image(name: &str, build: &BuildSpec, task: &TaskHandle) -> AgentResult<String> {
     let src = source_dir(name);
     let (context, dockerfile) = resolve_build_paths(&src, build)?;
@@ -896,10 +793,6 @@ async fn build_image(name: &str, build: &BuildSpec, task: &TaskHandle) -> AgentR
     Ok(id)
 }
 
-/// POST /apps/:name/update for a Docker app. From a registry: pull the image
-/// again. Built from Git: pull the checkout and, when it moved past the
-/// commit the app runs, build it. Either way the app moves onto the new image
-/// only if it changed, and back to the previous one if it does not come up.
 pub async fn run_update(
     cfg: &crate::config::Config,
     name: &str,
@@ -936,9 +829,6 @@ pub async fn run_update(
     Box::pin(swap_in(name, &build_tag(name), &what, slot_port, task)).await
 }
 
-/// Move the app onto `source_ref`'s image: `:current` becomes `:previous`,
-/// the new image `:current`, restart and verify. One that does not come up is
-/// rolled back. Nothing happens when it is the image already running.
 async fn swap_in(
     name: &str,
     source_ref: &str,
@@ -969,7 +859,6 @@ async fn swap_in(
     apps::app_systemctl(&["restart"], &unit).await?;
     match verify_up(&unit, port).await {
         Ok(()) => {
-            // The image two updates back is no longer a rollback target.
             if let Some(old) = old_previous {
                 if Some(&old) != cur_id.as_ref() && old != new_id {
                     let _ = exec::run("docker", ["rmi", &old]).await;
@@ -1000,13 +889,8 @@ async fn swap_in(
     }
 }
 
-/// Everything but the unit and env file (apps::delete removes those, and a
-/// Git-built app's mirror and checkout): the container, the app's image tags,
-/// the settings file and, with `wipe`, the data volumes, also ones a later
-/// deploy no longer listed (found by label).
 pub async fn remove_app(name: &str, spec: &DockerSpec, wipe: bool) {
     let _ = exec::run("docker", ["rm", "-f", &container_name(name)]).await;
-    // Untags; the image itself goes only when nothing else uses it.
     for t in [current_tag(name), previous_tag(name), build_tag(name)] {
         let _ = exec::run("docker", ["rmi", &t]).await;
     }
@@ -1028,8 +912,6 @@ pub async fn remove_app(name: &str, spec: &DockerSpec, wipe: bool) {
         }
     }
     for v in volumes {
-        // Only this app's data: a volume whose name it shares with another
-        // app's (see volume_owner) or that carries no label is left.
         if volume_owner(&v).await.as_deref() != Some(name) {
             continue;
         }
@@ -1041,7 +923,6 @@ pub async fn remove_app(name: &str, spec: &DockerSpec, wipe: bool) {
 pub struct VolumeInfo {
     pub container_path: String,
     pub volume: String,
-    /// Where the data sits on the server, once the volume exists.
     pub host_path: Option<String>,
 }
 
@@ -1049,15 +930,12 @@ pub struct VolumeInfo {
 pub struct DockerAppInfo {
     pub spec: DockerSpec,
     pub current_id: Option<String>,
-    /// The image Update rolls back to.
     pub previous_id: Option<String>,
-    /// Built from Git: the commits those two images were built from.
     pub current_commit: Option<String>,
     pub previous_commit: Option<String>,
     pub volumes: Vec<VolumeInfo>,
 }
 
-/// GET /apps/:name/docker
 pub async fn info(Path(name): Path<String>) -> AgentResult<Json<DockerAppInfo>> {
     validate_name(&name)?;
     let spec = read_config(&name).await.ok_or(AgentError::NotFound)?;
@@ -1089,13 +967,10 @@ pub async fn info(Path(name): Path<String>) -> AgentResult<Json<DockerAppInfo>> 
 pub struct ImageStatus {
     pub image: String,
     pub current_id: Option<String>,
-    /// None = could not tell (see `error`).
     pub update_available: Option<bool>,
     pub error: Option<String>,
 }
 
-/// GET /apps/:name/image-status: does the registry have a newer image than
-/// the one the app runs? The same digest comparison as n8n's update badge.
 pub async fn image_status(Path(name): Path<String>) -> AgentResult<Json<ImageStatus>> {
     validate_name(&name)?;
     let spec = read_config(&name).await.ok_or(AgentError::NotFound)?;
@@ -1136,12 +1011,10 @@ pub async fn image_status(Path(name): Path<String>) -> AgentResult<Json<ImageSta
 #[derive(Serialize)]
 pub struct DockerStatus {
     pub installed: bool,
-    /// The daemon answers.
     pub running: bool,
     pub version: Option<String>,
 }
 
-/// GET /docker/status
 pub async fn status() -> Json<DockerStatus> {
     let installed = docker_bin().is_ok();
     let version = if installed {
@@ -1162,16 +1035,12 @@ pub async fn status() -> Json<DockerStatus> {
 
 #[derive(Deserialize)]
 pub struct ImageQuery {
-    /// A registry image already pulled to this server.
     #[serde(default)]
     pub image: Option<String>,
-    /// Or an app name: its last build from Git (`vps-app-<app>:build`).
     #[serde(default)]
     pub app: Option<String>,
 }
 
-/// GET /docker/image-info?image= | ?app=: what a pulled or built image
-/// declares, for the deploy form to fill in the port and folders.
 pub async fn image_info(Query(q): Query<ImageQuery>) -> AgentResult<Json<ImageInfo>> {
     let reference = match (q.image.as_deref().map(str::trim), q.app.as_deref()) {
         (Some(image), _) if !image.is_empty() => {
@@ -1294,7 +1163,6 @@ mod tests {
         assert!(validate_spec(&DockerSpec { cpus: 0.05, ..spec() }).is_err());
         assert!(validate_spec(&DockerSpec { cpus: f64::NAN, ..spec() }).is_err());
         assert!(validate_spec(&DockerSpec { cpus: 100_000.0, ..spec() }).is_err());
-        // Pull and Build may not know the port yet; deploying needs it.
         assert!(validate_spec(&DockerSpec { container_port: 0, ..spec() }).is_ok());
         assert!(require_port(&DockerSpec { container_port: 0, ..spec() }).is_err());
         assert!(require_port(&spec()).is_ok());
@@ -1325,8 +1193,6 @@ mod tests {
         assert!(!unit.contains("--privileged") && !unit.contains("--network"));
         assert!(unit.contains("ExecStart=/usr/bin/docker logs --follow vps-app-kuma\n"));
         assert!(unit.contains("Restart=always"));
-        // The image is the last argument of the run line, and every line of
-        // it but the last ends with a continuation backslash.
         let run: Vec<&str> = unit
             .lines()
             .skip_while(|l| !l.starts_with("ExecStartPre=/usr/bin/docker run --detach"))
@@ -1347,7 +1213,6 @@ mod tests {
     #[test]
     fn build_settings() {
         assert!(validate_spec(&built()).is_ok());
-        // An image and a build at once is refused.
         assert!(validate_spec(&DockerSpec { image: "nginx".into(), ..built() }).is_err());
         let tidy = normalize_spec(DockerSpec {
             build: Some(BuildSpec {
@@ -1377,7 +1242,6 @@ mod tests {
             ..built()
         };
         assert!(validate_spec(&bad_arg).is_err());
-        // Settings saved before builds existed still read, as a registry image.
         let old: DockerSpec = serde_json::from_str(r#"{"image":"nginx","container_port":80}"#).unwrap();
         assert!(old.build.is_none());
         let saved: DockerSpec =
@@ -1409,7 +1273,6 @@ mod tests {
         assert_eq!((ctx.clone(), df), (std::fs::canonicalize(&root).unwrap(), std::fs::canonicalize(root.join("Dockerfile")).unwrap()));
         assert!(resolve_build_paths(src, &b("web", "Dockerfile")).is_ok());
         assert!(resolve_build_paths(src, &b(".", "web/Dockerfile")).is_ok());
-        // A symlink out of the checkout, as the Dockerfile or the folder.
         assert!(resolve_build_paths(src, &b(".", "Evil")).is_err());
         assert!(resolve_build_paths(src, &b("up", "secret")).is_err());
         assert!(resolve_build_paths(src, &b(".", "missing")).is_err());

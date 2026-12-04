@@ -13,7 +13,7 @@ pub enum AgentError {
     #[error("unauthorized")]
     Unauthorized,
 
-    #[allow(dead_code)] // kept available for future 403-class handlers
+    #[allow(dead_code)]
     #[error("forbidden")]
     Forbidden,
 

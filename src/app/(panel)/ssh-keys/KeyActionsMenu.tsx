@@ -42,21 +42,12 @@ export default function KeyActionsMenu({
   fingerprint: string;
   keyType: string;
   comment: string;
-  /** Null when there's no private-key file on disk for this row (paste-added
-   *  keys, externally-added keys, etc.). The modal then shows only the
-   *  public half. */
   keypairName: string | null;
-  /** False for a keypair in ~/.ssh that is not in authorized_keys: its
-   *  public half is read-only here (savePublic edits authorized_keys), and
-   *  deleting it means deleting its files. */
   authorized: boolean;
   fetchPublic: (user: string, fp: string) => Promise<FetchKeyResult>;
   fetchPrivate: (user: string, name: string) => Promise<FetchKeyResult>;
   savePublic: (user: string, fp: string, content: string) => Promise<SaveResult>;
   savePrivate: (user: string, name: string, content: string) => Promise<SaveResult>;
-  /** Third arg: keypair name to also purge from disk (files + config Host
-   *  block). Only ever passed when the row has a `keypairName` and the
-   *  operator ticked the checkbox in the delete dialog. */
   deleteAction: (
     user: string,
     fp: string,
@@ -67,16 +58,12 @@ export default function KeyActionsMenu({
   const [modal, setModal] = useState<ModalKind>({ kind: "none" });
   const [deletePending, startDelete] = useTransition();
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  // Opt-in "also delete the keypair files" - without it, removing a
-  // generated key leaves ~/.ssh/<name>{,.pub} on disk and the name stays
-  // taken for future "Generate keypair" calls.
   const [purgeFiles, setPurgeFiles] = useState(false);
   const [copiedField, setCopiedField] = useState<"public" | "private" | null>(
     null,
   );
   const wrapRef = useRef<HTMLDivElement>(null);
 
-  // Close the menu on outside click / ESC.
   useEffect(() => {
     if (!menuOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -95,9 +82,6 @@ export default function KeyActionsMenu({
     };
   }, [menuOpen]);
 
-  // Current fingerprint can change after a public-key edit — keep it in
-  // state so subsequent fetches / saves use the latest value, not the
-  // prop-frozen one.
   const [currentFp, setCurrentFp] = useState(fingerprint);
   useEffect(() => {
     setCurrentFp(fingerprint);
@@ -161,7 +145,6 @@ export default function KeyActionsMenu({
   };
 
   const copyToClipboard = async (text: string, which: "public" | "private") => {
-    // Not copied: the operator can still select + copy by hand.
     if (!(await copyText(text))) return;
     setCopiedField(which);
     setTimeout(() => setCopiedField(null), 1500);
@@ -223,10 +206,6 @@ export default function KeyActionsMenu({
         </div>
       )}
 
-      {/* View keypair — single modal showing public + private as editable
-          textareas, each with its own Save button. Locked-dismiss so an
-          accidental backdrop click or ESC doesn't throw away an
-          in-progress edit; only the Close button at the bottom dismisses. */}
       <ConfirmDialog
         open={modal.kind === "viewKeypair"}
         title="Keypair"
@@ -253,8 +232,6 @@ export default function KeyActionsMenu({
                 ? async (content) => {
                     const r = await savePublic(user, currentFp, content);
                     if (r.ok && r.fingerprint) {
-                      // Fingerprint can change when the content changes — track it
-                      // so the next fetch/save resolves against the new line.
                       setCurrentFp(r.fingerprint);
                     }
                     return r;
@@ -270,7 +247,6 @@ export default function KeyActionsMenu({
         )}
       </ConfirmDialog>
 
-      {/* Confirm delete. */}
       <ConfirmDialog
         open={modal.kind === "confirmDelete"}
         title={authorized ? "Remove SSH key?" : "Delete keypair?"}
@@ -453,15 +429,10 @@ function KeypairView({
   copiedField: "public" | "private" | null;
   onCopy: (text: string, which: "public" | "private") => void;
   onClose: () => void;
-  /** Null for a keypair that is not a login key — section becomes read-only. */
   onSavePublic: ((content: string) => Promise<SaveResult>) | null;
-  /** Null when there's no private file on disk — section becomes read-only. */
   onSavePrivate: ((content: string) => Promise<SaveResult>) | null;
 }) {
   return (
-    // text-align: left so labels, key contents and metadata aren't pulled
-    // anywhere weird by an inherited alignment further up the tree.
-    // Only the Close button row is explicitly justify-flex-end below.
     <div
       style={{
         display: "flex",
@@ -538,9 +509,6 @@ function EditableKeySection({
   error?: string;
   onCopy: (text: string) => void;
   copied: boolean;
-  /** Null → render the textarea as readonly (no save button). Used when
-   *  there's no underlying file to write back to (paste-imported public,
-   *  missing private file). */
   onSave: ((content: string) => Promise<SaveResult>) | null;
   danger?: boolean;
   rows: number;
@@ -550,8 +518,6 @@ function EditableKeySection({
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Reset local state when a new key is loaded (modal re-opens with
-  // different content) so the dirty flag starts fresh.
   useEffect(() => {
     setValue(initialContent);
     setSavedAt(null);
@@ -569,10 +535,7 @@ function EditableKeySection({
     const r = await onSave(value);
     setSaving(false);
     if (r.ok) {
-      // "Reset" the baseline so the button greys back out until the next
-      // edit. Use the just-saved value as the new initial.
       setSavedAt(Date.now());
-      // Auto-fade the "Saved" indicator after a few seconds.
       setTimeout(() => setSavedAt(null), 3000);
     } else {
       setSaveError(r.error);

@@ -1,13 +1,3 @@
-//! IPv6: the server's address and the default for new domains
-//! (`GET /ipv6/status`, `PUT /ipv6/settings`; panel.db `ipv6.address` and
-//! `ipv6.new_domains`), and the switch of each domain
-//! (`GET|PUT /dns/zones/{name}/ipv6`).
-//!
-//! server_ip.rs has the rule for the address in effect
-//! (`Ipv6Facts::in_effect`), dns.rs what on and off mean for a zone's records
-//! and where the choice is stored. The checks here only report: a warning or
-//! a failure never stops the operator from switching IPv6 on.
-
 use crate::error::{AgentError, AgentResult};
 use crate::handlers::dns::{self, Ipv6Record, OwnAddrs};
 use crate::handlers::mail_check::{self, Dig, Lookup, MailCheckItem, Resolver, Status};
@@ -21,16 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// One change to the IPv6 settings or a domain's switch at a time.
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const ADDRESS_KEY: &str = "ipv6.address";
 const NEW_DOMAINS_KEY: &str = "ipv6.new_domains";
-/// Set once the step at start (`migrate_at_startup`) has run.
 const MIGRATED_KEY: &str = "ipv6.migrated";
-/// All checks of one domain together.
 const CHECKS_TIMEOUT: Duration = Duration::from_secs(20);
-/// nginx -T, and one query to PowerDNS.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(8);
 const PDNS_CONF: &str = "/etc/powerdns/pdns.conf";
 
@@ -43,10 +29,8 @@ pub struct Ipv6Candidate {
 
 #[derive(Debug, Serialize)]
 pub struct Ipv6Status {
-    /// The server's IPv6 address in effect; None when there is none.
     pub address: Option<String>,
     pub source: Ipv6Source,
-    /// ipv6.address as stored ("" = automatic).
     pub setting: String,
     pub candidates: Vec<Ipv6Candidate>,
     pub new_domains: &'static str,
@@ -60,7 +44,6 @@ pub struct DomainIpv6 {
     pub domain: String,
     pub enabled: bool,
     pub address: Option<String>,
-    /// False only when there is no server address at all.
     pub can_enable: bool,
     pub records: Vec<Ipv6Record>,
     pub checks: Vec<MailCheckItem>,
@@ -97,10 +80,6 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Settings
-// ---------------------------------------------------------------------------
-
 fn read_setting(panel_db: &crate::db::PanelDb, key: &str) -> Option<String> {
     panel_db
         .with(|conn| {
@@ -111,9 +90,6 @@ fn read_setting(panel_db: &crate::db::PanelDb, key: &str) -> Option<String> {
         .ok()
 }
 
-/// Write settings in one transaction: Some(value) sets it, None deletes it.
-/// The table is the panel's; it is created here the same way when the
-/// panel has not done so yet.
 fn write_settings(panel_db: &crate::db::PanelDb, values: &[(&str, Option<&str>)]) -> AgentResult<()> {
     panel_db.with(|conn| {
         conn.execute_batch(
@@ -134,8 +110,6 @@ fn write_settings(panel_db: &crate::db::PanelDb, values: &[(&str, Option<&str>)]
     })
 }
 
-/// The address a PUT asks for: "" for automatic, else one of this
-/// server's addresses, normalised.
 fn wanted_address(raw: &str, on_interfaces: &[String]) -> AgentResult<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -165,11 +139,6 @@ fn wanted_new_domains(raw: Option<&str>) -> AgentResult<Option<bool>> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// GET /ipv6/status
-// ---------------------------------------------------------------------------
-
-/// The note next to an address the operator can choose.
 fn candidate_note(addr: &str, facts: &Ipv6Facts) -> String {
     let mut notes: Vec<&str> = Vec::new();
     if facts.published.as_deref() == Some(addr) {
@@ -181,13 +150,10 @@ fn candidate_note(addr: &str, facts: &Ipv6Facts) -> String {
     notes.join("; ")
 }
 
-/// What the zones say about IPv6, for the notes.
 #[derive(Debug, Default, PartialEq)]
 struct ZoneCounts {
     on: Vec<String>,
     total: usize,
-    /// Zones that count as off without a stored choice, but have AAAA
-    /// records for this server elsewhere than at their apex.
     partial: Vec<String>,
 }
 
@@ -203,9 +169,6 @@ fn zone_counts(zones: &BTreeMap<String, dns::ZoneIpv6>) -> ZoneCounts {
     }
 }
 
-/// The plain sentences under the address. Only what needs saying: why
-/// there is no address, what the operator should know about mail, zones
-/// that need a decision.
 fn status_notes(facts: &Ipv6Facts, zones: &ZoneCounts) -> Vec<String> {
     let mut notes = Vec::new();
     let (address, source) = facts.in_effect();
@@ -285,17 +248,10 @@ async fn build_status(state: &AppState) -> Ipv6Status {
     }
 }
 
-/// GET /ipv6/status
 pub async fn status(State(state): State<AppState>) -> AgentResult<Json<Ipv6Status>> {
     Ok(Json(build_status(&state).await))
 }
 
-// ---------------------------------------------------------------------------
-// PUT /ipv6/settings
-// ---------------------------------------------------------------------------
-
-/// The 409 for an address change that leaves no address while zones have
-/// IPv6 on: their records would point at nothing that is this server.
 fn refuse_clearing(on: usize) -> AgentError {
     AgentError::Conflict(format!(
         "IPv6 is on for {}, and with this choice there would be no IPv6 address to publish for {}. \
@@ -306,11 +262,6 @@ fn refuse_clearing(on: usize) -> AgentError {
     ))
 }
 
-/// PUT /ipv6/settings  { address?: string, new_domains?: "on" | "off" }
-///
-/// Changing the address moves the records of every zone with IPv6 on to the
-/// new address, in one transaction with the setting, and tells outgoing
-/// mail (`mail_ip::ensure_at_startup` looks at its address again).
 pub async fn put_settings(
     State(state): State<AppState>,
     Json(body): Json<PutSettings>,
@@ -344,7 +295,6 @@ pub async fn put_settings(
             return Err(refuse_clearing(on.len()));
         }
         if !on.is_empty() {
-            // The old address stays this server's for the move: its records go.
             let facts4 = server_ip::ipv4_facts(&state.config.panel_host).await;
             let mut own: OwnAddrs = dns::own_addrs_from(&after, &facts4);
             for a in before.own() {
@@ -386,22 +336,12 @@ pub async fn put_settings(
     Ok(Json(build_status(&state).await))
 }
 
-// ---------------------------------------------------------------------------
-// GET /dns/zones/{name}/ipv6
-// ---------------------------------------------------------------------------
-
-/// One `server` block of nginx's configuration: its names, and whether one
-/// of its listen lines is an IPv6 one.
 #[derive(Debug, PartialEq)]
 struct NginxServer {
     names: Vec<String>,
     ipv6: bool,
 }
 
-/// The server blocks in `nginx -T` output. Each file is printed after a
-/// `# configuration file <path>:` line with its braces balanced, so the
-/// count starts again there. Quoted strings and comments are left out
-/// before braces are counted.
 fn nginx_servers(dump: &str) -> Vec<NginxServer> {
     fn strip(line: &str) -> String {
         let mut out = String::new();
@@ -461,8 +401,6 @@ fn nginx_servers(dump: &str) -> Vec<NginxServer> {
     out
 }
 
-/// Does a server_name entry cover this name? Exact, `*.zone` and `.zone`;
-/// regular expressions are not followed.
 fn server_name_covers(entry: &str, name: &str) -> bool {
     if let Some(suffix) = entry.strip_prefix('*') {
         return suffix.starts_with('.') && name.ends_with(suffix);
@@ -473,9 +411,6 @@ fn server_name_covers(entry: &str, name: &str) -> bool {
     entry == name
 }
 
-/// The web server check: every name of the zone that nginx serves must have
-/// an IPv6 listen line in each of its server blocks, or over IPv6 it
-/// reaches whichever site nginx answers with by default.
 fn web_item(names: &[String], servers: &[NginxServer]) -> MailCheckItem {
     const ID: &str = "web";
     const LABEL: &str = "Web server listens on IPv6";
@@ -531,7 +466,6 @@ async fn web_check(names: &[String]) -> MailCheckItem {
     }
 }
 
-/// The addresses in pdns.conf's `local-address` line, None without one.
 fn pdns_local_addresses(conf: &str) -> Option<Vec<String>> {
     let line = conf
         .lines()
@@ -547,7 +481,6 @@ fn pdns_local_addresses(conf: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Does PowerDNS listen on IPv6 at `addr`? `::` is every IPv6 address.
 fn pdns_listens_ipv6(local: &[String], addr: &str) -> bool {
     local.iter().any(|a| {
         let bare = a.trim_start_matches('[').split(']').next().unwrap_or(a);
@@ -580,7 +513,6 @@ fn nameserver_item(
         }
     };
     let Some(local) = pdns_local_addresses(conf) else {
-        // No local-address: PowerDNS listens on every address.
         return item(ID, LABEL, Status::Ok, format!("PowerDNS listens on every address, so {ns} answer over IPv6 too."));
     };
     if !pdns_listens_ipv6(&local, addr) {
@@ -606,8 +538,6 @@ fn nameserver_item(
     }
 }
 
-/// Ask PowerDNS for the zone's SOA at the address. None when that cannot be
-/// tried (no dig).
 async fn pdns_answers(zone: &str, addr: &str) -> Option<bool> {
     let at = format!("@{addr}");
     let run = crate::exec::run("dig", ["+short", "+time=2", "+tries=1", "+norecurse", at.as_str(), zone, "SOA"]);
@@ -687,8 +617,6 @@ fn address_item(facts: &Ipv6Facts, devices: &[(String, String)]) -> MailCheckIte
     item(ID, LABEL, Status::Ok, format!("{a} is on this server{on}: {why}."))
 }
 
-/// Will IPv6 work for this domain? Bounded in time; a missing tool is a
-/// warning, never an error.
 async fn zone_checks(
     state: &AppState,
     view: &dns::ZoneIpv6View,
@@ -750,7 +678,6 @@ async fn zone_checks(
     checks
 }
 
-/// The sentences under a domain's switch.
 fn zone_notes(view: &dns::ZoneIpv6View, facts: &Ipv6Facts, panel_host: &str) -> Vec<String> {
     let mut notes: Vec<String> = view.plan.skipped.clone();
     let zone = view.zone.as_str();
@@ -804,7 +731,6 @@ fn zone_name(raw: &str) -> String {
     raw.trim().trim_end_matches('.').to_lowercase()
 }
 
-/// GET /dns/zones/{name}/ipv6
 pub async fn get_zone(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -812,13 +738,6 @@ pub async fn get_zone(
     domain_ipv6(&state, &zone_name(&name)).await.map(Json)
 }
 
-/// PUT /dns/zones/{name}/ipv6  { enabled: bool }
-///
-/// The zone's records change and the choice is stored in one transaction
-/// (dns::set_zone_ipv6). For a mail domain the per-domain mail routing is
-/// built again right away (mail_ip.rs): switched off, the domain is held to
-/// IPv4 at once; switched on, it is let go as soon as public DNS shows its
-/// new SPF record, looked at now and again after the record's TTL.
 pub async fn put_zone(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -845,9 +764,6 @@ pub async fn put_zone(
         "IPv6 switched for the zone"
     );
     drop(guard);
-    // Postfix is settled again after every switch, not only for a mail
-    // domain: the zone may hold the name Postfix introduces itself with, and
-    // without its AAAA mail has to go back to IPv4 (mail_ip::gather_addrs).
     {
         let state = state.clone();
         let on = body.enabled;
@@ -855,8 +771,6 @@ pub async fn put_zone(
         tokio::spawn(async move {
             crate::handlers::mail_ip::ensure_at_startup(state.clone()).await;
             if on && has_mail {
-                // The SPF record's TTL is an hour: public resolvers show
-                // the new one by then.
                 tokio::time::sleep(Duration::from_secs(3700)).await;
                 crate::handlers::mail_ip::ensure_at_startup(state).await;
             }
@@ -865,16 +779,6 @@ pub async fn put_zone(
     domain_ipv6(&state, &zone).await.map(Json)
 }
 
-// ---------------------------------------------------------------------------
-// The step at start
-// ---------------------------------------------------------------------------
-
-/// The decision of the one-time step at start. `published`: the address the
-/// old rule gives (the panel hostname's AAAA, on an interface).
-/// `aaaa_published`: a zone has an AAAA for it; `aaaa_own`: a zone has an
-/// AAAA for any address on the interfaces (None: MariaDB not reachable).
-/// Some(true): store new_domains = on. Some(false): nothing to store.
-/// None: not known yet, try again.
 fn migration_decision(
     published: Option<&str>,
     aaaa_published: Option<bool>,
@@ -884,8 +788,6 @@ fn migration_decision(
     match published {
         Some(_) => aaaa_published,
         None => match aaaa_own {
-            // Zones name this server, but the hostname's AAAA was not found:
-            // the lookup may have failed at boot. Ask again a few times.
             Some(true) if !last_try => None,
             Some(_) => Some(false),
             None => None,
@@ -893,14 +795,6 @@ fn migration_decision(
     }
 }
 
-/// Runs at every agent start until it has decided once: a server that
-/// publishes IPv6 today (the panel hostname's AAAA is on an interface and a
-/// zone has an AAAA for it) gets `ipv6.new_domains = on`, so that new
-/// domains keep getting IPv6 as they did. Nothing else changes: no zone is
-/// rewritten, and a zone without a stored choice keeps what it has
-/// (dns::ipv6_enabled). An operator's own choice of new_domains is never
-/// replaced. Recorded in `ipv6.migrated`; nothing is created when MariaDB or
-/// the pdns database are not there yet.
 pub async fn migrate_at_startup(state: AppState) {
     if read_setting(&state.panel_db, MIGRATED_KEY).is_some() {
         return;
@@ -969,18 +863,12 @@ mod tests {
     #[test]
     fn the_step_at_start_keeps_ipv6_for_new_domains_only_where_it_is_published_today() {
         let v6 = Some("2001:db8:1::1");
-        // The panel hostname's AAAA is on an interface and a zone has it.
         assert_eq!(migration_decision(v6, Some(true), None, false), Some(true));
-        // Published, but no zone has an AAAA for it: nothing to keep.
         assert_eq!(migration_decision(v6, Some(false), None, false), Some(false));
-        // MariaDB not reachable: ask again (and at the next start).
         assert_eq!(migration_decision(v6, None, None, false), None);
         assert_eq!(migration_decision(v6, None, None, true), None);
         assert_eq!(migration_decision(None, None, None, true), None);
-        // No published address, and no zone names this server: decided.
         assert_eq!(migration_decision(None, None, Some(false), false), Some(false));
-        // Zones name this server but the lookup found nothing: it may have
-        // failed at boot, so it is tried again before deciding.
         assert_eq!(migration_decision(None, None, Some(true), false), None);
         assert_eq!(migration_decision(None, None, Some(true), true), Some(false));
     }
@@ -1008,24 +896,18 @@ mod tests {
     #[test]
     fn the_status_notes_say_why_there_is_no_address_and_what_mail_does() {
         let none = ZoneCounts::default();
-        // Several addresses, nothing chosen, no AAAA for the panel hostname.
         let n = status_notes(&facts(None, &["2001:db8:1::1", "2001:db8:1::2"], ""), &none);
         assert_eq!(n, vec!["This server has more than one IPv6 address. Choose the one to publish in DNS."]);
-        // None at all.
         let n = status_notes(&facts(None, &[], ""), &none);
         assert!(n[0].starts_with("This server has no public IPv6 address."), "{n:?}");
-        // The panel picked the only one: mail does not use it by itself.
         let n = status_notes(&facts(None, &["2001:db8:1::1"], ""), &none);
         assert_eq!(n.len(), 1, "{n:?}");
         assert!(n[0].contains("Outgoing mail does not use it until it is chosen here"), "{n:?}");
-        // The hostname's AAAA is: nothing to say.
         assert!(status_notes(&facts(Some("2001:db8:1::1"), &["2001:db8:1::1"], ""), &none).is_empty());
-        // A chosen address that has left; the hostname behind a proxy.
         let n = status_notes(&facts(None, &["2001:db8:1::1"], "2001:db8:9::9"), &none);
         assert!(n[0].contains("2001:db8:9::9, is not on this server any more"), "{n:?}");
         let n = status_notes(&facts(Some("2606:4700::1"), &["2001:db8:1::1", "2001:db8:1::2"], ""), &none);
         assert!(n[0].contains("2606:4700::1, which is not an address of this server"), "{n:?}");
-        // Zones on with no address; zones with IPv6 records but off.
         let zones = ZoneCounts { on: vec!["a.example".into(), "b.example".into()], total: 3, partial: vec!["c.example".into()] };
         let n = status_notes(&facts(None, &[], ""), &zones);
         assert!(n.iter().any(|s| s.contains("IPv6 is on for 2 domains, but with no IPv6 address in effect")), "{n:?}");
@@ -1127,11 +1009,9 @@ server {
         assert_eq!(it.status, Status::Warn);
         assert!(it.detail.contains("PowerDNS listens on IPv4 only (local-address=198.51.100.127,127.0.0.1"), "{}", it.detail);
         assert_eq!(nameserver_item("example.com", &ns, a, Ok(conf_v6), Some(true)).status, Status::Ok);
-        // No dig to ask with: the configuration is enough.
         assert_eq!(nameserver_item("example.com", &ns, a, Ok(conf_v6), None).status, Status::Ok);
         assert_eq!(nameserver_item("example.com", &ns, a, Ok(conf_v6), Some(false)).status, Status::Warn);
         assert_eq!(nameserver_item("example.com", &ns, a, Err("No such file or directory"), None).status, Status::Warn);
-        // Name servers elsewhere: nothing of theirs changes.
         assert_eq!(nameserver_item("example.com", &[], a, Err("x"), None).status, Status::Ok);
     }
 
@@ -1204,8 +1084,6 @@ server {
         assert_eq!(serde_json::to_value(Ipv6Source::Interface).unwrap(), serde_json::json!("interface"));
     }
 
-    // --- against a real MariaDB --------------------------------------------
-
     const A6: &str = "2001:db8:1::1";
     const B6: &str = "2001:db8:1::2";
     const F6: &str = "2001:db8:ffff::1";
@@ -1240,7 +1118,6 @@ server {
         }
     }
 
-    /// (name, content) of the zone's records of one type, sorted.
     async fn rows(state: &AppState, zone: &str, rtype: &str) -> Vec<(String, String)> {
         use mysql_async::prelude::*;
         let mut c = state.mariadb.pool().get_conn().await.unwrap();
@@ -1289,20 +1166,9 @@ server {
         .unwrap()
     }
 
-    /// The zone functions and the endpoints against a real MariaDB with the
-    /// pdns schema, on a scratch server, never the system's one. `ip` must be
-    /// a stand-in that prints eth0 with 198.51.100.127, 2001:db8:1::1 and
-    /// 2001:db8:1::2, and MAIL_CONFIG a copy of /etc/postfix (the switch of a
-    /// mail domain rebuilds the mail routing):
-    ///
-    ///   IPV6_TEST_MARIADB=mysql://root@127.0.0.1:33099/ IPV6_TEST_DIR=<scratch dir> \
-    ///   PATH=<dir with the fake ip>:$PATH MAIL_CONFIG=<copy of /etc/postfix> \
-    ///   cargo test --manifest-path agent/Cargo.toml -- --ignored real_mariadb
     #[test]
     #[ignore = "needs a scratch MariaDB and a stand-in for ip (see above)"]
     fn real_mariadb_zones_follow_their_ipv6_switch() {
-        // One long async fn: in a debug build its frame is larger than a
-        // test thread's stack.
         std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(|| {
@@ -1329,8 +1195,6 @@ server {
         sql(&state, "DROP DATABASE IF EXISTS pdns").await;
         sql(&state, "DROP DATABASE IF EXISTS mail").await;
 
-        // The step at start on a server without a pdns database: decided
-        // (nothing published), recorded, and nothing created.
         migrate_at_startup(state.clone()).await;
         assert!(read_setting(&state.panel_db, MIGRATED_KEY).is_some());
         assert_eq!(read_setting(&state.panel_db, NEW_DOMAINS_KEY), None);
@@ -1340,24 +1204,20 @@ server {
             let dbs: Vec<String> = c.query("SHOW DATABASES LIKE 'pdns'").await.unwrap();
             assert!(dbs.is_empty(), "{dbs:?}");
         }
-        // A mail domain for mail.test (the table install.sh makes).
         sql(&state, "CREATE DATABASE mail").await;
         sql(&state, "CREATE TABLE mail.virtual_domains (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL UNIQUE) Engine=InnoDB").await;
         sql(&state, "INSERT INTO mail.virtual_domains (name) VALUES ('mail.test')").await;
 
-        // Two addresses and no AAAA for the panel hostname: none in effect.
         let Json(s) = status(State(state.clone())).await.unwrap();
         assert_eq!((s.address.as_deref(), s.source), (None, Ipv6Source::None));
         assert_eq!(s.candidates.iter().map(|c| c.address.as_str()).collect::<Vec<_>>(), vec![A6, B6]);
         assert_eq!(s.candidates[0].device, "eth0");
         assert!(s.notes.iter().any(|n| n.contains("more than one IPv6 address")), "{:?}", s.notes);
         assert_eq!((s.new_domains, s.domains_total), ("off", 0));
-        // Switching a zone on now would publish nothing: create one, then 409.
         create(&state, "early.test", Some(true)).await;
         let early = put_zone(State(state.clone()), Path("early.test".into()), Json(PutZone { enabled: true })).await;
         assert!(matches!(&early, Err(AgentError::Conflict(m)) if m.contains("Settings > DNS & SSL > IPv6")), "{:?}", early.err());
         assert!(rows(&state, "early.test", "AAAA").await.is_empty());
-        // An address that is not this server's is refused.
         let refused = put_settings(State(state.clone()), Json(PutSettings { address: Some(F6.into()), new_domains: None })).await;
         assert!(matches!(&refused, Err(AgentError::Invalid(m)) if m.contains("Choose one of")), "{:?}", refused.err());
         let Json(s) = put_settings(State(state.clone()), Json(PutSettings { address: Some(A6.into()), new_domains: None }))
@@ -1365,7 +1225,6 @@ server {
             .unwrap();
         assert_eq!((s.address.as_deref(), s.source, s.setting.as_str()), (Some(A6), Ipv6Source::Setting, A6));
 
-        // New domains: off by default; on when asked; on by default once set.
         let z = create(&state, "off.test", None).await;
         assert!(!z.ipv6);
         assert!(rows(&state, "off.test", "AAAA").await.is_empty());
@@ -1381,8 +1240,6 @@ server {
         assert!(create(&state, "default.test", None).await.ipv6);
         assert!(!create(&state, "mail.test", Some(false)).await.ipv6);
 
-        // A hand-edited SPF record, a site, and a www that points elsewhere
-        // over IPv6 in off.test; switched on.
         let hand = "\"v=spf1 mx include:_spf.google.com ip6:2001:db8:aaaa::/48 ~all\"";
         add(&state, "off.test", "off.test", "TXT", hand).await;
         add(&state, "off.test", "off.test", "TXT", "\"google-site-verification=abc\"").await;
@@ -1417,19 +1274,14 @@ server {
             rows(&state, "off.test", "TXT").await,
             named(&[("off.test", spf_on), ("off.test", "\"google-site-verification=abc\"")])
         );
-        // Reconcile with IPv6 on: nothing more to add, nothing removed.
         let Json(r) = dns::reconcile_zone(State(state.clone()), Path("off.test".into())).await.unwrap();
         assert!(!r.added.iter().any(|a| a.starts_with("AAAA")) && r.removed.is_empty(), "{:?} {:?}", r.added, r.removed);
         assert!(r.unchanged.contains(&"AAAA shop.off.test".to_string()));
         assert_eq!(rows(&state, "off.test", "AAAA").await.len(), 6);
-        // An AAAA the operator deletes in a zone with IPv6 on comes back
-        // with Reconcile: on means it is there.
         sql(&state, "DELETE FROM pdns.records WHERE name = 'shop.off.test' AND type = 'AAAA'").await;
         let Json(r) = dns::reconcile_zone(State(state.clone()), Path("off.test".into())).await.unwrap();
         assert_eq!(r.added, vec!["AAAA shop.off.test".to_string()]);
 
-        // Off again: this server's AAAA records go, the foreign one and the
-        // operator's SPF record stay exactly as they were.
         let Json(d) = put_zone(State(state.clone()), Path("off.test".into()), Json(PutZone { enabled: false })).await.unwrap();
         assert!(!d.enabled);
         assert_eq!(rows(&state, "off.test", "AAAA").await, named(&[("www.off.test", F6)]));
@@ -1437,18 +1289,13 @@ server {
             rows(&state, "off.test", "TXT").await,
             named(&[("off.test", hand), ("off.test", "\"google-site-verification=abc\"")])
         );
-        // Reconcile with IPv6 off adds none back.
         let Json(r) = dns::reconcile_zone(State(state.clone()), Path("off.test".into())).await.unwrap();
         assert!(!r.added.iter().any(|a| a.starts_with("AAAA")) && r.removed.is_empty(), "{:?}", r.added);
         assert_eq!(rows(&state, "off.test", "AAAA").await, named(&[("www.off.test", F6)]));
-        // An AAAA for this server added by hand in a zone with IPv6 off is
-        // what Reconcile removes.
         add(&state, "off.test", "shop.off.test", "AAAA", A6).await;
         let Json(r) = dns::reconcile_zone(State(state.clone()), Path("off.test".into())).await.unwrap();
         assert_eq!(r.removed, vec![format!("AAAA shop.off.test → {A6}")]);
 
-        // A mail domain: Reconcile writes its SPF record whole, without ip6
-        // while off, with it once on; the switch edits only the term.
         let Json(_) = dns::reconcile_zone(State(state.clone()), Path("mail.test".into())).await.unwrap();
         let off_spf = dns::format_spf(Some(V4), None);
         assert_eq!(rows(&state, "mail.test", "TXT").await.iter().find(|(_, c)| c.contains("v=spf1")).unwrap().1, off_spf);
@@ -1459,16 +1306,12 @@ server {
         let Json(r) = dns::reconcile_zone(State(state.clone()), Path("mail.test".into())).await.unwrap();
         assert!(r.unchanged.iter().any(|u| u.starts_with("TXT mail.test")), "{:?}", r.unchanged);
 
-        // Certificate preflight: a new name in a zone with IPv6 on gets its
-        // AAAA, in one with IPv6 off only its A.
         dns::ensure_subdomain_records(&state, "blog.on.test").await.unwrap();
         assert!(rows(&state, "on.test", "AAAA").await.contains(&("blog.on.test".to_string(), A6.to_string())));
         dns::ensure_subdomain_records(&state, "news.off.test").await.unwrap();
         assert!(rows(&state, "off.test", "A").await.contains(&("news.off.test".to_string(), V4.to_string())));
         assert!(!rows(&state, "off.test", "AAAA").await.iter().any(|(n, _)| n == "news.off.test"));
 
-        // A site's A record, as the panel creates it: with IPv6 on the AAAA
-        // comes with it, with IPv6 off it does not; an A elsewhere brings none.
         let a = |name: &str, content: &str| dns::CreateRecord {
             name: name.into(),
             r#type: "A".into(),
@@ -1483,14 +1326,11 @@ server {
         assert!(on_aaaa.contains(&("app.on.test".to_string(), A6.to_string())), "{on_aaaa:?}");
         assert!(!on_aaaa.iter().any(|(n, _)| n == "ext.on.test"));
         assert!(!rows(&state, "off.test", "AAAA").await.iter().any(|(n, _)| n == "app.off.test"));
-        // The panel puts back a replaced site's A and then its AAAA: the
-        // AAAA the A brought is not doubled.
         let aaaa = dns::CreateRecord { name: "app".into(), r#type: "AAAA".into(), content: A6.into(), ttl: 3600, prio: 0 };
         dns::create_record_inner(&state, "on.test".into(), aaaa).await.unwrap();
         let app: Vec<_> = rows(&state, "on.test", "AAAA").await.into_iter().filter(|(n, _)| n == "app.on.test").collect();
         assert_eq!(app.len(), 1, "{app:?}");
 
-        // The panel hostname task.
         let own = vec![A6.to_string(), B6.to_string()];
         let log = dns::point_name_here(&state, "on.test", "panel.on.test", V4, &own).await.unwrap();
         assert!(log.iter().any(|l| l == &format!("added AAAA panel.on.test -> {A6}: IPv6 is on for on.test")), "{log:?}");
@@ -1499,10 +1339,6 @@ server {
         assert!(log.iter().any(|l| l.starts_with(&format!("removed AAAA panel.off.test -> {A6}: IPv6 is off for off.test"))), "{log:?}");
         assert!(!rows(&state, "off.test", "AAAA").await.iter().any(|(n, _)| n == "panel.off.test"));
 
-        // A mail zone from before the choice existed, written while IPv6 was
-        // published but never reconciled: AAAA for mail and a site, ip6 in
-        // its SPF record, none at the apex. It counts as off, and keeps all
-        // of it through Reconcile and the panel hostname task.
         {
             use mysql_async::prelude::*;
             let mut c = state.mariadb.pool().get_conn().await.unwrap();
@@ -1535,11 +1371,8 @@ server {
         assert!(d.notes.iter().any(|n| n.contains("They stay as they are until you decide")), "{:?}", d.notes);
         let Json(s) = status(State(state.clone())).await.unwrap();
         assert!(s.notes.iter().any(|n| n.starts_with("partial.test has AAAA records for this server but none at the apex")), "{:?}", s.notes);
-        // Outgoing mail does not hold it to IPv4 for that: no choice is stored.
         assert!(!dns::zones_stored_off(&state).await.unwrap().contains("partial.test"));
 
-        // The list says which zones have IPv6 on; one from before the choice
-        // existed counts by its apex.
         {
             use mysql_async::prelude::*;
             let mut c = state.mariadb.pool().get_conn().await.unwrap();
@@ -1552,8 +1385,6 @@ server {
         let on: Vec<&str> = list.iter().filter(|z| z.ipv6).map(|z| z.name.as_str()).collect();
         assert_eq!(on, vec!["default.test", "legacy.test", "mail.test", "on.test"]);
 
-        // A new address moves the records of every zone with IPv6 on, in
-        // one go; zones with IPv6 off are not touched.
         let off_before = rows(&state, "off.test", "AAAA").await;
         let Json(s) = put_settings(State(state.clone()), Json(PutSettings { address: Some(B6.into()), new_domains: None }))
             .await
@@ -1566,13 +1397,10 @@ server {
         assert_eq!(rows(&state, "mail.test", "TXT").await.iter().find(|(_, c)| c.contains("v=spf1")).unwrap().1, dns::format_spf(Some(V4), Some(B6)));
         assert_eq!(rows(&state, "legacy.test", "TXT").await, named(&[("legacy.test", "\"v=spf1 mx ip6:2001:db8:1::2 -all\"")]));
         assert_eq!(rows(&state, "off.test", "AAAA").await, off_before);
-        // Back to automatic: with two addresses that is none, refused while
-        // zones have IPv6 on.
         let cleared = put_settings(State(state.clone()), Json(PutSettings { address: Some(String::new()), new_domains: None })).await;
         assert!(matches!(&cleared, Err(AgentError::Conflict(m)) if m.contains("IPv6 is on for 4 domains")), "{:?}", cleared.err());
         assert_eq!(read_setting(&state.panel_db, ADDRESS_KEY).as_deref(), Some(B6));
 
-        // Deleting a zone takes its choice with it.
         let _ = dns::delete_zone(State(state.clone()), Path("on.test".into())).await.unwrap();
         {
             use mysql_async::prelude::*;
@@ -1584,9 +1412,6 @@ server {
             assert!(left.is_empty(), "{left:?}");
         }
 
-        // The step at start on a server that publishes IPv6 today: the panel
-        // hostname's AAAA (here an address literal) is on an interface and
-        // a zone has an AAAA for it. Once, and never over the operator's own choice.
         let published = real_state(&dir, &url, B6, "published.db");
         migrate_at_startup(published.clone()).await;
         assert_eq!(read_setting(&published.panel_db, NEW_DOMAINS_KEY).as_deref(), Some("on"));

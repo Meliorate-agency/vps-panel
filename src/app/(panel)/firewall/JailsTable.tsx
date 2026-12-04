@@ -17,11 +17,8 @@ type Result = { ok: true } | { ok: false; error: string };
 
 type Props = {
   jails: JailRow[];
-  /** Pre-bound by jail in the parent: `unbanIpAction.bind(null, jail, ip)`. */
   unbanIpAction: (jail: string, ip: string) => Promise<Result>;
-  /** Bulk unban + restart fail2ban for the given jail. */
   unbanAllAction: (jail: string) => Promise<Result>;
-  /** Reads /var/log/fail2ban.log and counts attempts per IP for the jail. */
   fetchFailedByIp: (
     jail: string,
   ) => Promise<{ ok: true; rows: FailedByIp[] } | { ok: false; error: string }>;
@@ -44,8 +41,6 @@ export default function JailsTable({
         next.delete(name);
       } else {
         next.add(name);
-        // Lazy-load on first expand; subsequent expands keep cached data
-        // until the user explicitly hits Refresh below.
         if (!data.has(name) || data.get(name)?.kind === "error") {
           loadJail(name);
         }

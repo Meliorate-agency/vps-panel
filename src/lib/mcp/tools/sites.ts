@@ -20,12 +20,6 @@ function routeArgs(args: Record<string, unknown>): Omit<CreateSite, "domain"> {
   };
 }
 
-/**
- * The panel.db row for a site the agent just created or changed, written as
- * the /domains forms write it. Without it a site made over MCP showed on
- * /domains as a vhost the panel does not manage, and apps.set_domain refused
- * it as a routing slot; a changed port left the slot pickers on the old one.
- */
 function recordSite(domain: string, r: Omit<CreateSite, "domain">, resp: CreateSiteResponse): void {
   db()
     .prepare(
@@ -137,8 +131,6 @@ export const TOOLS: Tool[] = [
     call: async (args) => {
       const domain = requireString(args, "domain");
       const route = routeArgs(args);
-      // As on /domains: the bound app's unit carries this port, so the slot
-      // keeps it until the app is moved.
       const bound = db().prepare(`SELECT name, port FROM apps WHERE subdomain = ?`).get(domain) as
         | { name: string; port: number }
         | undefined;

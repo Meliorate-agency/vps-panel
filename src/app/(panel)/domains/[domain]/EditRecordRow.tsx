@@ -23,14 +23,6 @@ type RecordShape = {
   prio: number;
 };
 
-// Convert the full FQDN stored in PowerDNS into something nicer to edit:
-//   "example.com"              (apex of example.com) → "@"
-//   "mail.example.com"         (subdomain of example.com) → "mail"
-//   anything else weird        → the raw value (operator can rewrite freely)
-// The agent re-normalises whatever the operator types on submit, so worst
-// case the round-trip is a no-op.
-// Types a record can be edited INTO: the agent's list minus SOA, which only
-// the zone itself creates.
 const EDITABLE_TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA", "PTR", "TLSA"];
 
 function labelForEditing(name: string, zone: string): string {
@@ -77,10 +69,6 @@ export default function EditRecordRow({
   const wrapRef = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
 
-  // Phone vs desktop. Phone = centered modal so the popup is reachable
-  // when the row is inside a horizontally-scrolled table; the trigger
-  // could be scrolled off-screen and anchoring would put the popup
-  // anywhere. Desktop = small popover anchored under the Edit button.
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
     const mql = window.matchMedia("(max-width: 768px)");
@@ -90,24 +78,9 @@ export default function EditRecordRow({
     return () => mql.removeEventListener("change", onChange);
   }, []);
 
-  // Anchor the desktop popover to the trigger row's bottom-right corner.
-  // We portal the popover to <body> and use position:fixed so we get
-  // viewport coords, not parent-relative — Table.wrap's backdrop-filter
-  // makes it a containing block that traps even fixed descendants if
-  // they're mounted inside, AND scrollX adds overflow:auto which would
-  // clip an absolute popover anyway.
-  //
-  // It opens above the row instead when it would run past the bottom of the
-  // window and there is more room above, and it never grows past the window
-  // edge on its side: when neither side has room for all of it, it scrolls
-  // inside. Scrolling the page closes it, so otherwise Save on a lower row
-  // was out of reach. Runs after every render while open, so an error line
-  // re-places it; the state only changes when the placement does. Resizes
-  // re-render to re-place it too.
   useLayoutEffect(() => {
     if (!open || isMobile || !wrapRef.current) return;
     const r = wrapRef.current.getBoundingClientRect();
-    // scrollHeight: the full height even while it is capped (+2 border).
     const height = (popRef.current?.scrollHeight ?? 0) + 2;
     const right = Math.max(8, Math.round(window.innerWidth - r.right));
     const roomBelow = Math.floor(window.innerHeight - r.bottom - 6 - 8);
@@ -133,10 +106,6 @@ export default function EditRecordRow({
     return () => window.removeEventListener("resize", onResize);
   }, [open, isMobile]);
 
-  // Close on outside click + ESC. Desktop additionally closes on any
-  // scroll because the anchored popover can't reliably track its trigger
-  // through the backdrop-filter container. Mobile is a modal so body
-  // scroll is locked instead.
   useEffect(() => {
     if (!open) return;
     function onClick(e: MouseEvent) {
@@ -152,7 +121,6 @@ export default function EditRecordRow({
     window.addEventListener("keydown", onKey);
     if (!isMobile) {
       const onScroll = (e: Event) => {
-        // A capped popover scrolls inside; that is not the page.
         if (popRef.current?.contains(e.target as Node)) return;
         setOpen(false);
       };
@@ -169,8 +137,6 @@ export default function EditRecordRow({
     };
   }, [open, isMobile]);
 
-  // Lock body scroll while the mobile modal is open so the operator
-  // can't accidentally scroll the records list behind the backdrop.
   useEffect(() => {
     if (!open || !isMobile || typeof document === "undefined") return;
     const prev = document.body.style.overflow;
@@ -180,18 +146,12 @@ export default function EditRecordRow({
     };
   }, [open, isMobile]);
 
-  // Close the popover as soon as save succeeds. The page revalidation
-  // triggered by updateRecordAction refreshes the row in place, so
-  // leaving the panel open with stale defaultValues is just visual noise.
   useEffect(() => {
     if (state?.ok === true) {
       setOpen(false);
     }
   }, [state]);
 
-  // Submitted by hand: through <form action> React reset the fields to the
-  // record's current values after a refused save, so the edit was lost and
-  // the error sat under values that were not the ones refused.
   function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const fd = new FormData(e.currentTarget);
@@ -338,10 +298,6 @@ export default function EditRecordRow({
                 </label>
                 <label className={styles.field} style={{ marginBottom: 8 }}>
                   Type
-                  {/* Disabled for SOA, so no type is submitted and it can never
-                      be retyped. The record's own type is always an option:
-                      a type missing from the list made the browser pick the
-                      first option and saved the record as an A. */}
                   <select
                     name="type"
                     className={styles.select}

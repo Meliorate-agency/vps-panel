@@ -63,12 +63,6 @@ const COLUMNS = [
   { key: "actions", label: "", width: "150px" },
 ];
 
-/**
- * Build the row data for one app. Extracted so every bucket (named
- * folders, ungrouped, external) renders rows with the same cell layout.
- * `folderMeta` is null for external apps (they can't be foldered) and
- * carries the folder picker context for panel-managed apps.
- */
 function buildAppRow(
   a: AppRow,
   gitStatuses: Map<string, GitStatusResp>,
@@ -82,14 +76,10 @@ function buildAppRow(
 ) {
   const isExternal = a.kind === "external";
   const isDocker = a.runtime === "docker";
-  // A Docker app pulled from a registry: no checkout, its updates come from
-  // the registry. One built from Git is checked like a Node app.
   const isImageApp = isDocker && !a.docker_build;
   const hasUnit = !!a.active;
   const statusText = a.sub || a.active || (isExternal ? "no unit" : "unknown");
   return {
-    // Row key for AppFolderSection (not a column): the Updates and Comment
-    // cells hold per-app state that must not slide to another app's row.
     _key: a.name,
     name: (
       <Link href={`/apps/${encodeURIComponent(a.name)}`}>
@@ -195,14 +185,7 @@ function buildAppRow(
 }
 
 export default async function AppsPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
-  // Read both preferences first (local SQLite, sub-ms): the apps-wide
-  // toggle gates the per-app git fetches below; the n8n-specific one gates
-  // the quick-install registry probe. They're deliberately independent so
-  // the operator can keep app checks on without paying for Docker Hub (or
-  // vice versa).
   const [autoCheck, n8nAutoCheck] = await Promise.all([
     getAutoCheckUpdates(),
     getN8nAutoCheck(),
@@ -210,40 +193,21 @@ export default async function AppsPage() {
 
   const [apps, recipes, addr, folders, folderAssignments, tsStatus, session, comments, updateQueue] = await Promise.all([
     agent.apps.list().catch(() => []),
-    // checkUpdates reaches out to Docker Hub for the n8n image tag (6s
-    // timeout) — the single slowest thing on this page. Gated by n8n's own
-    // auto-check toggle (in its settings popup), NOT the apps-wide one:
-    // when off the card just doesn't show its update badge until the
-    // operator turns it back on.
     agent.quickInstall.list({ checkUpdates: n8nAutoCheck }).catch(() => []),
     getServerAddress(),
     listAppFolders(),
     listAppFolderAssignments(),
-    // Local CLI calls with an 8 s cap on the agent side; answers at once
-    // when Tailscale is not installed.
     agent.tailscale.status().catch(() => null),
     getSession(),
     listAppComments(),
-    // The Update all queue (in the agent's memory, answers at once).
     agent.apps.updateQueue().catch(() => null),
   ]);
   const serverAddress = addr.domain ?? addr.ip ?? null;
-  // Only the phase and the tailnet IP reach the client: the full status
-  // carries the login link, which the dialog fetches for admins only.
   const tailscale = recipes.some((r) => r.slug === "tailscale" && r.installed)
     ? { card: tailscaleCard(tsStatus), canManage: session?.role === "admin" }
     : null;
 
-  // For every panel-managed app, run `git fetch` in parallel and compare
-  // local HEAD to upstream so we can show "up to date" vs "N behind" on
-  // each row. External apps (no panel-managed unit) are skipped — we have
-  // no clean way to know which directory they live in.
-  //
-  // Skipped entirely when the operator has turned auto-check off: that's
-  // one network round trip per app on every single page load, and the
-  // per-row Check button covers the same ground on demand.
   const gitStatuses = new Map<string, GitStatusResp>();
-  // Docker apps from a registry ask it instead (10 s cap per app on the agent).
   const imageStatuses = new Map<string, DockerImageStatus>();
   if (autoCheck) {
     const imageFetches = apps
@@ -252,7 +216,6 @@ export default async function AppsPage() {
         try {
           imageStatuses.set(a.name, await agent.apps.imageStatus(a.name));
         } catch {
-          // leave unset - the cell says "not checked"
         }
       });
     const fetches = apps
@@ -262,7 +225,6 @@ export default async function AppsPage() {
           const status = await agent.apps.gitStatus(a.name);
           gitStatuses.set(a.name, status);
         } catch {
-          // leave unset — row renders "—"
         }
       });
     await Promise.all([...fetches, ...imageFetches]);
@@ -275,7 +237,6 @@ export default async function AppsPage() {
       (a.source_dir_state === "missing" || a.source_dir_state === "empty"),
   );
 
-  // Bucket panel-managed apps by folder_id.
   const panelApps = apps.filter((a) => a.kind !== "external");
   const externalApps = apps.filter((a) => a.kind === "external");
   const folderList = folders.map((f) => ({ id: f.id, name: f.name }));
@@ -351,7 +312,6 @@ export default async function AppsPage() {
         </div>
       ) : (
         <>
-          {/* Named folders, in their persisted sort order. */}
           {folders.map((f) => {
             const folderApps = inFolder(f.id);
             return (
@@ -377,9 +337,6 @@ export default async function AppsPage() {
             );
           })}
 
-          {/* Ungrouped panel-managed apps. Always shown when there's at
-              least one, OR when there are no folders yet (so the operator
-              sees their apps even without creating folders first). */}
           {(ungrouped.length > 0 || folders.length === 0) && (
             <AppFolderSection
               folder={null}
@@ -403,9 +360,6 @@ export default async function AppsPage() {
             />
           )}
 
-          {/* External apps (drift-detected from /srv/apps/). Can't be
-              foldered because they have no panel.db row — folder
-              assignment lives there. */}
           {externalApps.length > 0 && (
             <AppFolderSection
               folder={null}

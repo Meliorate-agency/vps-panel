@@ -1,32 +1,3 @@
-//! Path redirects (301 / 302) on panel-owned vhosts.
-//!
-//! The panel's SQLite `redirects` table is the source of truth; this handler
-//! is a pure renderer. `PUT /redirects/{domain}` receives the FULL rule set
-//! for one domain and makes disk match it:
-//!
-//!   1. writes `/etc/nginx/vps-redirects/<domain>/redirects.conf` (or removes
-//!      the file + directory when the set is empty),
-//!   2. makes sure the domain's vhost carries
-//!      `include /etc/nginx/vps-redirects/<domain>/*.conf;` inside each of its
-//!      `server {}` blocks - the templates emit it, and vhosts rendered before
-//!      this feature existed get the line injected after `server_name <domain>;`,
-//!   3. `nginx -t` (rolling both files back on failure) + `systemctl reload nginx`.
-//!
-//! The include is a glob on purpose: nginx accepts a wildcard that matches
-//! nothing, so a vhost can carry the line permanently while the per-domain
-//! directory only exists for as long as rules do.
-//!
-//! Rendering rules:
-//!   - exact  -> `location = /old { return 301 "https://target$is_args$args"; }`
-//!   - prefix -> `location ~ ^/old(?:/(.*))?$ { return 301 "https://target/$1$is_args$args"; }`
-//!               (keeps the remainder of the path; longest source first so a
-//!               more specific prefix wins over a shorter one)
-//!   - `$is_args$args` carries the request's query string over. A target with
-//!     a query string of its own is sent as written.
-//!   - a prefix rule on `/` (whole domain) excludes `/.well-known/acme-challenge/`
-//!     so Let's Encrypt renewals keep working on vhosts whose ACME location
-//!     predates the `^~` modifier.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
@@ -66,7 +37,6 @@ fn conf_path(domain: &str) -> PathBuf {
     domain_dir(domain).join("redirects.conf")
 }
 
-/// The line every panel-owned vhost carries inside its `server {}` blocks.
 pub fn include_line(domain: &str) -> String {
     format!("include {REDIRECTS_ROOT}/{domain}/*.conf;")
 }
@@ -80,8 +50,6 @@ pub fn validate_source_path(p: &str) -> AgentResult<()> {
             "source path too long (max 512 chars)".into(),
         ));
     }
-    // Strict charset: nothing that nginx or PCRE could interpret. `.` is the
-    // only regex metacharacter allowed through and gets escaped at render.
     if !p
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '~' | '%' | '-'))
@@ -110,9 +78,6 @@ pub fn validate_target_url(t: &str) -> AgentResult<()> {
     if t.len() > 2048 {
         return Err(AgentError::Invalid("target too long (max 2048 chars)".into()));
     }
-    // The value is emitted inside double quotes. Reject anything that could
-    // terminate the string, start a variable, or end the directive: `"`, `\`,
-    // `$`, `;`, `{`, `}`, whitespace and control characters.
     if !t.chars().all(|c| {
         c.is_ascii_alphanumeric()
             || matches!(
@@ -155,8 +120,6 @@ fn validate_code(code: u16) -> AgentResult<()> {
     }
 }
 
-/// Render the per-domain include file. Pure: validated input in, nginx
-/// config text out.
 pub fn render(domain: &str, rules: &[RedirectRule]) -> AgentResult<String> {
     let mut exact: Vec<&RedirectRule> = Vec::new();
     let mut prefix: Vec<&RedirectRule> = Vec::new();
@@ -180,8 +143,6 @@ pub fn render(domain: &str, rules: &[RedirectRule]) -> AgentResult<String> {
                 r.match_mode, r.source_path, r.target_url
             )));
         }
-        // `/blog/` and `/blog` are one prefix, but two different exact
-        // locations: both may have a rule.
         let source = match r.match_mode.as_str() {
             "prefix" => prefix_source(&r.source_path),
             _ => r.source_path.as_str(),
@@ -195,8 +156,6 @@ pub fn render(domain: &str, rules: &[RedirectRule]) -> AgentResult<String> {
         }
         seen.push(key);
     }
-    // nginx tests regex locations in file order and takes the first match,
-    // so the longer (more specific) prefix has to come first.
     prefix.sort_by(|a, b| {
         b.source_path
             .len()
@@ -244,11 +203,6 @@ pub fn render(domain: &str, rules: &[RedirectRule]) -> AgentResult<String> {
     Ok(out)
 }
 
-/// Where a rule sends the visitor, with the request's query string carried
-/// over: `$is_args$args` is `?a=b`, or nothing for a request without one.
-/// `/old?utm_source=x` used to arrive at the target without `utm_source=x`.
-/// It goes before a `#fragment`. A destination that has a query string of
-/// its own stays as written: nginx cannot merge the two.
 fn with_request_query(dest: &str) -> String {
     let (base, fragment) = match dest.split_once('#') {
         Some((base, fragment)) => (base, Some(fragment)),
@@ -263,14 +217,10 @@ fn with_request_query(dest: &str) -> String {
     }
 }
 
-/// `/blog/` and `/blog` are the same prefix; `/` becomes the empty string
-/// (whole-domain rule).
 fn prefix_source(p: &str) -> &str {
     p.trim_end_matches('/')
 }
 
-/// The path a target leads to on `domain` itself, without query or fragment;
-/// None when it goes to another host.
 fn same_site_path<'a>(domain: &str, target: &'a str) -> Option<&'a str> {
     let with_host = target
         .strip_prefix("https://")
@@ -290,10 +240,6 @@ fn same_site_path<'a>(domain: &str, target: &'a str) -> Option<&'a str> {
     Some(if path.is_empty() { "/" } else { path })
 }
 
-/// A rule whose target is matched by the rule itself: `/` (prefix) to
-/// `https://<this domain>`, or `/shop` (prefix) to `/shop/new`. nginx accepts
-/// it and then answers every such request with a redirect to another one,
-/// which takes the site (or that path) down.
 fn loops_back(domain: &str, r: &RedirectRule) -> bool {
     let Some(path) = same_site_path(domain, &r.target_url) else {
         return false;
@@ -306,8 +252,6 @@ fn loops_back(domain: &str, r: &RedirectRule) -> bool {
     path == source || path.starts_with(&format!("{source}/"))
 }
 
-/// Insert the include line after every `server_name <domain>;` that isn't
-/// already followed by it. Returns `None` when nothing had to change.
 fn with_include(vhost: &str, domain: &str) -> Option<String> {
     let needle = format!("server_name {domain};");
     let include = include_line(domain);
@@ -340,9 +284,6 @@ fn with_include(vhost: &str, domain: &str) -> Option<String> {
     Some(s)
 }
 
-/// The vhost that serves `domain`, if the panel owns it: `site-<domain>`
-/// (Sites tab / routing slot) or `<domain>` carrying the `# vps-app:` marker.
-/// External and panel-host vhosts are never touched.
 async fn find_vhost(domain: &str) -> AgentResult<PathBuf> {
     let site = PathBuf::from(format!("/etc/nginx/sites-available/site-{domain}"));
     if tokio::fs::try_exists(&site).await.map_err(AgentError::Io)? {
@@ -374,8 +315,6 @@ fn nginx_rejection(e: AgentError) -> AgentError {
     }
 }
 
-/// Remove the per-domain include file and its directory. Best-effort on the
-/// directory: if an operator dropped extra files in there, leave them.
 pub async fn remove_domain_files(domain: &str) -> AgentResult<()> {
     fs_atomic::remove_if_exists(&conf_path(domain)).await?;
     let _ = tokio::fs::remove_dir(domain_dir(domain)).await;
@@ -397,15 +336,10 @@ pub async fn put(
     }
 
     if req.rules.is_empty() {
-        // No vhost lookup: clearing the last rule must work even after the
-        // site or app that carried it is gone.
         let conf = conf_path(&domain);
         let conf_before = tokio::fs::read(&conf).await.ok();
         remove_domain_files(&domain).await?;
         if let Err(e) = nginx_handler::test_config().await {
-            // nginx was not reloaded and still serves the rules, and the
-            // panel keeps its row on an error: put the file back so the two
-            // stay in step.
             if let Some(prev) = conf_before {
                 let _ = fs_atomic::write(&conf, &prev, 0o644).await;
             }
@@ -442,8 +376,6 @@ pub async fn put(
     }
 
     if let Err(e) = nginx_handler::test_config().await {
-        // Back to the last known-good layout before surfacing the error, so
-        // a bad rule never leaves nginx un-reloadable for the next change.
         match conf_before {
             Some(prev) => {
                 let _ = fs_atomic::write(&conf, prev.as_bytes(), 0o644).await;
@@ -490,7 +422,6 @@ mod tests {
         assert!(out.contains(
             "location = /old { return 301 \"https://new.example.com/page$is_args$args\"; }"
         ));
-        // Longer prefix first, remainder of the path appended via $1.
         let archive = out
             .find("location ~ ^/blog/archive(?:/(.*))?$ { return 301 \"/archive/$1$is_args$args\"; }")
             .unwrap();
@@ -516,10 +447,8 @@ mod tests {
     fn the_request_query_string_is_carried_over_unless_the_target_has_one() {
         assert_eq!(with_request_query("/new"), "/new$is_args$args");
         assert_eq!(with_request_query("https://a.example/x/$1"), "https://a.example/x/$1$is_args$args");
-        // Before the fragment, where a query string belongs.
         assert_eq!(with_request_query("/new#top"), "/new$is_args$args#top");
         assert_eq!(with_request_query("/new#a?b"), "/new$is_args$args#a?b");
-        // The target's own query string wins.
         assert_eq!(with_request_query("/new?lang=en"), "/new?lang=en");
         assert_eq!(with_request_query("/new?lang=en#top"), "/new?lang=en#top");
         assert_eq!(with_request_query("/search?q=/$1"), "/search?q=/$1");
@@ -584,7 +513,6 @@ mod tests {
         .unwrap();
         assert!(out.contains("location = /a { return 301 \"/b$is_args$args\"; }"));
         assert!(out.contains("location = /a/ { return 301 \"/b$is_args$args\"; }"));
-        // For a prefix they are the same rule.
         assert!(render(
             "example.com",
             &[
@@ -639,7 +567,6 @@ mod tests {
         assert!(out.contains(&format!("    server_name example.com;\n{inc}\n")));
         assert!(!out.contains(&format!("server_name www.example.com;\n{inc}")));
         assert!(out.ends_with('\n'));
-        // Idempotent: a vhost that already carries the lines is left alone.
         assert!(with_include(&out, "example.com").is_none());
     }
 }

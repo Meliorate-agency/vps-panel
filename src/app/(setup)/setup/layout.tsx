@@ -8,8 +8,6 @@ export default async function SetupLayout({ children }: { children: React.ReactN
   if (getSetting("panel.setup_complete", "false") === "true") {
     redirect("/dashboard");
   }
-  // The wizard reads the SSH server settings and key counts and its steps
-  // are admin actions: nothing here is for a user account.
   if (s.role !== "admin") {
     return (
       <div className={styles.shell}>

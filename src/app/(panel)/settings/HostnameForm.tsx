@@ -8,11 +8,6 @@ import type { HostnameResult } from "@/server-actions/hostname";
 
 type Action = (prev: HostnameResult | null, fd: FormData) => Promise<HostnameResult>;
 
-/**
- * Settings > Server > Server hostname. `panelHost` (null in IP-only mode)
- * is offered as a one-click value, since most servers use the same name
- * for both.
- */
 export default function HostnameForm({
   status,
   panelHost,
@@ -28,8 +23,6 @@ export default function HostnameForm({
   );
   const [value, setValue] = useState(status.hostname);
   const name = value.trim().toLowerCase().replace(/\.$/, "");
-  // Saving the same name still helps when cloud-init would reset it, or
-  // when the running name is not the saved one.
   const needsSave =
     (status.cloud_init && !status.preserved) || status.running !== status.hostname;
   const dirty = name !== "" && (name !== status.hostname || needsSave);

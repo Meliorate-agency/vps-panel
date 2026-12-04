@@ -12,20 +12,10 @@ import { requireSession } from "@/lib/auth";
 export const metadata = { title: "MCP" };
 export const dynamic = "force-dynamic";
 
-/**
- * Strip the Tool's `call` function before shipping the registry to the
- * client (server actions / functions don't cross the RSC boundary). We
- * also lose the now-unused property so the type lines up with the
- * preview component's prop.
- */
 type PreviewTool = Omit<Tool, "call">;
 
 export default async function AiAgentPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
-  // The token is stored only as a hash, so the config snippet carries a
-  // placeholder for it.
   const resolved = getMcpTokenInfo();
   const token = resolved ? "<YOUR_MCP_TOKEN>" : null;
   const tokenSource = resolved?.source ?? null;

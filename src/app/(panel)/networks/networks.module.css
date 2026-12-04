@@ -1,6 +1,3 @@
-/* This server: address + fingerprint beside the name field, one under the
-   other when the card is too narrow for both (by the card's width, not the
-   window's: the sidebar takes its share). */
 .serverCard {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
@@ -26,8 +23,6 @@
   color: var(--ok);
 }
 
-/* Create / Join: two buttons above the networks, the open one's form in a
-   panel under them. */
 .setup {
   margin-bottom: 18px;
 }
@@ -38,7 +33,6 @@
   flex-wrap: wrap;
 }
 
-/* Same height as the primary button next to it. */
 .setupGhost {
   padding: 8px 14px;
   font-size: 13px;
@@ -87,7 +81,6 @@
   color: var(--text-dim);
 }
 
-/* The confirm popup's own Close row after an action reported something. */
 .dialogActions {
   display: flex;
   justify-content: flex-end;
@@ -167,7 +160,6 @@
   white-space: nowrap;
 }
 
-/* Latency cell: the round trip, and the server's location under it. */
 .latency {
   display: flex;
   flex-direction: column;

@@ -10,13 +10,8 @@ pub struct ExecOutput {
     pub stdout: String,
 }
 
-/// How long output is still read after the command itself exits. A
-/// background process it started (a daemon, `nohup x &`) inherits the pipes
-/// and can hold them open forever; waiting for their EOF hung the agent.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 
-/// git settings for every git the agent runs: never prompt, and give up on
-/// a stalled network instead of hanging the deploy or update forever.
 const GIT_ENV: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
@@ -27,11 +22,6 @@ const GIT_ENV: [(&str, &str); 4] = [
     ),
 ];
 
-/// The agent's own secrets, which /etc/vps-panel/.env puts in its
-/// environment. A child only gets one its caller passes explicitly (restic).
-/// Every child used to inherit them, the ones that run as another user
-/// included: git as `apps` runs the hooks of a checkout the app can write,
-/// and the terminal's "run as" commands are an app's own build scripts.
 pub const AGENT_SECRET_ENV: [&str; 4] = [
     "AGENT_TOKEN",
     "JWT_SECRET",
@@ -52,8 +42,6 @@ where
     if cmd == "git" {
         command.envs(GIT_ENV);
     }
-    // A caller that times out drops the future; the child dies with it
-    // instead of running on unobserved.
     command.kill_on_drop(true);
     command
 }
@@ -99,9 +87,6 @@ where
         .spawn()
         .map_err(AgentError::Io)?;
 
-    // The input is written while the output is read. Writing all of it first
-    // deadlocked with a child that fills its stdout pipe before it has read
-    // everything: each side waited for the other to empty a full pipe.
     let stdin = child.stdin.take();
     let write = async move {
         use tokio::io::AsyncWriteExt;
@@ -117,21 +102,15 @@ where
     let mut written: Option<std::io::Result<()>> = None;
     let out = loop {
         tokio::select! {
-            // The writer first, so `written` is only None below when the
-            // write was really still blocked.
             biased;
             r = &mut write, if written.is_none() => written = Some(r),
             out = &mut collected => break out,
         }
     };
-    // A command that failed says why on stderr, which is worth more than the
-    // broken pipe its early exit gave the writer.
     let out = out?;
     match written {
         Some(Ok(())) => Ok(out),
         Some(Err(e)) => Err(AgentError::Io(e)),
-        // Still writing when the command exited, as the old write_all would
-        // have been: it failed with EPIPE.
         None => Err(AgentError::Io(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             format!("{cmd} exited before it had read all of its input"),
@@ -139,8 +118,6 @@ where
     }
 }
 
-/// Read stdout and stderr to the end (or until DRAIN_AFTER_EXIT after the
-/// command exits) and fail on a non-zero exit.
 async fn collect(cmd: &str, mut child: Child) -> AgentResult<ExecOutput> {
     let mut out = child.stdout.take().expect("stdout piped");
     let mut err = child.stderr.take().expect("stderr piped");
@@ -224,8 +201,6 @@ where
     Ok(status.code().unwrap_or(-1))
 }
 
-/// Hand the child's stdout and stderr to `on_line` a line at a time, until
-/// both end or DRAIN_AFTER_EXIT after it exits.
 async fn stream_child<F>(child: &mut Child, on_line: &mut F) -> AgentResult<ExitStatus>
 where
     F: FnMut(&str) + Send,
@@ -233,17 +208,11 @@ where
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
-    // Lines are split on bytes and decoded lossily. `lines()` fails on the
-    // first byte that is not UTF-8, which ended the run (and killed the
-    // child) of any build that printed one.
     let mut out_reader = BufReader::new(stdout);
     let mut err_reader = BufReader::new(stderr);
     let mut out_buf: Vec<u8> = Vec::new();
     let mut err_buf: Vec<u8> = Vec::new();
 
-    // Each stream is read until its own EOF. The old loop kept polling a
-    // finished stderr (busy-spinning a core) and waited for stdout EOF even
-    // after the command had exited.
     let mut out_done = false;
     let mut err_done = false;
     let mut exit: Option<ExitStatus> = None;
@@ -251,8 +220,6 @@ where
     while !(out_done && err_done) {
         let deadline = drain_until.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
-            // read_until keeps what it has read in the buffer when another
-            // branch wins, so nothing is lost between iterations.
             n = out_reader.read_until(b'\n', &mut out_buf), if !out_done => match n {
                 Ok(0) => out_done = true,
                 Ok(_) => on_line(&take_line(&mut out_buf)),
@@ -271,7 +238,6 @@ where
         }
     }
 
-    // A last line with no newline, ended by EOF or by the drain deadline.
     for buf in [&mut out_buf, &mut err_buf] {
         if !buf.is_empty() {
             on_line(&take_line(buf));
@@ -284,27 +250,14 @@ where
     }
 }
 
-/// How a `run_streaming_limited` command ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ended {
-    /// On its own, with this exit code (-1: a signal ended it).
     Exited(i32),
-    /// It was still running at the limit and was stopped.
     TimedOut,
 }
 
-/// How long a process group gets between SIGTERM and SIGKILL.
 const GROUP_KILL_GRACE: Duration = Duration::from_secs(5);
 
-/// The process group of a command started by `run_streaming_limited`. Dropped
-/// while the command may still be running (its caller gave up, or reading its
-/// output failed), the whole group gets SIGTERM, and SIGKILL after `grace`.
-///
-/// kill_on_drop reaches the one process the agent started. For a build that
-/// is `sudo`, and SIGKILL is the one signal sudo cannot pass on: npm and
-/// everything it had started ran on with nobody watching. The terminal's
-/// ProcessGroup (terminal.rs) is the same idea; this one sends SIGTERM first
-/// so npm can stop its own children.
 struct ProcessGroup {
     pgid: Option<u32>,
     grace: Duration,
@@ -317,7 +270,6 @@ impl ProcessGroup {
         }
     }
 
-    /// The command was reaped: there is nothing left to stop.
     fn disarm(&mut self) {
         self.pgid = None;
     }
@@ -329,7 +281,6 @@ impl Drop for ProcessGroup {
             return;
         };
         signal_group(pgid, false);
-        // A plain thread: this also runs while the runtime is shutting down.
         let grace = self.grace;
         let later = std::thread::Builder::new().spawn(move || {
             std::thread::sleep(grace);
@@ -346,18 +297,12 @@ fn signal_group(pgid: u32, kill: bool) {
     use nix::sys::signal::{killpg, Signal};
     use nix::unistd::Pid;
     let signal = if kill { Signal::SIGKILL } else { Signal::SIGTERM };
-    // ESRCH: every process of the group has already exited.
     let _ = killpg(Pid::from_raw(pgid as i32), signal);
 }
 
 #[cfg(not(unix))]
 fn signal_group(_pgid: u32, _kill: bool) {}
 
-/// `run_streaming_envs` for a command that must not run forever and whose
-/// children must not outlive it. It runs in a process group of its own; one
-/// still running after `limit` is stopped, the whole group, with SIGTERM and
-/// then SIGKILL, and so is one whose returned future is dropped. A command
-/// that ends on its own is left as `run_streaming_envs` leaves it.
 pub async fn run_streaming_limited<S, I, E, K, V, F>(
     cmd: &str,
     args: I,
@@ -396,7 +341,6 @@ where
     for (k, v) in envs {
         command.env(k, v);
     }
-    // Group id = the child's pid, so one signal reaches everything it starts.
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
@@ -411,26 +355,19 @@ where
         let streamed = stream_child(&mut child, &mut on_line);
         tokio::pin!(streamed);
         if let Ok(status) = tokio::time::timeout(limit, &mut streamed).await {
-            // An error leaves `group` armed, and its drop stops the command.
             let status = status?;
             group.disarm();
             return Ok(Ended::Exited(status.code().unwrap_or(-1)));
         }
         group.signal(false);
-        // What it prints while it shuts down still reaches the log.
         let _ = tokio::time::timeout(grace, &mut streamed).await;
     }
-    // Whatever ignored SIGTERM. The child is not reaped before this, or was
-    // reaped just now, so its pid (the group id) has not been handed out again.
     group.signal(true);
-    // By pid as well, should it have left the group.
     let _ = child.kill().await;
     group.disarm();
     Ok(Ended::TimedOut)
 }
 
-/// The line in `buf` without its `\n` or `\r\n`, with bytes that are not
-/// UTF-8 replaced. Leaves `buf` empty.
 fn take_line(buf: &mut Vec<u8>) -> String {
     if buf.last() == Some(&b'\n') {
         buf.pop();
@@ -492,15 +429,12 @@ mod tests {
         let show = ["-c", "echo ${JWT_SECRET:-none} ${RESTIC_PASSWORD:-none}"];
         let out = run("sh", show).await.unwrap();
         assert_eq!(out.stdout.trim(), "none none");
-        // One the caller passes explicitly still arrives.
         let out = run_envs("sh", show, [("RESTIC_PASSWORD", "explicit")]).await.unwrap();
         assert_eq!(out.stdout.trim(), "none explicit");
     }
 
-    /// Whether `pid` is still running (a zombie nobody reaped is not).
     fn running(pid: &str) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            // "<pid> (<comm>) <state> ...": the state follows the last ')'.
             Ok(stat) => !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'),
             Err(_) => false,
         }
@@ -520,8 +454,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_past_its_limit_is_stopped_with_its_children() {
-        // sh starts a child and waits for it, as sudo does with npm, and npm
-        // with a build that watches for changes.
         let mut lines = Vec::new();
         let started = Instant::now();
         let ended = run_streaming_limited(
@@ -594,7 +526,6 @@ mod tests {
 
     #[tokio::test]
     async fn input_larger_than_a_pipe_does_not_deadlock_with_the_output() {
-        // cat fills its stdout pipe (64 KiB) long before it has read 1 MiB.
         let input = "0123456789abcdef".repeat(64 * 1024);
         let out = tokio::time::timeout(Duration::from_secs(20), run_with_input("cat", [""; 0], &input))
             .await
@@ -609,9 +540,7 @@ mod tests {
         let input = "x".repeat(1024 * 1024);
         let err = run_with_input("sh", ["-c", "echo refused >&2; exit 4"], &input).await.unwrap_err();
         assert!(err.to_string().contains("refused"), "{err}");
-        // One that succeeds without reading it all is still an error, as before.
         assert!(run_with_input("true", [""; 0], &input).await.is_err());
-        // And a small input it never reads is fine, as before.
         let out = run_with_input("sh", ["-c", "sleep 0.3; echo ok"], "tiny").await.unwrap();
         assert_eq!(out.stdout.trim(), "ok");
     }

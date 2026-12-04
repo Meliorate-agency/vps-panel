@@ -5,23 +5,6 @@ import { createPortal } from "react-dom";
 import styles from "@/components/page.module.css";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 
-/**
- * Cascade-delete button for a panel-managed domain. Opens the styled
- * ConfirmDialog listing exactly what will be wiped (DNS zone + all records,
- * apex nginx vhost, sub-site vhosts) and what will be left intact
- * (mailboxes, DKIM keys, certs).
- *
- * Used on:
- *   - /domains list view (apex rows where the panel manages the zone)
- *   - /domains/<zone> detail page (replacing the old window.confirm flow)
- *
- * `subSiteCount` lets the dialog list how many sub-sites the cascade will
- * pull down — purely informational. The action itself re-queries SQLite at
- * delete time so a stale UI count never causes wrong behaviour.
- *
- * The action returns `{ ok: false, error }` when a step of the cascade is
- * refused; the reason is shown in the dialog, which stays open.
- */
 export default function DomainDeleteButton({
   zone,
   action,
@@ -65,8 +48,6 @@ export default function DomainDeleteButton({
         {pending ? "Deleting…" : buttonLabel}
       </button>
 
-      {/* Portaled: in the Domains table the card's backdrop-filter would
-          otherwise place and clip the dialog's fixed backdrop. */}
       {open &&
         createPortal(
           <ConfirmDialog

@@ -23,8 +23,6 @@ export default async function PanelLayout({ children }: { children: React.ReactN
   }
   const timezone = safeTimezone(getSetting("panel.timezone", "UTC"));
   const ttlSeconds = s.remember ? REMEMBER_TTL_SECONDS : resolveSessionTtl().accessSeconds;
-  // The MCP item shows whether AI agents can connect (a token is set). The
-  // MCP actions revalidate, so the badge follows a change at once.
   const mcpOn = getMcpTokenInfo() !== null;
   return (
     <div className={styles.shell}>

@@ -5,8 +5,6 @@ import styles from "@/components/page.module.css";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-// Curated list of common IANA zones. Operators can still type any other
-// IANA name into the input — the server validates via Intl.
 const COMMON_ZONES = [
   "UTC",
   "Europe/Berlin",
@@ -62,13 +60,9 @@ export default function TimezoneForm({
     try {
       setBrowserTz(Intl.DateTimeFormat().resolvedOptions().timeZone);
     } catch {
-      // Some old browsers don't expose .timeZone — fine, leave it null.
     }
   }, []);
 
-  // Sync local state with the server's saved value after revalidatePath
-  // (otherwise the input stays on whatever the user typed last, including
-  // an invalid value that the server rejected).
   useEffect(() => {
     setTz(value);
   }, [value]);

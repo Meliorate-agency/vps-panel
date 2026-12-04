@@ -20,23 +20,15 @@ const STATUS: Record<MailTrackStatus, { label: string; tone: "ok" | "warn" | "da
   rejected: { label: "rejected", tone: "danger" },
 };
 
-/** journalctl short-iso (2026-10-11T14:11:03+0200) as "2026-10-11 14:11:03". */
 function when(t: string): string {
   return t.length >= 19 ? `${t.slice(0, 10)} ${t.slice(11, 19)}` : t;
 }
 
-/**
- * Track delivery: search Postfix's log for mail to or from one address and
- * show what happened to each message. Read-only.
- */
 export default function TrackDelivery({
   action,
 }: {
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
 }) {
-  // Both fields are controlled, so the searched address and period stay:
-  // React resets a form after its action runs, and the hook's ref puts the
-  // Period picker back on the picked value instead of the first option.
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
   const [address, setAddress] = useState("");
   const [days, setDays] = useState("3");

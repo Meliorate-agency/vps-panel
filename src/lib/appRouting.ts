@@ -5,12 +5,6 @@ import { writeAudit } from "./audit";
 import { freeSlotsFor, listRoutingSlots, slotUnavailableReason } from "./appSlots";
 import type { RoutingOutcome } from "@/server-actions/apps";
 
-/**
- * Bind a panel app to a routing slot, or take it off its slot (`domain` null).
- * Shared by the /apps/<name> form and the MCP tool so panel.db is written the
- * same way on both paths: only after the agent has actually moved the unit.
- * Throws with an operator-readable message; callers decide how to surface it.
- */
 export async function applyAppRouting(
   actorId: number | null,
   name: string,
@@ -75,7 +69,6 @@ export async function applyAppRouting(
 
   return {
     state: resp.state,
-    // For an unassign, report the domain that just went dark.
     domain: target?.domain ?? app.subdomain,
     port: target?.port ?? app.port,
     bound: resp.bound,

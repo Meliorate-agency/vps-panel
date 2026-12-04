@@ -31,8 +31,6 @@ export const dynamic = "force-dynamic";
 type MailboxListShape = { server: string; mailboxes: { id: number; email: string; quota_mb: number }[] };
 
 export default async function MailboxesPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const knownDomains = mailboxDomains();
 
@@ -55,16 +53,12 @@ export default async function MailboxesPage() {
     agent.quickInstall.list().catch(() => null),
     agent.mail.listAliases().catch((): MailAliasRow[] => []),
     agent.mail.listDomains().catch((): MailDomainRow[] => []),
-    // Only for one line in the connection card; left out when it fails.
     agent.mail.ipSettings().catch(() => null),
   ]);
 
   const { server, mailboxes } = mailboxResp;
   const mailboxEmails = new Set(mailboxes.map((m) => m.email.toLowerCase()));
 
-  // Probe per-mailbox usage in parallel. We keep raw bytes so the UI can
-  // render sub-MB precision (otherwise small mailboxes always show "0 MB"
-  // because the agent ceiling-rounds usage_mb to whole MB).
   const usageEntries = await Promise.all(
     mailboxes.map(async (m) => {
       const u = await agent.mail
@@ -75,10 +69,6 @@ export default async function MailboxesPage() {
   );
   const bytesByEmail = new Map(usageEntries);
 
-  // Roundcube runs on 127.0.0.1:<port> and is reached publicly through whatever
-  // site the operator mapped to that port (e.g. webmail.<panel-host>). Without
-  // one the per-row icon stays visible but off, and a notice above the table
-  // says what is missing.
   const roundcube = recipes?.find((r) => r.slug === "roundcube");
   const roundcubePort = roundcube?.default_port ?? 8082;
   const webmailSite = db()
@@ -87,8 +77,6 @@ export default async function MailboxesPage() {
     )
     .get(roundcubePort) as { domain: string } | undefined;
   const webmailUrl = webmailSite ? `https://${webmailSite.domain}` : null;
-  // An unreachable agent leaves `roundcube` unknown: ask for the domain then,
-  // the one missing piece the panel can see for itself.
   const webmailOff: WebmailOff = webmailUrl
     ? null
     : roundcube && !roundcube.installed
@@ -155,8 +143,6 @@ export default async function MailboxesPage() {
         rows={mailboxes.map((m): MailboxRow => {
           const usedBytes = bytesByEmail.get(m.email) ?? 0;
           const usedMb = usedBytes / (1024 * 1024);
-          // Ceiling-round for the edit form's min={current_usage + 1} so the
-          // HTML number input gets a clean integer (e.g. 0.4 MB used → min=1).
           const usedMbCeil = Math.ceil(usedMb);
           return {
             id: m.id,

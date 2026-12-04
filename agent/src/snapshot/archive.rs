@@ -1,8 +1,3 @@
-//! Writing and reading the snapshot stream: tar -> zstd -> age -> file.
-//!
-//! Everything here is blocking I/O; the export runs it in spawn_blocking.
-//! Memory stays flat whatever the size: each layer streams.
-
 use super::format::{self, HashWriter, OpenError};
 use super::plan::{self, Excludes, Found, Root};
 use std::collections::{HashMap, HashSet};
@@ -13,14 +8,12 @@ use tar::{EntryType, Header};
 
 type Sink<W> = zstd::stream::write::Encoder<'static, age::stream::StreamWriter<HashWriter<W>>>;
 
-/// Totals of one section as written.
 #[derive(Clone, Debug, Default)]
 pub struct TreeStats {
     pub bytes: u64,
     pub files: u64,
     pub skipped: u64,
     pub changed: u64,
-    /// The first few paths worth telling the operator about.
     pub notes: Vec<String>,
 }
 
@@ -34,9 +27,6 @@ impl TreeStats {
     }
 }
 
-/// uid/gid -> name, looked up once each. The import maps owners by name:
-/// `apps`, `_rspamd` and the /users accounts have other numbers on another
-/// server.
 #[derive(Default)]
 struct Names {
     users: HashMap<u32, Option<String>>,
@@ -63,7 +53,6 @@ impl Names {
     }
 }
 
-/// Where a path on disk goes in the archive: `fs/<path without its leading slash>`.
 pub fn fs_entry(path: &Path) -> PathBuf {
     Path::new("fs").join(path.strip_prefix("/").unwrap_or(path))
 }
@@ -71,7 +60,6 @@ pub fn fs_entry(path: &Path) -> PathBuf {
 pub struct SnapshotWriter<W: Write> {
     tar: tar::Builder<Sink<W>>,
     names: Names,
-    /// Scratch folder for consistent SQLite copies; None to copy them raw.
     sqlite_staging: Option<PathBuf>,
     written: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
@@ -96,17 +84,14 @@ impl<W: Write> SnapshotWriter<W> {
         self.sqlite_staging = Some(staging);
     }
 
-    /// Bytes written to the file so far (after compression and encryption).
     pub fn written(&self) -> u64 {
         self.written.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The same count, readable while a tree is being appended.
     pub fn written_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         self.written.clone()
     }
 
-    /// A generated file (manifest, README, system/*.json), root's, 0600.
     pub fn append_bytes(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
         let mut h = Header::new_gnu();
         h.set_entry_type(EntryType::Regular);
@@ -120,8 +105,6 @@ impl<W: Write> SnapshotWriter<W> {
         self.tar.append_data(&mut h, path, data)
     }
 
-    /// A staged file (a dump, panel.db) under `archive_path`. It is ours and
-    /// nobody writes it any more, so its size is final.
     pub fn append_staged(&mut self, archive_path: &str, src: &Path) -> io::Result<()> {
         let f = std::fs::File::open(src)?;
         let meta = f.metadata()?;
@@ -137,10 +120,6 @@ impl<W: Write> SnapshotWriter<W> {
         self.tar.append_data(&mut h, archive_path, BufReader::with_capacity(256 * 1024, f))
     }
 
-    /// One root of a section, as `fs/<path>` entries. A file that cannot be
-    /// read is skipped and noted, never an error: only failing to WRITE the
-    /// snapshot (a full disk) stops it. `progress` is called with the bytes
-    /// copied so far in this section; it returns an error to stop the export.
     pub fn append_tree(
         &mut self,
         root: &Root,
@@ -149,7 +128,6 @@ impl<W: Write> SnapshotWriter<W> {
         progress: &mut dyn FnMut(u64) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut failure: Option<io::Error> = None;
-        // -wal / -shm / -journal of a database copied consistently.
         let mut sqlite_siblings: HashSet<PathBuf> = HashSet::new();
         plan::walk(root, excludes, &mut |found| {
             let result = match found {
@@ -233,8 +211,6 @@ impl<W: Write> SnapshotWriter<W> {
         stats: &mut TreeStats,
         sqlite_siblings: &mut HashSet<PathBuf>,
     ) -> io::Result<()> {
-        // O_NOFOLLOW: a file swapped for a link after the listing is not
-        // followed to wherever it points.
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits())
@@ -248,9 +224,6 @@ impl<W: Write> SnapshotWriter<W> {
                 return Ok(());
             }
         };
-        // The header is built from the open file, not the listing: that is
-        // the size the copy below delivers, whatever happens to the file
-        // meanwhile.
         let meta = match file.metadata() {
             Ok(m) if m.is_file() => m,
             _ => {
@@ -299,9 +272,6 @@ impl<W: Write> SnapshotWriter<W> {
         Ok(())
     }
 
-    /// A consistent copy of a live SQLite database (VACUUM INTO), or None to
-    /// copy the file as it is (not a database after all, encrypted, or a
-    /// WAL database without its -shm that a read-only open cannot use).
     fn sqlite_copy(&self, path: &Path) -> Option<PathBuf> {
         let staging = self.sqlite_staging.as_ref()?;
         let target = staging.join(format!("sqlite-{}.db", uuid::Uuid::new_v4()));
@@ -320,8 +290,6 @@ impl<W: Write> SnapshotWriter<W> {
         }
     }
 
-    /// `copy` stands in for `path`: its bytes, the original's owner, mode
-    /// and time.
     fn append_file_copy(
         &mut self,
         path: &Path,
@@ -339,8 +307,6 @@ impl<W: Write> SnapshotWriter<W> {
         Ok(())
     }
 
-    /// Ends the tar stream, the zstd frame and the age stream, in that
-    /// order. Returns the file writer, the bytes written and their sha256.
     pub fn finish(self) -> io::Result<(W, u64, String)> {
         let zstd = self.tar.into_inner()?;
         let age = zstd.finish()?;
@@ -355,10 +321,6 @@ fn is_sqlite(file: &std::fs::File) -> bool {
     matches!(file.read_at(&mut head, 0), Ok(16)) && &head == b"SQLite format 3\0"
 }
 
-/// Delivers exactly `size` bytes: what the file holds up to its size when
-/// it was opened, zeros for whatever has gone since. A tar entry's header
-/// promises a size; delivering fewer or more bytes would corrupt every
-/// entry after it.
 struct ExactReader<R> {
     inner: R,
     remaining: u64,
@@ -405,19 +367,15 @@ impl<R: Read> Read for ExactReader<R> {
     }
 }
 
-// --------------------------------------------------------------- reading
-
 pub type SnapshotArchive<R> =
     tar::Archive<zstd::stream::read::Decoder<'static, BufReader<age::stream::StreamReader<R>>>>;
 
-/// Opens a snapshot for reading. A wrong passphrase fails here.
 pub fn open<R: Read>(input: R, passphrase: &str) -> Result<SnapshotArchive<R>, OpenError> {
     let plain = format::decrypt_reader(input, passphrase)?;
     let zstd = zstd::stream::read::Decoder::new(plain).map_err(OpenError::Io)?;
     Ok(tar::Archive::new(zstd))
 }
 
-/// The manifest, which is the first entry. Reads only the start of the file.
 pub fn read_manifest(path: &Path, passphrase: &str) -> Result<format::Manifest, OpenError> {
     let file = std::fs::File::open(path).map_err(OpenError::Io)?;
     let mut archive = open(BufReader::with_capacity(256 * 1024, file), passphrase)?;
@@ -443,9 +401,6 @@ pub fn read_manifest(path: &Path, passphrase: &str) -> Result<format::Manifest, 
     Ok(manifest)
 }
 
-/// Reads the whole file through every layer (a full check: the age chunks'
-/// tags, the zstd checksum, the tar framing) and returns the index, which is
-/// the last entry. A cut, damaged or altered file fails here.
 pub fn verify(path: &Path, passphrase: &str) -> Result<format::Index, OpenError> {
     let file = std::fs::File::open(path).map_err(OpenError::Io)?;
     let mut archive = open(BufReader::with_capacity(256 * 1024, file), passphrase)?;
@@ -489,7 +444,7 @@ mod tests {
         nix::unistd::mkfifo(&root.join("fifo"), nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         let db = rusqlite::Connection::open(root.join("app.db")).unwrap();
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (42);").unwrap();
-        std::mem::forget(db); // keep the WAL open like a running app
+        std::mem::forget(db);
     }
 
     fn write_snapshot(root: &Path, out: &Path, staging: &Path) -> (u64, String, TreeStats) {
@@ -542,7 +497,6 @@ mod tests {
         );
         assert_eq!(std::fs::read(got.join(std::ffi::OsStr::from_bytes(b"odd-\xff-name"))).unwrap(), b"bytes");
         assert!(!got.join("fifo").exists());
-        // The live WAL database came out whole, without its -wal.
         let copy = rusqlite::Connection::open(got.join("app.db")).unwrap();
         let x: i64 = copy.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(x, 42);

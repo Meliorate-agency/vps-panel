@@ -1,33 +1,3 @@
-/**
- * MCP (Model Context Protocol) server endpoint.
- *
- * External AI clients (Claude Desktop, Cursor, custom GPTs, …) POST
- * JSON-RPC 2.0 messages here. We implement the subset of the MCP spec
- * needed for tool exposure:
- *
- *   - initialize          → protocol handshake
- *   - tools/list          → enumerate src/lib/mcp/registry.ts
- *   - tools/call          → dispatch into the matching Tool.call
- *   - ping                → cheap liveness
- *
- * Auth is a bearer token in the `Authorization` header, checked against
- * the SHA-256 stored by lib/mcpToken.ts (or MCP_TOKEN from .env). No token
- * configured → 503. Wrong header → 401. The token's scope decides which
- * tools it sees and may call ("read": READ_ONLY_TOOLS in the registry).
- * Requests are rate-limited per client address, and an address that keeps
- * sending wrong tokens is refused for a while.
- *
- * Errors follow JSON-RPC 2.0 conventions:
- *   -32700 parse error / -32600 invalid request / -32601 method not
- *   found / -32602 invalid params / -32603 internal error.
- * Tool-call failures are returned as `result.isError: true` with the
- * error message in the text content, per MCP spec — they're successful
- * JSON-RPC calls that surface a logical failure to the AI.
- *
- * Audit: every tool call (and every refused one) writes an audit-log row
- * with `actorId: null` and `message: "via=mcp ip=<client> scope=<scope>"`.
- */
-
 import { NextRequest } from "next/server";
 import { writeAudit } from "@/lib/audit";
 import { getMcpTokenInfo, verifyMcpToken, type McpScope } from "@/lib/mcpToken";
@@ -62,7 +32,6 @@ const ERROR_CODES = {
   INTERNAL_ERROR: -32603,
 } as const;
 
-/** The most JSON-RPC requests one batch may hold (see POST). */
 const MAX_BATCH = 20;
 
 function ok(id: JsonRpcId, result: unknown): JsonRpcSuccess {
@@ -75,8 +44,6 @@ function err(id: JsonRpcId, code: number, message: string, data?: unknown): Json
 
 type Caller = { scope: McpScope; ip: string };
 
-/** nginx sets X-Real-IP; the panel only listens on 127.0.0.1, so it is the
- *  real client address. */
 function clientIp(req: NextRequest): string {
   return (
     req.headers.get("x-real-ip") ||
@@ -85,7 +52,6 @@ function clientIp(req: NextRequest): string {
   );
 }
 
-// Rate limits, per client address, kept in this process.
 const REQUEST_WINDOW_MS = 60_000;
 const MAX_REQUESTS = 120;
 const FAILURE_WINDOW_MS = 10 * 60_000;
@@ -140,8 +106,6 @@ function authorize(
   return { ok: true, scope, ip };
 }
 
-/** Convert a Tool[] to MCP `tools/list` shape: drop the implementation +
- *  any internal flags (`sensitive`) that aren't part of JSON Schema. */
 function serializeToolsForList(scope: McpScope) {
   return listTools()
     .filter((t) => scope === "full" || t.readOnly)
@@ -173,11 +137,9 @@ async function dispatch(
   caller: Caller,
 ): Promise<JsonRpcSuccess | JsonRpcError | null> {
   const via = `via=mcp ip=${caller.ip} scope=${caller.scope}`;
-  // Reject malformed JSON-RPC (notifications — no id — are tolerated:
-  // we just don't reply).
   const id: JsonRpcId = message.id ?? null;
   if (message.jsonrpc !== "2.0" || typeof message.method !== "string") {
-    if (message.id === undefined) return null; // notification, no reply
+    if (message.id === undefined) return null;
     return err(id, ERROR_CODES.INVALID_REQUEST, "not a valid JSON-RPC 2.0 request");
   }
 
@@ -191,8 +153,6 @@ async function dispatch(
     });
   }
 
-  // initialized / notifications/initialized — client-sent notification
-  // confirming the handshake. No response.
   if (method === "notifications/initialized" || method === "initialized") {
     return null;
   }
@@ -242,9 +202,6 @@ async function dispatch(
         result: "ok",
         message: via,
       });
-      // Per MCP spec, tool results are an array of content blocks. We
-      // always wrap the JSON-stringified return value in a single text
-      // block so AI clients can read it as JSON or display as-is.
       return ok(id, {
         content: [
           {
@@ -263,8 +220,6 @@ async function dispatch(
         result: "error",
         message: `${via}; ${msg}`,
       });
-      // Tool-level failure → successful JSON-RPC, but isError=true so
-      // the AI client can see "this tool didn't work" and react.
       return ok(id, {
         content: [{ type: "text", text: msg }],
         isError: true,
@@ -293,13 +248,7 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  // Per JSON-RPC 2.0 spec, batches are an array of requests. MCP rarely
-  // uses them but we handle the shape for compatibility — dispatch each,
-  // drop nulls (notifications), return what's left as a single array.
   if (Array.isArray(payload)) {
-    // The rate limit counts HTTP requests, so a batch of thousands of tool
-    // calls passed as one of the 120 a minute and kept the agent busy for
-    // hours. Real clients send a handful at most.
     if (payload.length > MAX_BATCH) {
       return Response.json(
         err(null, ERROR_CODES.INVALID_REQUEST, `a batch may hold at most ${MAX_BATCH} requests`),
@@ -312,7 +261,6 @@ export async function POST(req: NextRequest) {
       if (r) out.push(r);
     }
     if (out.length === 0) {
-      // All-notifications batch — per spec, no response body.
       return new Response(null, { status: 204 });
     }
     return Response.json(out);
@@ -320,15 +268,11 @@ export async function POST(req: NextRequest) {
 
   const result = await dispatch(payload as JsonRpcRequest, auth);
   if (!result) {
-    // Notification — per spec, return 204 with no body.
     return new Response(null, { status: 204 });
   }
   return Response.json(result);
 }
 
-/** GET on the same endpoint is reserved by the MCP Streamable HTTP
- *  transport for server-initiated event streams. We don't push anything
- *  yet — explicit 405 lets compliant clients know not to retry. */
 export async function GET(req: NextRequest) {
   const auth = authorize(req);
   if (!auth.ok) {

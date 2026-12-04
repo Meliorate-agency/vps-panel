@@ -6,26 +6,12 @@ import { requireAdmin } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { agentErrorMessage } from "@/lib/redirects";
 
-/**
- * Server actions behind /files.
- *
- * Every one is admin-only and audited with the ABSOLUTE path, not the
- * root-relative one — an audit row reading `apps: foo` is useless six months
- * later, `/srv/apps/foo` isn't. The agent owns all path validation (jail
- * escape, protected paths, name rules); these actions don't second-guess it,
- * they just surface its error text.
- */
-
 export type FilesResult = { ok: true } | { ok: false; error: string };
 
-/** Narrowed to the failure arm so it composes with the actions that return a
- *  richer success shape (`{ok:true, listing}`), not just `{ok:true}`.
- *  The agent's sentence, not `agent 400: {"error":"invalid input: ..."}`. */
 function fail(e: unknown): { ok: false; error: string } {
   return { ok: false, error: agentErrorMessage(e).replace(/^(conflict|invalid input): /, "") };
 }
 
-/** Absolute path of `rel` inside `root`, for audit rows. */
 function abs(rootPath: string, rel: string): string {
   const clean = rel.replace(/^\/+/, "");
   if (!clean) return rootPath;
@@ -37,8 +23,6 @@ async function rootPathOf(rootId: string): Promise<string> {
   return roots.find((r) => r.id === rootId)?.path ?? rootId;
 }
 
-/** Re-read a directory. The browser calls this after every mutation instead
- *  of a full route refresh so the listing updates without a navigation. */
 export async function listDirAction(
   root: string,
   path: string,
@@ -114,11 +98,6 @@ export async function renameAction(
   }
 }
 
-/**
- * Drag-drop move. The agent reports partial success (`moved` + `errors`), and
- * so do we: a five-item drop where one name collides should land the other
- * four and say so, not roll back.
- */
 export async function moveAction(
   root: string,
   paths: string[],
@@ -151,7 +130,6 @@ export async function moveAction(
   }
 }
 
-/** Delete = move to the agent's trash. Recoverable for 30 days. */
 export async function trashAction(
   root: string,
   paths: string[],
@@ -213,8 +191,6 @@ export async function restoreAction(id: string): Promise<FilesResult> {
   }
 }
 
-/** Permanent. This is the only endpoint in /files that actually destroys
- *  data — the 30-day purge loop in the agent does the same thing on a timer. */
 export async function purgeTrashAction(id: string): Promise<FilesResult> {
   const s = await requireAdmin();
   try {

@@ -26,10 +26,6 @@ export async function totpQr(uri: string): Promise<string> {
   return QRCode.toDataURL(uri, { errorCorrectionLevel: "M", margin: 1, scale: 4 });
 }
 
-/** The 30 s time step the code belongs to, or null when it is wrong. Callers
- *  that sign someone in must also refuse a step at or below the last one they
- *  accepted (see acceptTotpStep): a valid code stays valid for up to 90 s, so
- *  anyone who saw it could otherwise use it again. */
 export function verifyTotp(secret: string, token: string): number | null {
   const t = new TOTP({
     algorithm: ALGO,

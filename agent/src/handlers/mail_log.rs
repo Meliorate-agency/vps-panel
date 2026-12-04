@@ -1,10 +1,3 @@
-//! Track delivery: what Postfix did with mail to or from one address, read
-//! from the journal (Ubuntu logs every Postfix daemon under postfix@-.service).
-//! A message's lines share its queue ID, so the rows say who sent it and what
-//! happened to each recipient: delivered to a mailbox here, sent on to another
-//! server, deferred (Postfix keeps retrying), bounced, expired, or rejected
-//! before it was ever queued (relay denied, spam). Read-only.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::handlers::mail::mailbox_parts;
@@ -12,10 +5,7 @@ use axum::{extract::Query, Json};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Rows returned, newest first.
 const MAX_ROWS: usize = 200;
-/// Journal lines read at most, so a busy server's week can't fill the agent's
-/// memory.
 const MAX_LINES: &str = "200000";
 
 #[derive(Deserialize)]
@@ -31,16 +21,11 @@ fn default_days() -> u32 {
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct TrackRow {
-    /// Journal timestamp (short-iso) of the line the status comes from.
     pub time: String,
     pub queue_id: Option<String>,
-    /// Envelope sender; empty for bounce notices (`from=<>`).
     pub from: String,
-    /// Empty while nothing has been tried yet (status `queued`).
     pub to: String,
-    /// The address the mail was sent to when a forwarder rewrote it.
     pub orig_to: Option<String>,
-    /// delivered | sent | deferred | bounced | expired | rejected | queued
     pub status: String,
     pub detail: String,
 }
@@ -50,11 +35,9 @@ pub struct TrackResp {
     pub address: String,
     pub days: u32,
     pub rows: Vec<TrackRow>,
-    /// More rows matched than MAX_ROWS.
     pub truncated: bool,
 }
 
-/// GET /mail/track?address=&days=
 pub async fn track(Query(q): Query<TrackQuery>) -> AgentResult<Json<TrackResp>> {
     let (address, _, _) = mailbox_parts(&q.address)
         .map_err(|_| AgentError::Invalid("enter a full email address".into()))?;
@@ -80,14 +63,11 @@ pub async fn track(Query(q): Query<TrackQuery>) -> AgentResult<Json<TrackResp>> 
 
 struct LogLine<'a> {
     time: &'a str,
-    /// `postfix/smtp`, `postfix/submission/smtpd`, ...
     prog: &'a str,
     qid: Option<&'a str>,
     msg: &'a str,
 }
 
-/// `<time> <host> postfix/<daemon>[pid]: [<queue id>: ]<text>`; None for
-/// anything that is not a Postfix line.
 fn parse_line(line: &str) -> Option<LogLine<'_>> {
     let (time, rest) = line.split_once(' ')?;
     let (_host, rest) = rest.split_once(' ')?;
@@ -102,15 +82,12 @@ fn parse_line(line: &str) -> Option<LogLine<'_>> {
     })
 }
 
-/// Short (hex) or long Postfix queue IDs. Words like NOQUEUE or warning are not.
 fn is_queue_id(s: &str) -> bool {
     (6..=20).contains(&s.len())
         && s.chars().all(|c| c.is_ascii_alphanumeric())
         && (s.chars().any(|c| c.is_ascii_digit()) || s.chars().all(|c| matches!(c, 'A'..='F')))
 }
 
-/// Where `key=` starts in `msg`: at the start or after a space, so `to=` never
-/// matches inside `orig_to=`.
 fn key_at(msg: &str, key: &str) -> Option<usize> {
     let pat = format!("{key}=");
     let mut from = 0;
@@ -124,21 +101,18 @@ fn key_at(msg: &str, key: &str) -> Option<usize> {
     None
 }
 
-/// `key=<value>` (from, to, orig_to).
 fn angle<'a>(msg: &'a str, key: &str) -> Option<&'a str> {
     let start = key_at(msg, key)?;
     let rest = msg[start..].strip_prefix('<')?;
     Some(&rest[..rest.find('>')?])
 }
 
-/// `key=value` up to the next comma or space.
 fn plain<'a>(msg: &'a str, key: &str) -> Option<&'a str> {
     let start = key_at(msg, key)?;
     let rest = &msg[start..];
     Some(&rest[..rest.find(|c| c == ',' || c == ' ').unwrap_or(rest.len())])
 }
 
-/// The remote side's answer: the parenthesised text after `status=...`.
 fn status_reason(msg: &str) -> &str {
     let Some(i) = msg.find("status=") else { return "" };
     let rest = &msg[i..];
@@ -153,8 +127,6 @@ fn mentions(msg: &str, address: &str) -> bool {
     lower.contains(&format!("=<{address}>")) || plain(&lower, "sasl_username") == Some(address)
 }
 
-/// `NOQUEUE: reject: RCPT from h[ip]: 554 5.7.1 <a@b>: Relay access denied; from=<..> to=<..> ...`
-/// and `milter-reject: END-OF-MESSAGE from h[ip]: 5.7.1 Spam message rejected; from=<..> ...`.
 fn reject_row(l: &LogLine<'_>) -> TrackRow {
     let body = l.msg.split_once("; from=").map_or(l.msg, |(b, _)| b);
     let reason = body.split_once("]: ").map_or(body, |(_, r)| r);
@@ -179,9 +151,6 @@ struct Msg {
     rejected: Vec<TrackRow>,
 }
 
-/// One row per recipient of every message that mentions `address` (as sender,
-/// login, recipient or forwarder source), plus mail rejected before it was
-/// queued. Oldest first.
 pub(crate) fn track_rows(journal: &str, address: &str) -> Vec<TrackRow> {
     let lines: Vec<LogLine<'_>> = journal.lines().filter_map(parse_line).collect();
     let mut rows = Vec::new();
@@ -236,7 +205,6 @@ pub(crate) fn track_rows(journal: &str, address: &str) -> Vec<TrackRow> {
                 status,
                 detail,
             };
-            // A retried recipient keeps only its latest attempt.
             match m.rcpts.iter_mut().find(|r| r.to == to) {
                 Some(r) => *r = row,
                 None => m.rcpts.push(row),
@@ -322,7 +290,6 @@ mod tests {
             rows[1].detail,
             "gmail-smtp-in.l.google.com[142.250.1.27]:25: 250 2.0.0 OK 1700000000 x1si"
         );
-        // The retried recipient shows only its last attempt.
         assert_eq!(rows[2].time, "2026-10-11T11:30:03+0200");
         assert_eq!(rows[3].detail, "554 5.7.1 <jane@example.com>: Relay access denied");
         assert_eq!(rows[4].detail, "5.7.1 Spam message rejected");
@@ -357,10 +324,6 @@ mod tests {
         assert_eq!(rows[0].detail, "connect to slow.example[198.51.100.2]:25: Connection refused");
     }
 
-    /// The per-domain services (smtp-ipv4, smtp-ipv6 in master.cf, mail_ip.rs)
-    /// run the same `smtp` program, so their lines carry the same
-    /// `postfix/smtp` tag; a service with its own syslog_name (the stock
-    /// `relay`) logs as `postfix/relay/smtp`. Neither is local delivery.
     #[test]
     fn deliveries_over_ipv6_and_by_other_smtp_services_are_tracked() {
         let log = "\

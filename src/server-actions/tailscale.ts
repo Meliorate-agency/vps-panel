@@ -10,14 +10,8 @@ export type TailscaleResult<T> = { ok: true; data: T } | { ok: false; error: str
 export type TailscaleStepsResult = TailscaleResult<{ steps: string[] }>;
 
 const NOT_ADMIN = "Only admins can manage Tailscale.";
-/** Mirrors agent/src/handlers/tailscale.rs::check_hostname. */
 const NAME = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 
-/**
- * Admin session, or null. Every action here is admin-only, reads included:
- * the status carries the login link, and whoever opens it can put this
- * server in their own tailnet.
- */
 async function admin() {
   const s = await requireSession();
   return s.role === "admin" ? s : null;
@@ -60,8 +54,6 @@ export async function getTailscaleStatusAction(): Promise<TailscaleResult<Tailsc
   }
 }
 
-/** Starts `tailscale up` (agent task `tailscale:up`): with a link someone
- *  opens within 15 minutes, or with an auth key. The key is never logged. */
 export async function tailscaleLoginAction(
   input: TailscaleOptions & { authKey: string },
 ): Promise<TailscaleResult<{ taskId: string }>> {
@@ -83,8 +75,6 @@ export async function tailscaleLoginAction(
   }
 }
 
-/** `tailscale set` on a logged-in server. Settings the panel does not show
- *  (routes added by hand, tags) stay as they are. */
 export async function saveTailscaleSettingsAction(
   input: TailscaleOptions,
 ): Promise<TailscaleStepsResult> {
@@ -119,18 +109,14 @@ async function simple(kind: "connect" | "disconnect" | "logout"): Promise<Tailsc
   }
 }
 
-/** Starts tailscaled if it is stopped; brings a disconnected server back up
- *  with its settings unchanged. */
 export async function tailscaleConnectAction(): Promise<TailscaleStepsResult> {
   return simple("connect");
 }
 
-/** `tailscale down`: off the tailnet, still logged in. */
 export async function tailscaleDisconnectAction(): Promise<TailscaleStepsResult> {
   return simple("disconnect");
 }
 
-/** `tailscale logout`, which also cancels a login still waiting. */
 export async function tailscaleLogoutAction(): Promise<TailscaleStepsResult> {
   return simple("logout");
 }

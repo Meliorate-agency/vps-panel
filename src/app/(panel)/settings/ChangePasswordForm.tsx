@@ -24,8 +24,6 @@ export default function ChangePasswordForm({
   useEffect(() => {
     if (state?.ok === true) {
       formRef.current?.reset();
-      // Reset visibility too so a successful submit doesn't leave the next
-      // password sitting plaintext on screen for shoulder-surfers.
       setShowCurrent(false);
       setShowNext(false);
     }

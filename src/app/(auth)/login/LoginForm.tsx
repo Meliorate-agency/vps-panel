@@ -11,7 +11,6 @@ type Props = {
 };
 
 export default function LoginForm({ action }: Props) {
-  // A refused sign-in keeps the email and the Remember me box as typed.
   const [state, formAction, pending, formRef] = useFormActionState<ActionResult | null>(action, null);
   const [showPassword, setShowPassword] = useState(false);
 

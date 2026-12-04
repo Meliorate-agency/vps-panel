@@ -9,15 +9,10 @@ import type { ActionResult } from "@/server-actions/apps";
 type Kind = "start" | "stop" | "restart";
 
 type Props = {
-  /** Bound server actions from /apps/[name]/page.tsx. */
   startAction: () => Promise<ActionResult>;
   stopAction: () => Promise<ActionResult>;
   restartAction: () => Promise<ActionResult>;
-  /** systemd ActiveState of the unit at server-render time
-   *  (active/inactive/failed/activating/...); "" when unknown. */
   active: string;
-  /** True when the app has no routing slot: Start/Restart would bind its
-   *  stale port, so both stay greyed until a domain is assigned. */
   unassigned?: boolean;
 };
 
@@ -39,13 +34,8 @@ const FAILED: Record<Kind, string> = {
   restart: "Restart failed",
 };
 
-/** How long the success pill stays before fading out. Must match the
- *  fadeInOut animation duration in the CSS module. */
 const SUCCESS_DISMISS_MS = 4000;
 
-/** Next signals redirect() from a server action by rejecting the client
- *  promise with an error whose digest starts with NEXT_REDIRECT (the SPA
- *  navigation happens regardless). That's control flow, not a failure. */
 function isRedirectError(e: unknown): boolean {
   return (
     typeof e === "object" &&
@@ -78,14 +68,6 @@ function Spinner() {
   );
 }
 
-/**
- * Start / Stop / Restart row on /apps/[name]. The clicked button swaps to a
- * spinner until the agent's systemctl call AND the revalidated status badge
- * land (the transition covers both); the other two disable meanwhile so
- * conflicting systemd ops can't be queued. Outcome shows in a pill in the
- * same row: green "App started" auto-fades after SUCCESS_DISMISS_MS, red
- * errors wrap to full text and persist until the next action.
- */
 export default function AppServiceControls({
   startAction,
   stopAction,
@@ -100,7 +82,6 @@ export default function AppServiceControls({
     text: string;
   } | null>(null);
 
-  // Auto-dismiss success pills; keep errors up until the next action.
   useEffect(() => {
     if (notice?.tone !== "ok") return;
     const t = setTimeout(() => setNotice(null), SUCCESS_DISMISS_MS);
@@ -109,10 +90,6 @@ export default function AppServiceControls({
 
   const busy = running !== null || pending;
 
-  // Grey out the no-op button for the unit's current state: a down unit has
-  // nothing to stop, an up (or starting/crash-looping) one nothing to start.
-  // Restart works from any state and an unknown state ("") disables neither.
-  // revalidatePath in the actions refreshes `active` after every operation.
   const isDown = active === "inactive" || active === "failed";
   const isUp =
     active === "active" || active === "reloading" || active === "activating";
@@ -126,11 +103,7 @@ export default function AppServiceControls({
       try {
         r = await action();
       } catch (e: unknown) {
-        // Session expired -> the action redirect()s to /login before its own
-        // try/catch; the router is already navigating, so keep the spinner
-        // and don't misreport control flow as a failure.
         if (isRedirectError(e)) return;
-        // Anything else here is transport-level (network drop, server gone).
         r = { ok: false, error: e instanceof Error ? e.message : String(e) };
       }
       setRunning(null);
@@ -156,9 +129,6 @@ export default function AppServiceControls({
 
   return (
     <>
-      {/* Permanently mounted live region: screen readers only announce text
-          changes in a region that already exists in the accessibility tree,
-          so the span stays rendered (collapsed via .pill:empty) when idle. */}
       <span role="status" className={`${styles.pill} ${tone}`}>
         {notice ? (
           <>

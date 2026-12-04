@@ -8,9 +8,6 @@ import { agentErrorMessage } from "@/lib/redirects";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
 
-/** The port form's result. `needsForce`: the agent refused to block a port
- *  the server needs (sshd's, 80 or 443); the operator may confirm and send it
- *  again with force. */
 export type PortActionResult =
   | { ok: true }
   | { ok: false; error: string; needsForce?: boolean };
@@ -29,7 +26,6 @@ export async function firewallPortAction(
   if (intent !== "allow" && intent !== "deny") {
     return { ok: false, error: "intent must be allow or deny" };
   }
-  // Only the form's "Block it anyway" button sends this.
   const forced = intent === "deny" && fd.get("force") === "1";
   try {
     if (intent === "allow") {
@@ -48,8 +44,6 @@ export async function firewallPortAction(
     return { ok: true };
   } catch (e: unknown) {
     const error = agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
-    // Refused because the server needs this port: nothing changed, the
-    // operator decides.
     if (intent === "deny" && !forced && e instanceof AgentError && e.status === 409) {
       return { ok: false, error, needsForce: true };
     }
@@ -57,9 +51,6 @@ export async function firewallPortAction(
   }
 }
 
-// The button actions below return a failure as `{ ok: false, error }`. Thrown,
-// the message is replaced by Next in a production build and the operator gets
-// the page's error screen instead of the agent's reason.
 function failed(
   actorId: number,
   action: string,
@@ -88,7 +79,6 @@ export async function unbanAllAction(jail: string): Promise<ActionResult> {
   try {
     await agent.firewall.unbanAll(jail);
   } catch (e: unknown) {
-    // Some of the bans may be gone already.
     revalidatePath("/firewall");
     return failed(s.userId, "fail2ban.unban_all", jail, e);
   }
@@ -142,14 +132,6 @@ export async function restartFail2banAction(): Promise<ActionResult> {
   return { ok: true };
 }
 
-// Toggle the fail2ban systemd unit on/off. Bind the current state into the
-// form when rendering so the action knows which direction to flip.
-//
-// - active=true  -> stop + disable (operator wants the service OFF)
-// - active=false -> enable + start (operator wants the service ON)
-//
-// Stopping pairs with disable so the next reboot doesn't silently bring
-// fail2ban back; starting pairs with enable so it survives a reboot.
 export async function toggleFail2banAction(currentlyActive: boolean): Promise<ActionResult> {
   const s = await requireAdmin();
   const target = currentlyActive ? "off" : "on";
@@ -168,7 +150,6 @@ export async function toggleFail2banAction(currentlyActive: boolean): Promise<Ac
       result: "ok",
     });
   } catch (e: unknown) {
-    // The first of the two steps may have gone through.
     revalidatePath("/firewall");
     return failed(s.userId, "fail2ban.toggle", target, e);
   }

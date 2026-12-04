@@ -16,9 +16,6 @@ type Props = {
   columns: { key: string; label: string; width?: string }[];
   rows: GroupedRow[];
   empty?: string;
-  /** Forwarded to <Table>. The table scrolls horizontally inside its own
-   *  card instead of pushing the page layout. Safe because the cells'
-   *  dialogs and tooltips are portaled to <body>, out of the clip. */
   scrollX?: boolean | "always" | "content";
 };
 
@@ -70,9 +67,6 @@ export default function DomainsGroupedTable({ columns, rows, empty, scrollX = fa
     return cells;
   });
 
-  // Keyed by domain, not position: collapsing a group shifts the rows below,
-  // and index keys handed one row's button state (an open confirm, a running
-  // Renew) to whichever domain moved into its slot.
   return (
     <Table
       scrollX={scrollX}

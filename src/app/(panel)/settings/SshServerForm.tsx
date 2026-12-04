@@ -14,7 +14,6 @@ const ROOT_LOGIN_LABELS: Record<SshRootLogin, string> = {
   no: "Not allowed",
 };
 
-// Higher = more permissive; used to warn when a change loosens root login.
 const ROOT_LOGIN_RANK: Record<SshRootLogin, number> = {
   no: 0,
   "forced-commands-only": 1,
@@ -31,33 +30,19 @@ export default function SshServerForm({
 }: {
   config: SshServerConfig;
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
-  /** Only the password and root-login controls (the setup wizard). */
   loginOnly?: boolean;
-  /** Start the controls at these values instead of the live ones; nothing
-   *  changes until the operator saves. */
   suggestPasswordAuth?: boolean;
   suggestRootLogin?: SshRootLogin;
 }) {
-  // Through the hook: React's reset after a save put the root-login picker
-  // on its first option ("Allowed") and the password switch back to its
-  // state at mount while the component still held the operator's choice,
-  // so the next save sent root login "yes" without anyone picking it.
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
   const [pwAuth, setPwAuth] = useState(suggestPasswordAuth ?? config.password_auth);
   const [rootLogin, setRootLogin] = useState<SshRootLogin>(
     suggestRootLogin ?? config.permit_root_login,
   );
-  // The agent refused the change because nobody could log in afterwards
-  // (409). The form keeps every field as it was; only the confirmation
-  // button resends it with force. Cancelled, or any field changed after the
-  // refusal, and the confirmation no longer applies.
   const [dismissed, setDismissed] = useState<Result | null>(null);
   const refusal =
     state?.ok === false && state.needsForce === true && state !== dismissed ? state : null;
 
-  // After a save, revalidatePath re-renders with the new live values but
-  // keeps this component instance, so follow them when they change. Only on
-  // a change: syncing on mount would throw away a suggested value.
   const seenPw = useRef(config.password_auth);
   useEffect(() => {
     if (seenPw.current === config.password_auth) return;
@@ -75,7 +60,6 @@ export default function SshServerForm({
     (!config.password_auth && pwAuth) ||
     ROOT_LOGIN_RANK[rootLogin] > ROOT_LOGIN_RANK[config.permit_root_login];
   const disablingPasswords = config.password_auth && !pwAuth;
-  // "Key only, forced commands" is only offered when the server already uses it.
   const rootModes = (Object.keys(ROOT_LOGIN_LABELS) as SshRootLogin[]).filter(
     (m) => m !== "forced-commands-only" || config.permit_root_login === m,
   );
@@ -88,14 +72,11 @@ export default function SshServerForm({
         if (refusal) setDismissed(refusal);
       }}
       onKeyDown={(e) => {
-        // Enter in a field submits with the form's first submit button,
-        // which is "Apply anyway" while it is shown.
         if (refusal && e.key === "Enter" && e.target instanceof HTMLInputElement) {
           e.preventDefault();
         }
       }}
     >
-      {/* The live values, so the action sends sshd only what was changed. */}
       <input type="hidden" name="current_port" value={config.port} />
       <input type="hidden" name="current_idle_timeout_minutes" value={config.idle_timeout_minutes} />
       <input type="hidden" name="current_password_auth" value={config.password_auth ? "1" : "0"} />
@@ -222,10 +203,6 @@ export default function SshServerForm({
   );
 }
 
-// Pill-style on/off toggle. Renders a real <input type="checkbox"> behind the
-// visual so HTML form submission still works (the form action picks up the
-// checked state from FormData) and keyboard accessibility (Space to toggle,
-// focus ring on the underlying input) is preserved.
 function ToggleRow({
   name,
   label,

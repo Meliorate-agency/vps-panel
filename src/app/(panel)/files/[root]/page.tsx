@@ -9,16 +9,6 @@ import FileBrowser from "./FileBrowser";
 
 export const dynamic = "force-dynamic";
 
-/**
- * One jailed root, browsed at `?path=<relative>`.
- *
- * The path lives in the query string rather than a catch-all segment so real
- * filenames — spaces, `#`, `%`, non-ASCII — survive a round trip without
- * fighting segment encoding.
- *
- * Note `/files/trash` is a sibling static route and wins over this dynamic
- * one; no root is named `trash`, so nothing is shadowed.
- */
 export default async function FilesRootPage({
   params,
   searchParams,
@@ -26,7 +16,6 @@ export default async function FilesRootPage({
   params: Promise<{ root: string }>;
   searchParams: Promise<{ path?: string }>;
 }) {
-  // Listings are read as root: admins only, like download and upload.
   const s = await requireSession();
   if (s.role !== "admin") {
     return (
@@ -72,8 +61,5 @@ export default async function FilesRootPage({
     );
   }
 
-  // Keyed on the path so browser back/forward — which re-runs this server
-  // component with a different `?path=` — remounts the client browser with
-  // the right listing instead of leaving its own state stale.
   return <FileBrowser key={path} initial={listing} maxUploadMb={uploadLimitMb()} />;
 }

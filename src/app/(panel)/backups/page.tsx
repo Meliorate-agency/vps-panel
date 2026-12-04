@@ -8,15 +8,7 @@ import { requireSession } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
-/**
- * Backups: restic copies of this server's files and databases, kept on
- * this server for getting things back. Restic calls each copy a
- * "snapshot"; the page says "backup" so it is never mistaken for a server
- * snapshot (the move to another server, /server-snapshots).
- */
 export default async function BackupsPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const backups = await agent.backups.list().catch(() => []);
   return (
@@ -41,8 +33,6 @@ export default async function BackupsPage() {
         another one, use <Link href="/server-snapshots">Server snapshots</Link>.
       </div>
 
-      {/* Where the repository password lives (install.sh writes it; the
-          agent reads RESTIC_PASSWORD from .env). Never the key itself. */}
       <div
         style={{
           marginBottom: 16,

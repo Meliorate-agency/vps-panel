@@ -9,7 +9,6 @@ import JoinNetworkForm from "./JoinNetworkForm";
 
 type Panel = "create" | "join";
 
-/** Create / Join as two buttons above the networks; the one clicked opens its form below them. */
 export default function NetworkSetup({
   createAction,
   previewAction,

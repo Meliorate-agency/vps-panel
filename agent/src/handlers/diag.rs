@@ -98,14 +98,6 @@ async fn num_cpus_from_proc() -> usize {
 }
 
 async fn disk_usage() -> Vec<DiskUsage> {
-    // Exclude pseudo / overlay filesystems whose stats just reflect the
-    // underlying disk:
-    //   - tmpfs, devtmpfs     -> in-memory (irrelevant for storage planning)
-    //   - overlay             -> every Docker layer mount inherits / stats and
-    //                            would otherwise appear as a duplicate row
-    //   - squashfs, fuse.snapfuse -> snap package mounts (read-only, identical)
-    // Path-level filter below catches mounts that slipped through (e.g. bind
-    // mounts under /var/lib/docker that aren't typed as `overlay`).
     let out = match crate::exec::run(
         "df",
         [
@@ -148,38 +140,20 @@ async fn disk_usage() -> Vec<DiskUsage> {
         .collect()
 }
 
-// ─── Folder sizes on / (dashboard "What uses the space") ────────────────
-
-/// How long a measurement is served from memory. `du` reads every inode of
-/// Docker's layers and every node_modules tree, so a dashboard visit must not
-/// start one each time.
 const FOLDER_CACHE_TTL: Duration = Duration::from_secs(600);
-/// A refresh asked for within this long of the last measurement reuses it
-/// (a double click, two tabs).
 const FOLDER_REFRESH_MIN: Duration = Duration::from_secs(30);
-/// One `du` gives up after this; its folder then shows as not measured.
 const DU_TIMEOUT: Duration = Duration::from_secs(120);
-/// `du`s running at once, each at low CPU and IO priority, so a measurement
-/// never starves the apps of disk.
 const DU_PARALLEL: usize = 3;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FolderKind {
-    /// Something people or apps keep.
     Data,
-    /// The OS, the panel and the tools it needs.
     System,
-    /// Downloads that are fetched again when needed: safe to clear.
     Cache,
-    /// Left behind by builds and updates.
     Leftover,
 }
 
-/// Folders worth knowing the size of on `/`. One nested in another listed
-/// folder is shown under it and not counted twice. Missing paths, symlinks
-/// and paths on another filesystem are left out. The panel's source
-/// checkout (REPO_DIR) is added at run time.
 const FOLDERS: &[(&str, &str, FolderKind)] = &[
     ("/srv/apps", "Apps: code, dependencies and builds", FolderKind::Data),
     ("/srv/apps/.npm", "npm download cache of app builds", FolderKind::Cache),
@@ -217,9 +191,7 @@ pub struct FolderSize {
     pub path: String,
     pub label: &'static str,
     pub kind: FolderKind,
-    /// The listed folder this one sits in; its bytes are part of that one's.
     pub parent: Option<String>,
-    /// None when `du` failed or timed out.
     pub bytes: Option<u64>,
 }
 
@@ -227,8 +199,6 @@ pub struct FolderSize {
 pub struct FolderSizes {
     pub mount: &'static str,
     pub total_bytes: u64,
-    /// Blocks in use (`df` Used). total - used - avail is the filesystem's
-    /// reserve for root.
     pub used_bytes: u64,
     pub avail_bytes: u64,
     pub measured_at: String,
@@ -242,8 +212,6 @@ pub struct FolderSizesQuery {
     pub refresh: bool,
 }
 
-/// GET /sysinfo/folders[?refresh=true]: how much of `/` each key folder
-/// takes. Served from memory for FOLDER_CACHE_TTL; one measurement at a time.
 pub async fn folder_sizes(Query(q): Query<FolderSizesQuery>) -> AgentResult<Json<FolderSizes>> {
     static CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, FolderSizes)>>> = OnceLock::new();
     let mut cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None)).lock().await;
@@ -318,7 +286,6 @@ async fn measure_folders(repo: &str) -> AgentResult<FolderSizes> {
     })
 }
 
-/// The closest listed folder `path` sits in.
 fn parent_of(path: &str, all: &[String]) -> Option<String> {
     all.iter()
         .filter(|p| p.as_str() != path && path.starts_with(&format!("{}/", p.trim_end_matches('/'))))
@@ -326,9 +293,6 @@ fn parent_of(path: &str, all: &[String]) -> Option<String> {
         .cloned()
 }
 
-/// Bytes on disk under `path`, this filesystem only. `du` exits 1 when a file
-/// vanished or could not be read mid-walk (Docker, logs) but still prints the
-/// total, so its output is read whatever the exit code.
 async fn du_bytes(path: &str) -> Option<u64> {
     let mut cmd = tokio::process::Command::new("nice");
     cmd.args(["-n", "19", "ionice", "-c", "2", "-n", "7", "du", "-s", "-x", "-B1", "--", path])
@@ -344,7 +308,6 @@ fn parse_du_total(stdout: &str) -> Option<u64> {
     stdout.lines().last()?.split_whitespace().next()?.parse().ok()
 }
 
-/// (size, used, avail) of `/` in bytes, as `df` reports them.
 async fn root_fs_usage() -> AgentResult<(u64, u64, u64)> {
     let out = crate::exec::run("df", ["-B1", "--output=size,used,avail", "/"]).await?;
     let nums: Vec<u64> = out
@@ -395,7 +358,6 @@ mod tests {
             .collect();
         assert_eq!(parent_of("/var/lib/vps-panel/trash/x", &all).as_deref(), Some("/var/lib/vps-panel/trash"));
         assert_eq!(parent_of("/var/lib/vps-panel/trash", &all).as_deref(), Some("/var/lib/vps-panel"));
-        // A shared name prefix is not nesting.
         assert_eq!(parent_of("/var/lib/vps-panelx", &all), None);
         assert_eq!(parent_of("/srv/apps", &all), None);
     }

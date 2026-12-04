@@ -1,16 +1,3 @@
-//! Update all: one queue of app updates, run one after another so two builds
-//! never compete for the CPU, the disk or a shared dependency cache.
-//!
-//! Update all puts every app the panel manages in the queue. For each one the
-//! worker first checks for something new (new commits, or a newer image on the
-//! registry) and updates only the apps that have it. A single Update click
-//! made while the queue runs joins it (apps::update) and is updated without
-//! the check, as a single click always is. Each update runs as the app's own
-//! `apps.update:<name>` task, so its log, its lock and its failure alert are
-//! the same as a single update's; the queue's task lists what happened to
-//! each app. The queue lives in memory: an agent restart drops what was
-//! still waiting (the queue's task then shows as interrupted).
-
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -27,44 +14,35 @@ use crate::validate::validate_name;
 
 use super::{apps, docker_apps};
 
-/// The queue's own task: its log says what happened to each app.
 pub const QUEUE_TASK_KIND: &str = "apps.update-all";
 
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
     name: String,
-    /// Update whatever the check would say (a single Update click that
-    /// joined the queue). Update all only updates an app with something new.
     force: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Current {
     pub name: String,
-    /// "checking" or "updating"
     pub step: &'static str,
-    /// The app's own update task, once it started.
     pub task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Outcome {
     pub name: String,
-    /// "updated", "up_to_date", "failed" or "skipped"
     pub result: &'static str,
     pub detail: String,
-    /// The app's own update task, when one ran.
     pub task_id: Option<String>,
 }
 
 #[derive(Default)]
 struct Queue {
     running: bool,
-    /// The running queue's task, else the last run's.
     task_id: Option<String>,
     current: Option<Current>,
     waiting: VecDeque<Entry>,
-    /// What the current (or last) run did so far, in order.
     done: Vec<Outcome>,
 }
 
@@ -95,28 +73,22 @@ fn view(q: &Queue) -> QueueView {
     }
 }
 
-/// GET /apps-update-queue
 pub async fn get() -> Json<QueueView> {
     Json(view(&queue()))
 }
 
 #[derive(Deserialize)]
 pub struct AddBody {
-    /// The apps to check and update. Empty = every app the panel manages.
     #[serde(default)]
     pub names: Vec<String>,
 }
 
 #[derive(Serialize)]
 pub struct Added {
-    /// The queue's task.
     pub task_id: String,
-    /// The apps this call put in the queue (the others were in it already).
     pub added: Vec<String>,
 }
 
-/// POST /apps-update-queue: check the apps one at a time and update each one
-/// that has something new. Joins a queue that is already running.
 pub async fn add(State(state): State<AppState>, Json(body): Json<AddBody>) -> AgentResult<Json<Added>> {
     let managed = panel_apps(&state)?;
     let names = if body.names.is_empty() {
@@ -138,8 +110,6 @@ pub async fn add(State(state): State<AppState>, Json(body): Json<AddBody>) -> Ag
     Ok(Json(Added { task_id, added }))
 }
 
-/// DELETE /apps-update-queue: take the apps still waiting out of the queue.
-/// The one being checked or updated finishes.
 pub async fn clear() -> Json<QueueView> {
     let mut q = queue();
     let dropped: Vec<Entry> = q.waiting.drain(..).collect();
@@ -154,9 +124,6 @@ pub async fn clear() -> Json<QueueView> {
     Json(view(&q))
 }
 
-/// The single Update of `name` (apps::update), while the queue runs: it waits
-/// its turn in the queue instead of building next to the queue's update.
-/// Returns the queue's task id, or None when no queue runs.
 pub fn join(state: &AppState, name: &str) -> AgentResult<Option<String>> {
     let mut q = queue();
     if !q.running {
@@ -182,7 +149,6 @@ pub fn join(state: &AppState, name: &str) -> AgentResult<Option<String>> {
     Ok(q.task_id.clone())
 }
 
-/// Every app with a panel.db row, by name.
 fn panel_apps(state: &AppState) -> AgentResult<Vec<String>> {
     state.panel_db.with(|conn| {
         let mut stmt = conn.prepare("SELECT name FROM apps ORDER BY name")?;
@@ -193,9 +159,6 @@ fn panel_apps(state: &AppState) -> AgentResult<Vec<String>> {
     })
 }
 
-/// Puts the entries not already waiting or in progress at the end of the
-/// queue and starts the worker when none runs. Returns the queue's task id
-/// and the names added.
 fn enqueue(state: &AppState, entries: Vec<Entry>) -> (String, Vec<String>) {
     let mut q = queue();
     if !q.running {
@@ -227,9 +190,6 @@ fn push_new(q: &mut Queue, entries: Vec<Entry>) -> Vec<String> {
     added
 }
 
-/// Takes the next app off the queue and marks it in progress. None = the
-/// queue is empty: it is marked stopped in the same step, so an app added
-/// from now on starts a new run.
 fn next(q: &mut Queue) -> Option<Entry> {
     match q.waiting.pop_front() {
         Some(e) => {
@@ -273,7 +233,6 @@ async fn work(state: AppState, task: TaskHandle) {
 }
 
 enum Check {
-    /// Something new, said how.
     Behind(String),
     UpToDate,
     NotFromGit,
@@ -332,8 +291,6 @@ async fn run_one(state: &AppState, entry: &Entry, queue_task: &TaskHandle) -> Ou
     }
 }
 
-/// Does the app have something new? Docker apps from a registry ask the
-/// registry; Node apps and Docker apps built from Git fetch their repository.
 async fn check(state: &AppState, name: &str) -> Check {
     if docker_apps::is_docker_app(name) {
         let built = docker_apps::read_config(name)
@@ -385,7 +342,6 @@ fn describe(o: &Outcome) -> String {
     format!("{}: {what} - {}", o.name, o.detail)
 }
 
-/// The closing log line, and whether every app came through (nothing failed).
 fn summarize(done: &[Outcome]) -> (String, bool) {
     let count = |r: &str| done.iter().filter(|o| o.result == r).count();
     let failed: Vec<&str> = done
@@ -424,7 +380,6 @@ mod tests {
         let first = next(&mut q).unwrap();
         assert_eq!(first.name, "api");
         assert_eq!(q.current.as_ref().unwrap().step, "checking");
-        // api is in progress, web waits: only blog is new.
         assert_eq!(push_new(&mut q, vec![entry("api"), entry("web"), entry("blog")]), ["blog"]);
         let order: Vec<&str> = q.waiting.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(order, ["web", "blog"]);

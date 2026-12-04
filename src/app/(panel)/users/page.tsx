@@ -26,13 +26,7 @@ import users from "./users.module.css";
 export const dynamic = "force-dynamic";
 
 export default async function UsersPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
-  // Read live sshd state so the notice below reflects what's actually
-  // configured right now — not a stale "install.sh disabled SSH password"
-  // assumption that becomes wrong as soon as the operator flips the
-  // Settings → SSH server toggles.
   const sshConfig = await agent.ssh.getConfig().catch(() => null);
 
   const [panelUsers, linuxUsers, session] = await Promise.all([
@@ -41,10 +35,6 @@ export default async function UsersPage() {
     getSession(),
   ]);
   const currentUserId = session?.userId ?? -1;
-  // Split the agent's list into human accounts (root + UID >= 1000) and the
-  // rest (service users like www-data, redis, postgres). Only the human
-  // group renders Reset/Delete actions; service users are read-only so an
-  // accidental click can't break a system service.
   const humanLinuxUsers = linuxUsers.filter((u) => u.is_human);
   const serviceLinuxUsers = linuxUsers.filter((u) => !u.is_human);
 
@@ -89,8 +79,6 @@ export default async function UsersPage() {
             { key: "created", label: "Created", width: "180px" },
             { key: "actions", label: "", width: "220px" },
           ]}
-          // Rows hold dialog state: keyed by user so it stays with its user
-          // when a row above is added or deleted.
           rowKey={(_r, i) => panelUsers[i].id}
           rows={panelUsers.map((u) => {
             const isSelf = u.id === currentUserId;

@@ -23,8 +23,6 @@ export const config = {
   get panelDbPath(): string {
     return optional("PANEL_DB_PATH", "/var/lib/vps-panel/panel.db");
   },
-  // Panel host can be empty in "IP-only" mode (operator hasn't picked a real
-  // FQDN yet). Don't throw — let callers decide whether they need a hostname.
   get panelHost(): string {
     return optional("PANEL_HOST", "");
   },
@@ -37,12 +35,6 @@ export const config = {
   get bootstrapPassword(): string | null {
     return process.env.ADMIN_INITIAL_PASSWORD ?? null;
   },
-  /**
-   * Bearer token external MCP clients (Claude Desktop, Cursor, ChatGPT
-   * custom GPTs, …) present at `/api/mcp`. Null when unset → the MCP
-   * endpoint returns 503 and the /ai-agent preview UI shows a disabled
-   * status pill. Set in `/etc/vps-panel/.env` and restart the panel.
-   */
   get mcpToken(): string | null {
     const v = process.env.MCP_TOKEN;
     return v && v.length > 0 ? v : null;

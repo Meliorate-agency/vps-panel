@@ -43,20 +43,6 @@ function Spinner() {
   );
 }
 
-/**
- * Settings button + modal for the phpMyAdmin quick-install card. Reads the
- * running container's current PMA_ABSOLUTE_URI and any /domains routing
- * slots pointing at port 8081, then lets the operator pick or paste a
- * public URL. Applying recreates the container with the new env var so
- * phpMyAdmin's session-cookie-secure detection works behind the nginx
- * HTTPS proxy. Bind is preserved.
- *
- * The "Failed to set session cookie. Maybe you are using HTTP instead of
- * HTTPS" error on the phpMyAdmin login page is exactly this — the image
- * doesn't trust X-Forwarded-Proto by default, so it thinks the request
- * came in over HTTP and refuses to set the Secure cookie the browser
- * needs. Setting PMA_ABSOLUTE_URI to the real HTTPS URL fixes it.
- */
 export default function PhpMyAdminSettings({ getAction, updateAction }: Props) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
@@ -69,10 +55,6 @@ export default function PhpMyAdminSettings({ getAction, updateAction }: Props) {
 
   const [publicUrl, setPublicUrl] = useState("");
 
-  // Load once per open. The getAction prop gets a new identity whenever the
-  // page refreshes (another action, a finished task, the n8n auto-check
-  // toggle), and depending on it reloaded the settings and wiped what the
-  // operator had typed.
   useEffect(() => {
     if (!open) return;
     setLoaded(null);
@@ -86,9 +68,6 @@ export default function PhpMyAdminSettings({ getAction, updateAction }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // Normalize on submit: always include a scheme and trailing slash so
-  // the operator can paste "pma.example.com" and we'll persist
-  // "https://pma.example.com/". Empty stays empty (means "clear the var").
   const normalizedUrl = (() => {
     const raw = publicUrl.trim();
     if (!raw) return "";

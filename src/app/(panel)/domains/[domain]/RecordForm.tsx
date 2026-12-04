@@ -14,9 +14,6 @@ export default function RecordForm({
 }) {
   const [state, formAction, pending] = useActionState<Result | null, FormData>(action, null);
   const formRef = useRef<HTMLFormElement>(null);
-  // Submitted by hand: through <form action> React reset the form after a
-  // refused record too, wiping a long TXT/DKIM value along with the error.
-  // Cleared only once the record is added.
   const [, startTransition] = useTransition();
   function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -43,8 +40,6 @@ export default function RecordForm({
         </label>
         <label className={styles.field}>
           TTL
-          {/* Required: an emptied box reached the action as Number("") = 0
-              and the record was served with TTL 0. */}
           <input
             name="ttl"
             type="number"

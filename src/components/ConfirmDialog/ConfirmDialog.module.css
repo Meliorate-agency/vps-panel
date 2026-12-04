@@ -9,16 +9,9 @@
   justify-content: center;
   z-index: 1000;
   padding: 24px;
-  /* 100vh on iOS Safari includes the collapsible address bar height,
-   * so it can be bigger than the actually-visible area. 100dvh tracks
-   * the real visible viewport. Browsers that don't support dvh fall
-   * back to the vh value above. */
   height: 100vh;
   height: 100dvh;
   animation: fadeIn 0.12s ease-out;
-  /* Allow the backdrop itself to scroll if the dialog is taller than
-   * the viewport (defensive — the dialog also has its own overflow,
-   * this is the outer safety). */
   overflow-y: auto;
 }
 
@@ -41,9 +34,6 @@
   max-width: 760px;
 }
 
-/* Top-right ✕ that's always reachable, regardless of how tall the
- * dialog grows. Sits over the title row; the title's own padding
- * ensures it doesn't overlap text. */
 .closeBtn {
   position: absolute;
   top: 10px;
@@ -135,21 +125,6 @@
 
 @media (max-width: 768px) {
   .backdrop {
-    /* On phones the BACKDROP owns the scroll, not the dialog. iOS
-     * Safari's 100vh includes the collapsible address bar, and `dvh`
-     * isn't supported on iOS < 16.4 — so any `max-height: calc(100vh
-     * - X)` on the dialog can let it grow past the actually-visible
-     * viewport, hiding the bottom with no way to reach it. Letting
-     * the dialog be its natural height + having the backdrop scroll
-     * via its `position: fixed; inset: 0` + `overflow-y: auto`
-     * sidesteps the whole viewport-unit mess.
-     *
-     * `align-items: flex-start` (instead of center) is critical: with
-     * `align-items: center` the dialog stays centered and any overflow
-     * cuts off the top edge (which the user can never reach because
-     * flex centering doesn't scroll up). flex-start anchors to the
-     * top so all overflow lands at the bottom — reachable by
-     * scrolling. */
     padding: 8px;
     align-items: flex-start;
     -webkit-overflow-scrolling: touch;
@@ -157,23 +132,14 @@
 
   .dialog {
     padding: 16px 16px 14px;
-    /* Drop the desktop max-height / overflow. The backdrop above is the
-     * scroll surface now; the dialog just grows to its content. */
     max-height: none;
     overflow: visible;
-    /* Tiny gap from the top of the viewport so the iOS dynamic island
-     * / status bar doesn't kiss the close button. */
     margin-top: 6px;
-    /* Reserve a bit of bottom margin so when content overflows and the
-     * user scrolls to the bottom of the dialog, the last button isn't
-     * flush against the safe-area / home indicator. */
     margin-bottom: 24px;
   }
 
   .title {
     font-size: 15px;
-    /* Title sits to the LEFT of the ✕ — reserve space so they never
-     * overlap on narrow viewports. */
     padding-right: 36px;
   }
 }

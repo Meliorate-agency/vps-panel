@@ -1,6 +1,5 @@
 import type { TailscaleStatus } from "./agent";
 
-/** Where this server stands with Tailscale, from the agent's status. */
 export type TailscalePhase =
   | "unknown"
   | "daemon_down"
@@ -13,8 +12,6 @@ export type TailscalePhase =
 
 export function tailscalePhase(s: TailscaleStatus | null): TailscalePhase {
   if (!s || !s.installed) return "unknown";
-  // tailscaled answering is what counts (a hand install can run it under
-  // another unit); the unit's state only explains a silent one.
   if (!s.backend_state) return s.daemon === "active" ? "unknown" : "daemon_down";
   if (s.login_task) return "waiting_login";
   switch (s.backend_state) {
@@ -51,11 +48,8 @@ export function phaseTone(p: TailscalePhase): "ok" | "warn" | "muted" {
   return "warn";
 }
 
-/** What the Tailscale card on /apps shows. Built on the server from the
- *  status, so the card never carries the login link or the machine list. */
 export type TailscaleCard = {
   phase: TailscalePhase;
-  /** This server's tailnet IPv4 while connected. */
   ip: string | null;
 };
 
@@ -66,11 +60,6 @@ export function tailscaleCard(s: TailscaleStatus | null): TailscaleCard {
   return { phase, ip };
 }
 
-/**
- * Splits what was typed after `tailscale` into arguments, the way a shell
- * does for words and quotes ('...', "...", backslash). Returns null when a
- * quote is left open.
- */
 export function splitArgs(input: string): string[] | null {
   const out: string[] = [];
   let cur = "";
@@ -109,18 +98,10 @@ export function splitArgs(input: string): string[] | null {
   return out;
 }
 
-/** One argument in single quotes, so bash hands it over untouched. */
 export function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
-/**
- * The command line /api/terminal/exec runs for the command box in the
- * Tailscale dialog. It is always `tailscale` followed by the typed arguments
- * as literal words, so the box runs tailscale and nothing else: `|`, `;` or
- * `$(...)` reach tailscale as plain text. A leading "tailscale" typed out of
- * habit is dropped.
- */
 export function tailscaleCommand(input: string): { command: string } | { error: string } {
   const args = splitArgs(input.trim());
   if (args === null) return { error: "A quote is not closed." };

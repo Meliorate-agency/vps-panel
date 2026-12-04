@@ -34,10 +34,6 @@
   flex: 1;
 }
 
-/* Top-left server clock. Muted lavender — visible but never competes with
-   the page title underneath. Mono digits so the seconds ticking doesn't
-   reflow the text. Minimum width reserves the line's footprint to avoid
-   layout shift on the initial hydration frame. */
 .serverClock {
   display: inline-flex;
   align-items: center;
@@ -146,22 +142,11 @@
   right: 0;
   top: calc(100% + 6px);
   min-width: 280px;
-  /* Use the SOLID elevated-bg variable. `--bg-elev` used to be
-   * `rgba(20,14,36)` (no alpha), which most browsers normalise to
-   * transparent → the panel sections behind bled through. It is now
-   * opaque too, but the portaled popover (GitStatusBadge on /apps)
-   * sits on top of other folder cards on mobile, so keep asking for
-   * the surface that is opaque by contract. */
   background: var(--bg-elev-solid);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   padding: 12px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-  /* z-index applies inside the popover's stacking context. The git
-   * status popover on /apps is portaled to <body> so this also wins
-   * against any sibling card. The topbar update popover (non-portaled)
-   * is in the topbar's stacking context which is already above the
-   * scrollable content area. */
   z-index: 9999;
   font-size: 12px;
 }
@@ -199,8 +184,6 @@
   color: var(--accent-glow);
 }
 
-/* Raw command output (a failed git fetch): wraps inside the popover and
-   scrolls past a few lines instead of growing it. */
 .popError {
   margin: 4px 0 0;
   padding: 6px 8px;

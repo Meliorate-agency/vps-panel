@@ -9,8 +9,6 @@ import CronForm from "./CronForm";
 export const dynamic = "force-dynamic";
 
 export default async function CronPage() {
-  // A job's command line often carries a token or a password (a curl with
-  // an API key, a database dump): admins only, like the audit log.
   const s = await requireSession();
   if (s.role !== "admin") {
     return (
@@ -22,9 +20,6 @@ export default async function CronPage() {
       </div>
     );
   }
-  // /system/users is cheap and stable so fetching it on every page load is
-  // fine. Empty array fallback keeps the dropdown from going blank if the
-  // agent socket is down — CronForm handles that case by prepending root.
   const [jobs, users] = await Promise.all([
     agent.cron.list().catch(() => []),
     agent.system.users().catch(() => []),

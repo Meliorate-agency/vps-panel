@@ -4,14 +4,7 @@ import type { PeerStats } from "./protocol";
 
 type Cache = { at: number; stats: Promise<PeerStats | null> };
 
-/**
- * What this server reports about itself in every heartbeat, from the
- * agent's /sysinfo. Cached for a few seconds: every ping in and out carries
- * it. Null while the agent does not answer; the pings still go.
- */
 export function ownStats(): Promise<PeerStats | null> {
-  // On globalThis: the heartbeat loop and the peer routes can be separate
-  // module instances.
   const g = globalThis as { __vpsnetStats?: Cache };
   const c = g.__vpsnetStats;
   if (c && Date.now() - c.at < 8_000) return c.stats;

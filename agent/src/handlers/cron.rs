@@ -70,10 +70,6 @@ pub async fn create(Json(req): Json<CreateJob>) -> AgentResult<Json<JobRow>> {
     if !is_safe_username(&req.user) {
         return Err(AgentError::Invalid("invalid user".into()));
     }
-    // Verify the user actually exists in /etc/passwd. Without this, cron
-    // silently skips the job at runtime ("CRON: cannot find user xyz" in
-    // syslog) and the operator sees the schedule in the panel but the
-    // command never runs.
     #[cfg(unix)]
     {
         use nix::unistd::User;
@@ -87,7 +83,6 @@ pub async fn create(Json(req): Json<CreateJob>) -> AgentResult<Json<JobRow>> {
             )));
         }
     }
-    // \r (not just \n) also ends a crontab line.
     if req.command.chars().any(|c| c.is_control()) {
         return Err(AgentError::Invalid("command must be a single line".into()));
     }
@@ -137,11 +132,7 @@ fn is_safe_id(s: &str) -> bool {
     re.is_match(s)
 }
 
-/// Five fields cron itself accepts. Only the characters used to be checked,
-/// so `0 25 * * *` or `*/0 * * * *` was saved and listed, and cron then
-/// refused the whole file ("bad hour"): the job never ran.
 fn is_valid_cron_spec(s: &str) -> bool {
-    // minute, hour, day of month, month, day of week (7 is Sunday too).
     const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
     let parts: Vec<&str> = s.split_whitespace().collect();
     parts.len() == 5
@@ -151,9 +142,7 @@ fn is_valid_cron_spec(s: &str) -> bool {
             .all(|(field, (lo, hi))| field.split(',').all(|item| is_valid_cron_item(item, lo, hi)))
 }
 
-/// One list item of a field: `*`, `N` or `N-M`, each with an optional `/step`.
 fn is_valid_cron_item(item: &str, lo: u32, hi: u32) -> bool {
-    // Digits only: `parse` alone would take a leading `+`.
     let digits = |s: &str| -> Option<u32> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -177,17 +166,10 @@ fn is_valid_cron_item(item: &str, lo: u32, hi: u32) -> bool {
     }
 }
 
-/// Cron turns an unescaped `%` into a newline and feeds the rest to stdin,
-/// so `date +%F` was silently cut short at the first `%`.
 fn escape_percent(command: &str) -> String {
     command.replace('%', "\\%")
 }
 
-/// A job line of a /etc/cron.d file: five schedule fields, the user, then the
-/// command (inner spacing kept, `\%` shown as `%`). None for comments, blank
-/// lines and `NAME=value` environment lines: panel jobs start with
-/// SHELL=/PATH= lines, and the list used to show "SHELL=/bin/sh" as the
-/// schedule with an empty command.
 fn parse_job_line(line: &str) -> Option<(String, String, String)> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {

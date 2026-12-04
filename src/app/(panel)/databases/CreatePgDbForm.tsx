@@ -6,13 +6,6 @@ import type { PgRole } from "@/lib/agent";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * Create a Postgres database. Optionally assigns ownership to an
- * existing role at creation time — recommended, because a database
- * owned by `postgres` requires an extra schema grant before the
- * application role can create tables. The owner dropdown is pre-filled
- * with every login role the panel currently sees.
- */
 export default function CreatePgDbForm({
   action,
   roles,

@@ -6,8 +6,6 @@ import local from "./redirects.module.css";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/** Plain data for one rule - a subset of lib/redirects RedirectRow that is
- *  safe to hand to a client component. */
 export type RedirectSummary = {
   id: number;
   domain: string;

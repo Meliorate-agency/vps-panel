@@ -8,7 +8,6 @@ import styles from "@/components/page.module.css";
 import grid from "./grid.module.css";
 import { folderSizesAction } from "./folders";
 
-/** Folders smaller than this are left out of the list (still counted). */
 const MIN_SHOWN = 1024 * 1024;
 
 const KIND_BADGE: Partial<Record<FolderKind, { text: string; title: string }>> = {
@@ -19,12 +18,6 @@ const KIND_BADGE: Partial<Record<FolderKind, { text: string; title: string }>> =
   },
 };
 
-/**
- * "What uses the space on /": the key folders' sizes, measured by the agent
- * with du. Loaded after the page renders, because a first measurement reads
- * the whole disk and can take a minute; the agent then serves it for 10
- * minutes.
- */
 export default function FolderBreakdown() {
   const [sizes, setSizes] = useState<FolderSizes | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -46,7 +39,6 @@ export default function FolderBreakdown() {
 
   useEffect(() => {
     load(false);
-    // Once, on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -108,7 +100,6 @@ export default function FolderBreakdown() {
                 <StatusBadge text={KIND_BADGE[r.kind]!.text} tone="warn" />
               </span>
             ) : (
-              // Not null: the Table shows "-" for a missing cell.
               ""
             ),
           }))}
@@ -126,9 +117,6 @@ type Row = {
   child: boolean;
 };
 
-/** Biggest first, each folder followed by the listed folders inside it, then
- *  what no listed folder covers and the filesystem's reserve, so the rows add
- *  up to the Used figure of the Disks table. */
 function buildRows(s: FolderSizes): Row[] {
   const bySize = (a: FolderSize, b: FolderSize) => (b.bytes ?? -1) - (a.bytes ?? -1);
   const shown = (f: FolderSize) => f.bytes === null || f.bytes >= MIN_SHOWN;

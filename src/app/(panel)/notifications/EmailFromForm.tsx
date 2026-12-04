@@ -6,12 +6,6 @@ import { useFormActionState } from "@/lib/useFormActionState";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * Which mailbox notification email is sent as. Only an existing mailbox can
- * be picked: its domain's SPF and DKIM cover the message and bounces land in
- * it. Until one is saved the agent falls back to the server's own name,
- * which has neither, so the form says so.
- */
 export default function EmailFromForm({
   action,
   current,
@@ -19,7 +13,6 @@ export default function EmailFromForm({
 }: {
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
   current: string;
-  /** null when the agent could not list them. */
   mailboxes: string[] | null;
 }) {
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
@@ -40,8 +33,6 @@ export default function EmailFromForm({
       <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end", marginBottom: 8 }}>
         <label className={styles.field} style={{ flex: "1 1 260px", maxWidth: 480 }}>
           Send email from
-          {/* Keyed on the saved value: React's form reset after Save would
-              otherwise snap it back to the value it mounted with. */}
           <select key={chosen} name="email_from" className={styles.select} defaultValue={chosen} required>
             {!chosen && (
               <option value="" disabled>

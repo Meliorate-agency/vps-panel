@@ -37,43 +37,19 @@ pub struct CreateApp {
     pub source_dir: String,
     pub port: u16,
     pub subdomain: String,
-    /// None keeps the existing unit's ExecStart on a re-deploy (and means
-    /// `/usr/bin/npm start` for a new app). The panel form always sends it;
-    /// an MCP re-run that omits it no longer resets a custom entrypoint.
     #[serde(default)]
     pub exec_start: Option<String>,
-    /// None keeps the existing EnvironmentFile on a re-deploy (empty for a new
-    /// app). Some(..) replaces the file. An MCP re-run that omitted env used
-    /// to wipe every variable.
     #[serde(default)]
     pub env: Option<Vec<EnvKv>>,
     pub issue_ssl: bool,
     #[serde(default)]
     pub skip_dns_check: bool,
-    /// Optional git repo to clone into `source_dir` before the deploy steps
-    /// run. When present, the task pulls the code first (and `npm ci` if a
-    /// lockfile is present), then continues with the normal vhost/unit/SSL
-    /// flow. Lets operators deploy straight from a GitHub URL instead of
-    /// rsync-ing code onto the box by hand.
     #[serde(default)]
     pub repo_url: Option<String>,
-    /// Which subset of the deploy pipeline to run for this request. Values:
-    ///   "pull"    → git clone / git pull only
-    ///   "install" → npm install / npm ci only
-    ///   "build"   → npm run build only (skipped if no build script)
-    ///   "deploy"  → write unit + vhost + start + SSL only
-    ///   "all" / None → backwards-compatible full pipeline
-    /// Lets the panel surface 4 buttons (Pull / Install / Build / Deploy)
-    /// each as a separate task so the operator can iterate per stage.
     #[serde(default)]
     pub step: Option<String>,
-    /// "node" or "docker". None = what the app already is (docker when
-    /// /etc/vps-panel/apps/<name>.docker.json exists), else node. An app
-    /// never switches runtime on a re-deploy: delete it first.
     #[serde(default)]
     pub runtime: Option<String>,
-    /// Docker apps: image, container port, kept folders, limits. None on a
-    /// re-deploy keeps the saved settings (docker_apps.rs).
     #[serde(default)]
     pub docker: Option<docker_apps::DockerSpec>,
 }
@@ -92,24 +68,10 @@ pub struct AppRow {
     pub source_dir: String,
     pub active: String,
     pub sub: String,
-    // "panel" = managed by this panel (vps-app-*.service unit exists and
-    // optionally a row in `apps`). "external" = a folder under /srv/apps that
-    // the panel didn't create (a manual deploy produces these).
     pub kind: String,
-    /// "missing" — source_dir doesn't exist on disk
-    /// "empty"   — source_dir exists but contains no entries
-    /// "populated" — source_dir exists and has at least one entry
-    /// Lets /apps surface a "folder empty" warning so the operator can spot
-    /// an app whose code was wiped (e.g. via the delete-with-wipe flow) but
-    /// whose panel-side row is still around.
-    /// "none" — a Docker app, which has no source folder.
     pub source_dir_state: String,
-    /// "node" | "docker".
     pub runtime: String,
-    /// Docker apps from a registry: the image reference they run, as entered.
     pub image: Option<String>,
-    /// A Docker app built from the Dockerfile in its Git checkout
-    /// (/srv/apps/<name>) instead of pulled from a registry.
     pub docker_build: bool,
 }
 
@@ -128,18 +90,12 @@ pub struct PatchEnv {
     pub env: Vec<EnvKv>,
 }
 
-/// One `.env*` file discovered inside an app's source directory.
 #[derive(Serialize)]
 pub struct EnvFileEntry {
-    /// Path relative to the source dir, forward-slashed (e.g. `.env.local`
-    /// or `apps/web/.env`).
     pub path: String,
-    /// Absolute on-disk path, for display.
     pub abs_path: String,
     pub size: u64,
-    /// File body. Empty when `too_large` is set.
     pub content: String,
-    /// Set when the file exceeds the inline cap; the UI shows it read-only.
     pub too_large: bool,
 }
 
@@ -147,14 +103,11 @@ pub struct EnvFileEntry {
 pub struct EnvFilesResp {
     pub source_dir: String,
     pub files: Vec<EnvFileEntry>,
-    /// True when the scan hit the result cap and stopped early.
     pub truncated: bool,
 }
 
 #[derive(Deserialize)]
 pub struct SaveEnvFile {
-    /// Relative path under the source dir. The final segment (the file name)
-    /// must start with `.env`.
     pub path: String,
     pub content: String,
     #[serde(default)]
@@ -164,15 +117,11 @@ pub struct SaveEnvFile {
 #[derive(Serialize)]
 pub struct SaveEnvFileResp {
     pub ok: bool,
-    /// The systemd unit that was restarted, if any (None when `restart` was
-    /// false or no unit exists for the app yet, e.g. pre-deploy).
     pub restarted: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct DeleteEnvFile {
-    /// Relative `.env*` path under the source dir - validated identically to
-    /// save so it can't escape the folder.
     pub path: String,
     #[serde(default)]
     pub restart: bool,
@@ -191,9 +140,6 @@ pub struct SetEntrypointResp {
 
 pub(crate) const VPS_APP_PREFIX: &str = "vps-app-";
 
-// Project `.env*` scanning limits. Recurse the source dir but never descend
-// into dependency/build output (which can hold thousands of fixture .env
-// files), cap depth + total results, and only inline reasonably-sized files.
 const ENV_SCAN_IGNORE_DIRS: &[&str] = &[
     "node_modules",
     ".git",
@@ -224,7 +170,6 @@ pub async fn list(State(state): State<AppState>) -> AgentResult<Json<Vec<AppRow>
     .await?;
     let mut rows = Vec::new();
     let mut seen_source_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // (name, ActiveState, SubState)
     let mut units: Vec<(String, String, String)> = Vec::new();
     for line in out.stdout.lines() {
         let mut parts = line.split_whitespace();
@@ -237,11 +182,6 @@ pub async fn list(State(state): State<AppState>) -> AgentResult<Json<Vec<AppRow>
         };
         units.push((name.to_string(), active, sub));
     }
-    // list-units only has the units systemd keeps in memory, and it drops a
-    // unit that is stopped and disabled: an app after Stop, one taken off its
-    // domain, a deploy that did not come up. Those left the list (a Docker
-    // app) or turned into an "external" folder with no controls (a Node app).
-    // The unit files on disk are every app the panel deployed.
     for name in app_units_on_disk().await {
         if units.iter().any(|(n, _, _)| *n == name) {
             continue;
@@ -280,10 +220,6 @@ pub async fn list(State(state): State<AppState>) -> AgentResult<Json<Vec<AppRow>
         });
     }
 
-    // Drift detection: surface every folder under /srv/apps/ that isn't already
-    // represented by a panel-managed unit above. Matches the manual deploy
-    // procedure (each folder = one app) so admins can see hand-rolled apps
-    // alongside panel-deployed ones.
     if let Ok(mut entries) = tokio::fs::read_dir(APPS_BASE_DIR).await {
         let panel_names: std::collections::HashSet<String> =
             rows.iter().map(|r| r.name.clone()).collect();
@@ -326,14 +262,11 @@ pub async fn list(State(state): State<AppState>) -> AgentResult<Json<Vec<AppRow>
     Ok(Json(rows))
 }
 
-/// `vps-app-<name>.service` -> `<name>`, for a name the panel could have
-/// deployed.
 fn app_name_of_unit(unit: &str) -> Option<&str> {
     let name = unit.strip_prefix(VPS_APP_PREFIX)?.strip_suffix(".service")?;
     validate_name(name).is_ok().then_some(name)
 }
 
-/// Names of the app units installed in /etc/systemd/system, loaded or not.
 async fn app_units_on_disk() -> Vec<String> {
     let mut names = Vec::new();
     let Ok(mut entries) = tokio::fs::read_dir("/etc/systemd/system").await else {
@@ -355,7 +288,6 @@ fn runtime_label(docker: bool) -> String {
     if docker { "docker" } else { "node" }.to_string()
 }
 
-/// (runtime, registry image, built from Git) for an app's row.
 fn docker_fields(docker: Option<&docker_apps::DockerSpec>) -> (String, Option<String>, bool) {
     match docker {
         None => (runtime_label(false), None, false),
@@ -364,8 +296,6 @@ fn docker_fields(docker: Option<&docker_apps::DockerSpec>) -> (String, Option<St
     }
 }
 
-/// A Docker app from a registry keeps its data in named volumes and has no
-/// source folder. One built from Git has its checkout like a Node app.
 async fn source_dir_state_for(source_dir: &str, image_app: bool) -> String {
     if image_app {
         "none".to_string()
@@ -376,9 +306,6 @@ async fn source_dir_state_for(source_dir: &str, image_app: bool) -> String {
     }
 }
 
-// Best-effort lookup of an external app's systemd state. The manual deploy
-// procedure names the unit "<app>.service" (no vps-app- prefix). If no matching unit
-// exists, returns empty strings so the UI can render a muted dash.
 async fn external_service_status(name: &str) -> (String, String) {
     let unit = format!("{name}.service");
     let out = match exec::run("systemctl", ["show", &unit, "--no-pager"]).await {
@@ -387,8 +314,6 @@ async fn external_service_status(name: &str) -> (String, String) {
     };
     let active = field(&out.stdout, "ActiveState=").unwrap_or_default();
     let sub = field(&out.stdout, "SubState=").unwrap_or_default();
-    // `systemctl show` on a non-existent unit returns LoadState=not-found
-    // with ActiveState=inactive. Treat that as "no unit" rather than "inactive".
     if field(&out.stdout, "LoadState=").as_deref() == Some("not-found") {
         return (String::new(), String::new());
     }
@@ -398,26 +323,13 @@ async fn external_service_status(name: &str) -> (String, String) {
 #[derive(Serialize)]
 pub struct GitStatus {
     pub has_repo: bool,
-    /// Number of commits the local checkout is behind its upstream tracking
-    /// branch (i.e. how many `git pull` would apply). 0 = up to date.
     pub behind: u32,
-    /// Number of commits ahead of upstream (local-only commits). Surfaced
-    /// so the UI can warn that a plain `git pull --ff-only` won't work.
     pub ahead: u32,
-    /// Short SHA of HEAD, for display.
     pub current_sha: Option<String>,
-    /// Short SHA of the upstream tip, for display.
     pub upstream_sha: Option<String>,
-    /// Set when the fetch / compare failed (no network, no upstream tracking
-    /// branch, ssh-key not added to deploy keys, etc.). The UI shows a muted
-    /// "couldn't check" instead of pretending everything's fine.
     pub error: Option<String>,
 }
 
-/// Fast `git fetch` + `HEAD..@{u}` comparison for the panel's /apps page.
-/// Per-app `git fetch` is run in parallel by the panel, so this handler
-/// should return quickly; we cap the fetch at 15s to avoid hanging the
-/// whole page on a dead network.
 pub async fn git_status(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -444,16 +356,12 @@ pub async fn git_status(
         .map(|p| p.display().to_string())
         .unwrap_or_default();
 
-    // Network fetch as root into the app's mirror (root's deploy keys), then
-    // everything in the checkout as its owner: see app_git.rs. Capped at 15s
-    // so a dead remote cannot hang the /apps page.
     normalize_checkout_owner(&state.config, &dir).await;
     let owner = app_git::owner_of(std::path::Path::new(&dir))?;
     let fetch_err = match fetch_url(&state, &name, owner.as_ref(), &dir).await {
         None => Some(
             "no Repository URL: set it on the app page so the panel can check for updates".to_string(),
         ),
-        // Root fetches it, so it gets the same check as a deploy or update.
         Some(url) if check_repo_url(&url).is_err() => check_repo_url(&url).err().map(|e| e.to_string()),
         Some(url) => {
             let gid = owner.as_ref().map(|o| o.gid);
@@ -509,8 +417,6 @@ pub async fn git_status(
     .await;
     let (ahead, behind) = match count_out {
         Ok(o) => {
-            // Output is "<ahead>\t<behind>" with HEAD on the left,
-            // upstream on the right per the `...` syntax.
             let mut parts = o.stdout.split_whitespace();
             let a = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
             let b = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
@@ -535,9 +441,6 @@ pub async fn get(
 ) -> AgentResult<Json<AppRow>> {
     validate_name(&name)?;
 
-    // 1. Try the panel-managed path: row in apps table OR a vps-app-*.service
-    //    unit file on disk. lookup_app() covers both via its DB lookup + unit
-    //    file fallback.
     let panel_data = lookup_app(&state, &name).await;
     if let Some((subdomain, port, source_dir)) = panel_data {
         let unit = format!("{VPS_APP_PREFIX}{name}.service");
@@ -562,10 +465,6 @@ pub async fn get(
         }));
     }
 
-    // 2. Not panel-managed — does /srv/apps/<name>/ exist? If so it was
-    //    detected by list()'s drift scan as an "external" app and the
-    //    operator now wants to open its detail page (e.g. to recover it
-    //    via the staged deploy buttons).
     let source_dir = format!("{APPS_BASE_DIR}/{name}");
     let meta = tokio::fs::metadata(&source_dir).await.ok();
     if meta.as_ref().is_some_and(|m| m.is_dir()) {
@@ -586,7 +485,6 @@ pub async fn get(
         }));
     }
 
-    // 3. Neither panel-managed nor on disk — genuinely doesn't exist.
     Err(AgentError::NotFound)
 }
 
@@ -601,17 +499,7 @@ pub async fn create(
     if !(1024..65535).contains(&req.port) {
         return Err(AgentError::Invalid("port must be in 1024..65535".into()));
     }
-    // Rendered verbatim into WorkingDirectory= and ReadWritePaths= (the same
-    // injection as exec_start below), and handed to `chown -R` as root.
     validate_source_dir(&req.source_dir)?;
-    // SECURITY: exec_start is rendered verbatim into the unit's `ExecStart=` line
-    // (AppServiceTemplate uses askama escape="none"). A newline/CR in the value
-    // would let a caller append extra [Service] directives — e.g. inject
-    // `User=root` (systemd applies last-wins, overriding the template's
-    // User=apps) plus an `ExecStartPre=` payload — turning a deploy into RCE as
-    // root the moment the unit is enabled. Reject any control character before
-    // the value can reach the template. Reachable via the public MCP apps.create
-    // tool and any panel session, so the agent is the enforcement point.
     if let Some(exec_start) = &req.exec_start {
         if exec_start.chars().any(|c| c.is_control()) {
             return Err(AgentError::Invalid(
@@ -622,8 +510,6 @@ pub async fn create(
             return Err(AgentError::Invalid("exec_start must not be empty".into()));
         }
     }
-    // Keys become lines of a systemd EnvironmentFile: a newline or `=` in a
-    // key would inject extra variables.
     if let Some(env) = &req.env {
         validate_env_keys(env)?;
     }
@@ -673,8 +559,6 @@ pub async fn create(
     Ok(Json(TaskAccepted { task_id }))
 }
 
-/// Empty (a Docker app from a registry has no folder) or an absolute path
-/// with no control characters and no `..` segment.
 fn validate_source_dir(dir: &str) -> AgentResult<()> {
     if dir.is_empty() {
         return Ok(());
@@ -687,9 +571,6 @@ fn validate_source_dir(dir: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// "node" or "docker" for a deploy request. An app keeps the runtime it was
-/// deployed with: the other runtime's unit would replace it but leave its
-/// files (a build, volumes) behind, so switching means delete + deploy.
 async fn resolve_runtime(req: &CreateApp) -> AgentResult<&'static str> {
     let is_docker = docker_apps::is_docker_app(&req.name);
     let has_unit = PathBuf::from(format!("/etc/systemd/system/{VPS_APP_PREFIX}{}.service", req.name)).exists();
@@ -725,17 +606,12 @@ async fn run_deploy(
     task: &crate::ipc::tasks::TaskHandle,
 ) -> AgentResult<()> {
     if req.runtime.as_deref() == Some("docker") {
-        // Boxed: the Docker deploy's future is large, and inlined into this
-        // one it overflowed a 2 MiB thread stack in debug builds.
         return Box::pin(docker_apps::run_deploy(cfg, acme_email, req, task)).await;
     }
     let unit_name = format!("{VPS_APP_PREFIX}{}.service", req.name);
     let unit_path = PathBuf::from(format!("/etc/systemd/system/{unit_name}"));
     let env_path = PathBuf::from(format!("/etc/vps-panel/apps/{}.env", req.name));
 
-    // Which stages this request asked for. None / "all" = everything,
-    // matching the pre-staged behaviour. Individual stages can be invoked
-    // independently from the panel's four-button UI.
     let step = req.step.as_deref().unwrap_or("all");
     let do_pull = matches!(step, "pull" | "all");
     let do_install = matches!(step, "install" | "all");
@@ -746,7 +622,6 @@ async fn run_deploy(
             "unknown step '{step}' — expected pull / install / build / deploy / all"
         )));
     }
-    // Fail before pull/install/build touch the tree, not after them.
     if do_deploy && port_held_by_other(req.port, &unit_name).await {
         return Err(AgentError::Conflict(format!(
             "port {} is in use by something other than {unit_name}",
@@ -754,21 +629,16 @@ async fn run_deploy(
         )));
     }
 
-    // Stage 1: PULL — git clone or pull, then chown to apps user.
     if do_pull {
         pull_source(cfg, &req.name, &req.source_dir, req.repo_url.as_deref(), step == "pull", task).await?;
     }
 
-    // Install and build replace the node_modules and build output the running
-    // app starts from. Save them first and put them back if either stage fails,
-    // so a registry blip or a broken commit never leaves the app unstartable.
     let snapshot = if (do_install || do_build) && PathBuf::from(&req.source_dir).is_dir() {
         Some(ArtifactSnapshot::take(&req.name, &req.source_dir, task).await)
     } else {
         None
     };
     let staged: AgentResult<()> = async {
-        // Stage 2: INSTALL — npm ci / npm install.
         if do_install {
             let src = PathBuf::from(&req.source_dir);
             if !src.is_dir() {
@@ -777,9 +647,6 @@ async fn run_deploy(
                     req.source_dir
                 )));
             }
-            // Make the tree apps-owned BEFORE npm runs (run_npm drops to the apps
-            // user) so install lifecycle scripts can still write node_modules. The
-            // post-stage chown below is now a backstop.
             if cfg.apps_uid != 0 {
                 let _ = exec::run("chown", ["-R", "apps:apps", &req.source_dir]).await;
             }
@@ -815,7 +682,6 @@ async fn run_deploy(
             }
         }
 
-        // Stage 3: BUILD — npm run build (only if a build script is defined).
         if do_build {
             let src = PathBuf::from(&req.source_dir);
             if !src.is_dir() {
@@ -840,9 +706,6 @@ async fn run_deploy(
                 if cfg.apps_uid != 0 {
                     let _ = exec::run("chown", ["-R", "apps:apps", &req.source_dir]).await;
                 }
-                // The app's variables reach the build: NEXT_PUBLIC_* and anything
-                // next.config reads are baked in at build time. The request's env
-                // when it carries one, else the env file already on disk.
                 let build_env: Vec<(String, String)> = match &req.env {
                     Some(env) => env.iter().map(|kv| (kv.key.clone(), kv.value.clone())).collect(),
                     None => build_env_for(&req.name).await,
@@ -868,9 +731,6 @@ async fn run_deploy(
     }
     staged?;
 
-    // Anything past here is the DEPLOY stage. Bail early for the lighter
-    // stages so we don't try to validate the systemd unit or vhost when
-    // the operator just wanted Pull / Install / Build.
     if !do_deploy {
         return Ok(());
     }
@@ -905,8 +765,6 @@ async fn run_deploy(
             .unwrap_or_else(|| "/usr/bin/npm start".to_string()),
     };
 
-    // A failure below removes the unit only if this deploy created it: on a
-    // re-deploy it is the existing app's unit.
     let unit_existed = unit_path.exists();
     task.log(format!("writing systemd unit {}", unit_path.display()));
     let unit_body = AppServiceTemplate {
@@ -923,8 +781,6 @@ async fn run_deploy(
 
     task.log("systemctl daemon-reload");
     exec::run("systemctl", ["daemon-reload"]).await?;
-    // restart, not start: on a re-deploy the unit is already running and
-    // must pick up the new unit file and build.
     task.log(format!("systemctl enable + restart {unit_name}"));
     let _ = exec::run("systemctl", ["enable", &unit_name]).await;
     if let Err(e) = app_systemctl(&["restart"], &unit_name).await {
@@ -934,13 +790,6 @@ async fn run_deploy(
         return Err(e);
     }
 
-    // Give the app up to 45s to bind (TypeScript compile-on-start, first-run
-    // DB migrations, `npm start` overhead), then require it to stay up without
-    // systemd restarting it. On failure we DO NOT roll back the unit: an
-    // installed-but-stopped unit is what an operator needs to investigate,
-    // not a vanished one. The journal tail goes into the task log so the
-    // reason (crash trace / missing env / port mismatch) is visible in /tasks
-    // without shell access.
     const PORT_WAIT_SECS: u64 = 45;
     task.log(format!(
         "waiting up to {PORT_WAIT_SECS}s for the app to bind 127.0.0.1:{}, then {APP_STABLE_SECS}s to confirm it stays up",
@@ -949,8 +798,6 @@ async fn run_deploy(
     if let Err(reason) = verify_app_up(&unit_name, req.port, Duration::from_secs(PORT_WAIT_SECS)).await {
         task.log(format!("=== {reason} ==="));
         log_journal_tail(&unit_name, 80, task).await;
-        // Stop AND disable, so it neither keeps crashing nor comes back on
-        // reboot. It stays installed for `systemctl status` / a fixed re-run.
         let _ = exec::run("systemctl", ["disable", "--now", &unit_name]).await;
         return Err(AgentError::Conflict(format!(
             "{reason}. See the journal lines above for why. The systemd unit is left installed at {} \
@@ -964,9 +811,6 @@ async fn run_deploy(
     Ok(())
 }
 
-/// The vhosts this app wrote for other names than `keep`: a redeploy onto
-/// another subdomain left the old one enabled, proxying its name to a port
-/// the app no longer has (and to whichever app took that port later).
 pub(crate) async fn drop_stale_app_vhosts(name: &str, keep: &str) {
     let Ok(mut entries) = tokio::fs::read_dir("/etc/nginx/sites-available").await else {
         return;
@@ -989,11 +833,6 @@ pub(crate) async fn drop_stale_app_vhosts(name: &str, keep: &str) {
     }
 }
 
-/// The deploy's EnvironmentFile: the request's variables replace the file,
-/// none keeps it (an empty one for a new app). root:apps 0640. `docker`: the
-/// file is for `docker run --env-file`, not a unit (see render_app_env).
-/// `kept_is_for_systemd`: a file that is kept was written for a unit (see
-/// unit_env_to_docker), so a Docker deploy rewrites it for docker.
 pub(crate) async fn write_deploy_env(
     cfg: &crate::config::Config,
     env: Option<&[EnvKv]>,
@@ -1036,8 +875,6 @@ pub(crate) async fn write_deploy_env(
     Ok(())
 }
 
-/// The last deploy stage, once the unit is up: the app's own vhost (unless a
-/// /domains site already routes the name) and its certificate.
 pub(crate) async fn publish_vhost(
     cfg: &crate::config::Config,
     acme_email: &str,
@@ -1050,12 +887,6 @@ pub(crate) async fn publish_vhost(
     let vhost_path = PathBuf::from(format!("/etc/nginx/sites-available/{}", req.subdomain));
     let vhost_link = PathBuf::from(format!("/etc/nginx/sites-enabled/{}", req.subdomain));
 
-    // If the operator has already provisioned a port-mode site under
-    // /domains for this subdomain (file `/etc/nginx/sites-available/site-
-    // <domain>`), the HTTP routing slot exists — proxy_pass, SSL block,
-    // ACME helper are all already wired up. Skip creating a duplicate
-    // app vhost; the systemd unit binding `127.0.0.1:<port>` is enough for
-    // traffic to start flowing.
     let site_vhost = PathBuf::from(format!(
         "/etc/nginx/sites-available/site-{}",
         req.subdomain
@@ -1085,8 +916,6 @@ pub(crate) async fn publish_vhost(
         }
         .render()
         .map_err(|e| AgentError::Other(anyhow::anyhow!("askama: {e}")))?;
-        // On a re-deploy this replaces the vhost nginx is serving the app
-        // from: kept, to put back if the new configuration is refused.
         let previous_vhost = tokio::fs::read(&vhost_path).await.ok();
         let link_existed = vhost_link.exists();
         fs_atomic::write(&vhost_path, vhost_body.as_bytes(), 0o644).await?;
@@ -1097,10 +926,6 @@ pub(crate) async fn publish_vhost(
 
         task.log("nginx -t");
         if let Err(e) = nginx_handler::test_config().await {
-            // A re-deploy of a live app: nginx still runs its old
-            // configuration, so the old vhost goes back and the app keeps
-            // serving. Removing it and stopping the unit took a working app
-            // down whenever `nginx -t` failed, also over another site's file.
             let restored = match (&previous_vhost, link_existed) {
                 (Some(body), true) => fs_atomic::write(&vhost_path, body, 0o644).await.is_ok(),
                 _ => false,
@@ -1124,10 +949,6 @@ pub(crate) async fn publish_vhost(
         exec::run("systemctl", ["reload", "nginx"]).await?;
     }
 
-    // SSL is owned by the site under /domains when the operator picked an
-    // existing slot — skip even if the API caller asked for it, otherwise
-    // we'd race the site for the same cert path. The /domains UI is the
-    // single place to manage SSL for the subdomain.
     if req.issue_ssl && !cert_exists && !site_owns_slot {
         task.log("issuing SSL via instant-acme");
         if let Err(e) = crate::handlers::ssl::issue_for(cfg, acme_email, &req.subdomain, task).await {
@@ -1154,10 +975,6 @@ pub(crate) async fn publish_vhost(
     Ok(())
 }
 
-/// The deploy's pull stage: clone `repo_url` into an empty `source_dir`, or
-/// pull an existing checkout, through the app's mirror (app_git.rs), then hand
-/// the tree to the apps user. No URL is an error only when `required` (a
-/// Pull on its own); otherwise the stage is skipped.
 pub(crate) async fn pull_source(
     cfg: &crate::config::Config,
     name: &str,
@@ -1171,9 +988,6 @@ pub(crate) async fn pull_source(
         check_repo_url(repo_url)?;
         let src = PathBuf::from(source_dir);
         let is_existing_clone = src.join(".git").is_dir();
-        // Root fetches into the app's mirror; the checkout is only ever
-        // touched by its owner (the apps user for a new clone). See
-        // app_git.rs.
         let owner = if is_existing_clone {
             normalize_checkout_owner(cfg, source_dir).await;
             app_git::owner_of(&src)?
@@ -1208,7 +1022,6 @@ pub(crate) async fn pull_source(
             } else {
                 tokio::fs::create_dir_all(&src).await.map_err(AgentError::Io)?;
             }
-            // The owner clones into it, so it must own the empty folder.
             if cfg.apps_uid != 0 {
                 fs_atomic::chown_blocking(&src, cfg.apps_uid, cfg.apps_gid)?;
             }
@@ -1237,34 +1050,19 @@ pub(crate) async fn pull_source(
     Ok(())
 }
 
-/// A Repository URL root's git may be given: is_safe_git_url, and not the
-/// alias-as-user mistake.
 fn check_repo_url(repo_url: &str) -> AgentResult<()> {
     if !is_safe_git_url(repo_url) {
         return Err(AgentError::Invalid(format!(
             "refusing repo URL {repo_url:?} - must be https://… or git@…:…"
         )));
     }
-    // Friendly check for the common mistake: writing the SSH config
-    // Host alias as the *user* (`<alias>@github.com:…`) instead of
-    // as the *host* (`git@<alias>:…`). github/gitlab/bitbucket all
-    // require the SSH user to be "git" — anything else fails with
-    // a confusing "Permission denied (publickey)" because the
-    // username never gets to the public-key auth phase.
     if let Some(misuse_hint) = misused_alias_hint(repo_url) {
         return Err(AgentError::Invalid(misuse_hint));
     }
     Ok(())
 }
 
-/// Detect a repo URL of the form `<word>@<host>:<path>` where `<host>` is
-/// a well-known git provider (github / gitlab / bitbucket) and `<word>` is
-/// anything other than `git`. Returns a clear actionable error string.
-/// Returns None for any URL the agent should just hand to git as-is.
 fn misused_alias_hint(repo_url: &str) -> Option<String> {
-    // Only the scp-like form has the SSH user before the first `@`. In
-    // `ssh://git@gitlab.com:2222/owner/repo` and `https://user@github.com:443/…`
-    // the colon starts a port, and both were refused as a misplaced alias.
     if repo_url.contains("://") {
         return None;
     }
@@ -1288,10 +1086,6 @@ fn misused_alias_hint(repo_url: &str) -> Option<String> {
     ))
 }
 
-/// Refuse anything that doesn't look like a normal git remote URL. We
-/// allow `https://`, `http://` (lab use only), and the `git@host:path`
-/// SSH shorthand. Refuse `file://`, raw paths, and anything with a shell
-/// metacharacter so the URL can't escape the argv.
 fn is_safe_git_url(url: &str) -> bool {
     if url.is_empty() || url.len() > 1024 {
         return false;
@@ -1307,17 +1101,8 @@ fn is_safe_git_url(url: &str) -> bool {
         || (url.contains('@') && url.contains(':') && !url.starts_with('/'))
 }
 
-/// How long one npm step (install, build) of a deploy or update may run, the
-/// same as a Docker build. A `build` script that watches for changes (`next
-/// dev`, `tsc --watch`) never ends: its task ran until the agent restarted,
-/// and until then every later deploy or update of the app was refused.
 const NPM_STEP_LIMIT: Duration = Duration::from_secs(docker_apps::BUILD_TIMEOUT_SECS);
 
-/// Run a subprocess and stream every line of stdout/stderr to the task
-/// log. Returns Err if the exit code is non-zero — caller's `?` aborts
-/// the deploy flow and `TaskHandle::drop` marks the task as failed.
-/// `what` names the step in the log when it is stopped after `limit`, with
-/// everything it started (exec::run_streaming_limited).
 async fn stream_subprocess<S, I>(
     cmd: &str,
     args: I,
@@ -1353,35 +1138,11 @@ where
     }
 }
 
-/// POSIX single-quote shell escape. Safe for paths the agent constructs
-/// (validated app names, repo URLs already passed `is_safe_git_url`).
 fn shell_quote(s: &str) -> String {
     let escaped = s.replace('\'', "'\\''");
     format!("'{escaped}'")
 }
 
-/// Run an `npm` subcommand (install / build) for a deploy or update as the
-/// UNPRIVILEGED `apps` user instead of root.
-///
-/// SECURITY (C7): `npm ci`/`install` execute the repo's preinstall/postinstall/
-/// prepare lifecycle scripts, and `npm run build` executes the repo's build
-/// script — i.e. arbitrary code from the cloned repository. Previously these
-/// ran as the agent's identity (root), so any repo (deployable via the panel OR
-/// the public MCP `apps.create`/`apps.update` tools) was root RCE. We drop to
-/// the `apps` user via `sudo -u apps -H` (runs without a password since we are
-/// root, and `-H` sets HOME to apps's home so npm's cache is writable). This
-/// mirrors the existing `sudo -u postgres` pattern. The caller chowns the
-/// source tree to apps:apps FIRST so the unprivileged npm can still write
-/// node_modules / build output. `umask 022` keeps node_modules/.bin world-exec
-/// so the app's systemd unit (User=apps) can run them.
-///
-/// Falls back to the previous root behaviour ONLY when no `apps` user exists
-/// (apps_uid == 0), so minimal boxes without the apps account still deploy.
-///
-/// `envs` are exported for this npm run only (sudo resets the environment,
-/// so they cannot simply be inherited). Pass the app's variables for
-/// `npm run build`, nothing for install: a `NODE_ENV=production` in the app's
-/// env would make `npm ci` skip devDependencies the build needs.
 async fn run_npm(
     cfg: &crate::config::Config,
     args: &[&str],
@@ -1390,8 +1151,6 @@ async fn run_npm(
 ) -> AgentResult<()> {
     let mut script = String::from("umask 022");
     for (key, value) in envs {
-        // Keys are re-checked because they are spliced into the script;
-        // values are single-quoted.
         if is_valid_env_key(key) {
             script.push_str(&format!(" && export {key}={}", shell_quote(value)));
         }
@@ -1401,7 +1160,6 @@ async fn run_npm(
         script.push(' ');
         script.push_str(&shell_quote(arg));
     }
-    // "npm ci", "npm run build": the arguments after `--prefix <dir>`.
     let what = format!("npm {}", npm_step_name(args));
     if cfg.apps_uid == 0 {
         return stream_subprocess("sh", ["-c", script.as_str()], &what, NPM_STEP_LIMIT, task).await;
@@ -1416,7 +1174,6 @@ async fn run_npm(
     .await
 }
 
-/// `["--prefix", dir, "run", "build"]` -> `run build`; options are left out.
 fn npm_step_name(args: &[&str]) -> String {
     let mut words = Vec::new();
     let mut args = args.iter();
@@ -1450,9 +1207,6 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 ";
 
-/// Install the drop-in above. Runs at every agent start, so existing boxes pick
-/// it up on their next update without any unit being re-rendered. No-op when
-/// the file is already current.
 pub async fn ensure_app_unit_defaults() {
     let current = tokio::fs::read_to_string(APP_UNIT_DROPIN).await.ok();
     if current.as_deref() == Some(APP_UNIT_DROPIN_BODY) {
@@ -1472,10 +1226,6 @@ pub async fn ensure_app_unit_defaults() {
     tracing::info!("installed app unit start limit drop-in");
 }
 
-/// `systemctl <args> <unit>` for an operator action on an app unit (Start,
-/// Restart, Update, env and entrypoint saves). Clears the unit's failed state
-/// and start-rate counter first, so the crash-loop limit above never refuses
-/// an action the operator asked for.
 pub(crate) async fn app_systemctl(args: &[&str], unit: &str) -> AgentResult<()> {
     let _ = exec::run("systemctl", ["reset-failed", unit]).await;
     let mut full: Vec<&str> = args.to_vec();
@@ -1494,29 +1244,15 @@ async fn unit_restarts(unit: &str) -> u64 {
     unit_prop(unit, "NRestarts").await.parse().unwrap_or(0)
 }
 
-/// Seconds a restarted app must stay up, with no automatic restart, before a
-/// deploy or update counts as done.
 const APP_STABLE_SECS: u64 = 10;
 
-/// Did the unit really come up? `systemctl restart` returns as soon as a
-/// Type=simple process is spawned, so an app that dies 100 ms later still
-/// "restarted", and one TCP connect can reach a process about to crash
-/// (`next start` listens before it looks for its build). Healthy means: the
-/// port answers within `bind_wait`, then the unit stays active for
-/// APP_STABLE_SECS without systemd restarting it. Call right after the start
-/// (an explicit start resets NRestarts). Err carries a one-line reason.
 async fn verify_app_up(unit: &str, port: u16, bind_wait: Duration) -> Result<(), String> {
     verify_unit_up(unit, port, bind_wait, Readiness::Listening).await
 }
 
-/// When an app counts as started.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Readiness {
-    /// Something accepts connections on the port (a Node app binds it itself).
     Listening,
-    /// The port answers an HTTP request with at least one byte. Docker's
-    /// proxy accepts on a published port as soon as the container exists and
-    /// drops the connection while the app inside is still starting.
     HttpAnswer,
 }
 
@@ -1566,7 +1302,6 @@ pub(crate) async fn verify_unit_up(
     Ok(())
 }
 
-/// Any reply at all (an error page or a redirect included) to a plain GET.
 async fn http_answers(port: u16) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let probe = async {
@@ -1581,7 +1316,6 @@ async fn http_answers(port: u16) -> bool {
     matches!(tokio::time::timeout(Duration::from_secs(3), probe).await, Ok(Some(())))
 }
 
-/// Append the unit's last journal lines to the task log.
 pub(crate) async fn log_journal_tail(unit: &str, lines: u32, task: &crate::ipc::tasks::TaskHandle) {
     let n = lines.to_string();
     match exec::run(
@@ -1600,22 +1334,12 @@ pub(crate) async fn log_journal_tail(unit: &str, lines: u32, task: &crate::ipc::
     }
 }
 
-/// What a running Node app needs from install and build. `npm ci` deletes
-/// node_modules up front and build tools (next build, vite, CRA, nuxt) empty
-/// their output directory before writing, so a failed install or build used to
-/// leave the live app with nothing to start from on its next restart.
 const RUNTIME_ARTIFACT_DIRS: &[&str] = &["node_modules", ".next", ".output", "dist", "build", "out"];
 
-/// Outside every source tree on purpose: a copy inside the project (say
-/// `node_modules.prev`) would be crawled by tsc, eslint and tailwind during the
-/// very build it protects.
 const BUILD_SNAPSHOT_BASE: &str = "/var/lib/vps-panel/build-snapshots";
 
-/// Written into a snapshot once every artifact is saved.
 const SNAPSHOT_COMPLETE: &str = ".complete";
 
-/// The app's runtime artifacts as they were before an install/build, so a
-/// failure can put them back.
 struct ArtifactSnapshot {
     source_dir: PathBuf,
     dir: PathBuf,
@@ -1623,10 +1347,6 @@ struct ArtifactSnapshot {
 }
 
 impl ArtifactSnapshot {
-    /// Hard-link copies (`cp -al`): fast and free on disk. Safe because npm and
-    /// the build tools delete and recreate files instead of rewriting them in
-    /// place. A directory that cannot be linked (different filesystem) is
-    /// logged and left unprotected.
     async fn take(app: &str, source_dir: &str, task: &crate::ipc::tasks::TaskHandle) -> Self {
         let dir = PathBuf::from(format!("{BUILD_SNAPSHOT_BASE}/{app}"));
         Self::take_in(dir, source_dir, task).await
@@ -1638,11 +1358,6 @@ impl ArtifactSnapshot {
             dir: dir.clone(),
             names: Vec::new(),
         };
-        // A snapshot still here was neither discarded nor restored: the agent
-        // was restarted in the middle of that install or build (a panel update
-        // does this). What the run left in the source tree is half written and
-        // the snapshot is the last build that worked. It used to be deleted
-        // here, and the app could not start again until a build succeeded.
         snap.recover_interrupted(task).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
         if let Err(e) = fs_atomic::ensure_dir(&dir, 0o700).await {
@@ -1661,7 +1376,6 @@ impl ArtifactSnapshot {
             match exec::run("cp", [std::ffi::OsStr::new("-al"), live.as_os_str(), dir.join(name).as_os_str()]).await {
                 Ok(_) => snap.names.push(name),
                 Err(e) => {
-                    // A partial copy must never be taken for a saved build.
                     let _ = tokio::fs::remove_dir_all(dir.join(name)).await;
                     task.log(format!(
                         "could not save {} ({e}); a failed build cannot restore it",
@@ -1670,9 +1384,6 @@ impl ArtifactSnapshot {
                 }
             }
         }
-        // Only a snapshot that got this far is put back by recover_interrupted.
-        // It names the tree it was taken from, for the agent start that finds
-        // it (recover_interrupted_builds).
         let _ = tokio::fs::write(dir.join(SNAPSHOT_COMPLETE), source_dir.as_bytes()).await;
         if !snap.names.is_empty() {
             task.log(format!(
@@ -1683,9 +1394,6 @@ impl ArtifactSnapshot {
         snap
     }
 
-    /// Put back a complete snapshot an interrupted run left in `dir`. One the
-    /// agent was stopped in the middle of saving (no marker) is not used: the
-    /// live build it was copying is still whole.
     async fn recover_interrupted(&mut self, task: &crate::ipc::tasks::TaskHandle) {
         if !self.dir.join(SNAPSHOT_COMPLETE).is_file() {
             return;
@@ -1706,7 +1414,6 @@ impl ArtifactSnapshot {
         self.names.clear();
     }
 
-    /// Put the saved artifacts back in place of whatever the failed run left.
     async fn restore(&self, task: &crate::ipc::tasks::TaskHandle) -> bool {
         let mut ok = true;
         for name in &self.names {
@@ -1738,11 +1445,6 @@ impl ArtifactSnapshot {
         let _ = tokio::fs::remove_dir_all(&self.dir).await;
     }
 
-    /// The complete snapshot an interrupted run left in `dir`, when the build
-    /// it saved is no longer whole in `source_dir` (artifact_is_broken). None
-    /// when there is no such snapshot, or everything it saved looks finished
-    /// in the live tree: the agent was stopped after the build was done, or
-    /// the operator has built by hand since, and the newer build stays.
     async fn left_by_interrupted_run(dir: PathBuf, source_dir: &str) -> Option<Self> {
         if !dir.join(SNAPSHOT_COMPLETE).is_file() || !PathBuf::from(source_dir).is_dir() {
             return None;
@@ -1772,9 +1474,6 @@ async fn is_real_dir(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The file a finished install or build writes last into an artifact
-/// directory: npm its hidden lockfile, `next build` the two files `next
-/// start` refuses to run without, Nitro (Nuxt) its build description.
 const ARTIFACT_DONE_FILES: &[(&str, &str)] = &[
     ("node_modules", ".package-lock.json"),
     (".next", "BUILD_ID"),
@@ -1782,10 +1481,6 @@ const ARTIFACT_DONE_FILES: &[(&str, &str)] = &[
     (".output", "nitro.json"),
 ];
 
-/// Whether the live copy of a saved artifact directory is what an install or
-/// build stopped half-way leaves behind: gone (`npm ci` and the build tools
-/// delete it first), empty, or without a file from ARTIFACT_DONE_FILES that
-/// the saved copy has.
 async fn artifact_is_broken(name: &str, saved: &std::path::Path, live: &std::path::Path) -> bool {
     if !is_real_dir(live).await || classify_dir(&live.display().to_string()).await != "populated" {
         return true;
@@ -1800,13 +1495,6 @@ async fn artifact_is_broken(name: &str, saved: &std::path::Path, live: &std::pat
 
 const RECOVER_TASK_PREFIX: &str = "apps.recover:";
 
-/// Agent start: put back the build of every app whose install or build the
-/// previous agent was stopped in the middle of (a restart by hand, a crash,
-/// the server going down). The half-written node_modules or build output
-/// stayed in place, and the last build that worked stayed in its snapshot,
-/// until the next Install, Build or Update put it back (recover_interrupted);
-/// until then the app could not start. Spawned, so a slow disk does not hold
-/// up the socket. Each app it restores gets a task with what was done.
 pub async fn recover_interrupted_builds(state: AppState) {
     let Ok(mut entries) = tokio::fs::read_dir(BUILD_SNAPSHOT_BASE).await else {
         return;
@@ -1824,8 +1512,6 @@ pub async fn recover_interrupted_builds(state: AppState) {
         let Some(snapshot) = ArtifactSnapshot::left_by_interrupted_run(entry.path(), &source_dir).await else {
             continue;
         };
-        // A deploy or update started since the agent came up has put the
-        // snapshot back itself and is using the directory.
         if running_app_task(&state, &name).is_some() {
             continue;
         }
@@ -1846,20 +1532,12 @@ pub async fn recover_interrupted_builds(state: AppState) {
     }
 }
 
-/// The tree the snapshot in `dir` was taken from, as its marker names it.
-/// None for a snapshot from before the marker said so: nothing ties it to
-/// the app that has its name today (delete did not remove it then), so it
-/// waits for that app's next Install, Build or Update as it always did.
 async fn snapshot_source_dir(dir: &std::path::Path) -> Option<String> {
     let recorded = tokio::fs::read_to_string(dir.join(SNAPSHOT_COMPLETE)).await.ok()?;
     let recorded = recorded.trim();
     (!recorded.is_empty() && validate_source_dir(recorded).is_ok()).then(|| recorded.to_string())
 }
 
-/// The app's process ran while files were deleted and replaced under it, or
-/// gave up starting without them. Restart it on the build that is back, if
-/// it is an app that is meant to run: enabled, on a routing slot, and not
-/// stopped.
 async fn restart_on_restored_build(state: &AppState, name: &str, task: &crate::ipc::tasks::TaskHandle) {
     let unit = format!("{VPS_APP_PREFIX}{name}.service");
     let meant_to_run = unit_prop(&unit, "UnitFileState").await == "enabled"
@@ -1874,8 +1552,6 @@ async fn restart_on_restored_build(state: &AppState, name: &str, task: &crate::i
     }
 }
 
-/// Classify a directory as "missing" / "empty" / "populated". Cheap: one
-/// stat + (if exists) at most one ReadDir poll.
 async fn classify_dir(path: &str) -> String {
     match tokio::fs::metadata(path).await {
         Err(_) => "missing".to_string(),
@@ -1892,16 +1568,9 @@ async fn classify_dir(path: &str) -> String {
 
 #[derive(Serialize)]
 pub struct SourceStateResp {
-    /// "missing" | "empty" | "populated", as classified by `classify_dir`.
     pub state: String,
 }
 
-/// Lightweight "is there code at /srv/apps/<name>/ yet?" probe used by the
-/// /apps/new form to gate the Deploy button. Returns the classification
-/// without requiring the app to be registered in panel.db — Deploy would
-/// otherwise blindly write a systemd unit pointing at an empty folder and
-/// fail to start. Validates `name` so this can't be abused as a generic
-/// filesystem-probe endpoint.
 pub async fn source_state(
     Path(name): Path<String>,
 ) -> AgentResult<Json<SourceStateResp>> {
@@ -1914,8 +1583,6 @@ pub async fn source_state(
 
 #[derive(Deserialize, Default)]
 pub struct DeleteQuery {
-    /// When true, also `rm -rf` the source directory after stopping the
-    /// unit. Guarded server-side: only paths under `/srv/apps/` are wiped.
     #[serde(default)]
     pub wipe: bool,
 }
@@ -1926,21 +1593,13 @@ pub async fn delete(
     Query(q): Query<DeleteQuery>,
 ) -> AgentResult<Json<OkResponse>> {
     validate_name(&name)?;
-    // A deploy or update that is still running went on after the delete: it
-    // wrote the unit and the vhost again, for an app the panel no longer
-    // lists. Its npm steps end by themselves now (NPM_STEP_LIMIT), so the
-    // delete waits for it.
     if let Some((what, id)) = running_app_task(&state, &name) {
         return Err(AgentError::Conflict(format!(
             "{name} cannot be deleted while its {what} is running (task {id} on the Tasks page) - \
              wait for it to finish, then delete the app"
         )));
     }
-    // Read before anything is removed: it names the container, image tags and
-    // volumes to clean up.
     let docker = docker_apps::read_config(&name).await;
-    // Also before the unit file goes: with no panel.db row it is where the
-    // app's folder comes from, and its vhost was left behind.
     let (subdomain, _, source_dir) = lookup_app(&state, &name).await.unwrap_or_default();
     let unit = format!("{VPS_APP_PREFIX}{name}.service");
     let _ = exec::run("systemctl", ["stop", &unit]).await;
@@ -1950,19 +1609,12 @@ pub async fn delete(
     let env_path = PathBuf::from(format!("/etc/vps-panel/apps/{name}.env"));
     let _ = fs_atomic::remove_if_exists(&env_path).await;
 
-    // Only the app's own `# vps-app:<name>` vhost: a file of that name that
-    // the app did not write (a hand-made vhost) used to be deleted too.
     if !subdomain.is_empty() {
         remove_app_vhost(&name, &subdomain).await;
     }
     let _ = exec::run("systemctl", ["daemon-reload"]).await;
-    // systemd keeps a failed unit in memory after its file is gone: an app
-    // deleted while it was crash-looping stayed in the Apps list as a row
-    // that opened a 404.
     let _ = exec::run("systemctl", ["reset-failed", &unit]).await;
 
-    // `wipe` also means a Docker app's data volumes. One from a registry has
-    // no checkout; one built from Git goes on like a Node app (mirror, folder).
     if let Some(spec) = &docker {
         docker_apps::remove_app(&name, spec, q.wipe).await;
         if spec.build.is_none() {
@@ -1970,16 +1622,9 @@ pub async fn delete(
         }
     }
 
-    // The fetch cache is no use without the app, and neither is the build an
-    // interrupted install saved: it would be put back into a later app of
-    // the same name.
     app_git::remove_mirror(&name).await;
     let _ = tokio::fs::remove_dir_all(format!("{BUILD_SNAPSHOT_BASE}/{name}")).await;
 
-    // Optional wipe of /srv/apps/<name>. Hard-checked: refuse anything not
-    // anchored at APPS_BASE_DIR/ to prevent a corrupt panel.db from making
-    // the agent rm -rf an arbitrary path. Best-effort cleanup — the rest
-    // of the delete already succeeded by this point.
     if q.wipe {
         let dir = if !source_dir.is_empty() {
             source_dir
@@ -1994,8 +1639,6 @@ pub async fn delete(
     Ok(Json(OkResponse::default()))
 }
 
-/// A folder of its own under /srv/apps. The prefix alone also passed
-/// `/srv/apps/` itself (every app) and `/srv/apps/../etc`.
 fn is_wipeable_app_dir(dir: &str) -> bool {
     dir.strip_prefix(APPS_BASE_DIR)
         .and_then(|rest| rest.strip_prefix('/'))
@@ -2005,8 +1648,6 @@ fn is_wipeable_app_dir(dir: &str) -> bool {
         })
 }
 
-/// Start = enable + start: the app comes back after a reboot until the
-/// operator stops it.
 pub async fn start(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -2017,17 +1658,12 @@ pub async fn start(
     Ok(Json(OkResponse::default()))
 }
 
-/// Stop = stop + disable. A plain `systemctl stop` left the unit enabled, so a
-/// "stopped" app started again on the next reboot (and a broken one crash
-/// looped from then on).
 pub async fn stop(Path(name): Path<String>) -> AgentResult<Json<OkResponse>> {
     validate_name(&name)?;
     exec::run("systemctl", ["disable", "--now", &format!("{VPS_APP_PREFIX}{name}.service")]).await?;
     Ok(Json(OkResponse::default()))
 }
 
-/// Restart also enables, so restarting a stopped app keeps it running after a
-/// reboot, the same as Start.
 pub async fn restart(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -2040,22 +1676,12 @@ pub async fn restart(
     Ok(Json(OkResponse::default()))
 }
 
-/// One-click "pull + reinstall + restart" for a panel-managed app. Looks up
-/// the existing app's source_dir from panel.db (no body required — the
-/// caller only knows the name), then runs `git pull --ff-only` → `npm ci`
-/// (or `npm install`) → `npm run build` (if defined) → `systemctl restart
-/// vps-app-<name>.service`. Returns a task id so the panel can stream the
-/// log and redirect on completion. Skips writing the systemd unit / env
-/// file / nginx vhost (those are unchanged by an update).
 pub async fn update(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> AgentResult<Json<TaskAccepted>> {
     validate_name(&name)?;
     lookup_app(&state, &name).await.ok_or(AgentError::NotFound)?;
-    // While Update all works through its queue, this update waits its turn
-    // in it: two builds at once is what the queue is there to prevent. The
-    // caller follows the queue's task, which names this app's own log.
     if let Some(task_id) = super::app_update_queue::join(&state, &name)? {
         return Ok(Json(TaskAccepted { task_id }));
     }
@@ -2066,15 +1692,11 @@ pub async fn update(
     Ok(Json(TaskAccepted { task_id }))
 }
 
-/// An app update that passed its checks, ready to run as a task: the single
-/// Update button and the Update all queue both run it.
 pub(crate) struct UpdateJob {
     cfg: std::sync::Arc<crate::config::Config>,
     name: String,
-    /// None = the app has no routing slot: built, not restarted.
     slot_port: Option<u16>,
     repo_url: Option<String>,
-    /// A Node app's checkout and unit; None for a Docker app.
     node: Option<(String, String)>,
 }
 
@@ -2113,7 +1735,6 @@ pub(crate) async fn prepare_update(state: &AppState, name: &str) -> AgentResult<
 }
 
 impl UpdateJob {
-    /// Runs the update as `task` and finishes it. True when it worked.
     pub(crate) async fn run(self, task: crate::ipc::tasks::TaskHandle) -> bool {
         task.start();
         let result = match &self.node {
@@ -2155,8 +1776,6 @@ impl UpdateJob {
     }
 }
 
-/// One deploy stage or update per app at a time. Two runs in the same checkout
-/// corrupt node_modules/.next, and they would share the app's build snapshot.
 pub(crate) fn refuse_if_app_task_running(state: &AppState, name: &str) -> AgentResult<()> {
     if running_app_task(state, name).is_some() {
         return Err(AgentError::Conflict(format!(
@@ -2166,9 +1785,6 @@ pub(crate) fn refuse_if_app_task_running(state: &AppState, name: &str) -> AgentR
     Ok(())
 }
 
-/// The app's task that is still running, as (what it is, task id): a deploy
-/// stage, an update, or the build put back at agent start
-/// (recover_interrupted_builds).
 pub(crate) fn running_app_task(state: &AppState, name: &str) -> Option<(&'static str, String)> {
     [
         ("deploy", format!("apps.create:{name}")),
@@ -2179,8 +1795,6 @@ pub(crate) fn running_app_task(state: &AppState, name: &str) -> Option<(&'static
     .find_map(|(what, kind)| state.tasks.live_task_id(&kind).map(|id| (what, id)))
 }
 
-/// `slot_port` is None for an app with no routing slot: it is built but not
-/// restarted (see set_routing).
 async fn run_app_update(
     cfg: &crate::config::Config,
     name: &str,
@@ -2192,21 +1806,14 @@ async fn run_app_update(
 ) -> AgentResult<()> {
     let was_active = unit_prop(unit, "ActiveState").await == "active";
 
-    // 1) Fetch into the app's mirror as root, pull --ff-only in the checkout
-    //    as its owner (app_git.rs).
     pull_checkout(cfg, name, source_dir, repo_url, task).await?;
 
-    // 2+3) Install and build replace the node_modules and build output the
-    //      running app starts from. Save them first: a failed install or build
-    //      puts them back, and so does a new version that will not stay up.
     let snapshot = ArtifactSnapshot::take(name, source_dir, task).await;
     let build_env = build_env_for(name).await;
     if let Err(e) = install_and_build(cfg, source_dir, &build_env, task).await {
         task.log(format!("install/build failed: {e}"));
         snapshot.restore(task).await;
         if slot_port.is_some() && was_active {
-            // The build tools deleted files under the running process; restart
-            // it on the restored artifacts so it is consistent again.
             match app_systemctl(&["restart"], unit).await {
                 Ok(()) => task.log(format!("restarted {unit} on the previous build")),
                 Err(re) => task.log(format!("could not restart {unit}: {re}")),
@@ -2217,9 +1824,6 @@ async fn run_app_update(
         )));
     }
 
-    // 4) Restart the systemd unit so the new code is picked up. An app with
-    //    no routing slot stays down (see set_routing) - the build is still
-    //    useful, it just waits for a domain.
     let Some(port) = slot_port else {
         snapshot.discard().await;
         task.log("app has no domain assigned - skipping restart");
@@ -2258,9 +1862,6 @@ async fn run_app_update(
     }
 }
 
-/// Update's pull: fetch into the app's mirror as root, then `pull --ff-only`
-/// in the existing checkout as its owner. `repo_url` None = the URL the
-/// mirror was made from, else the checkout's own origin.
 pub(crate) async fn pull_checkout(
     cfg: &crate::config::Config,
     name: &str,
@@ -2271,8 +1872,6 @@ pub(crate) async fn pull_checkout(
     normalize_checkout_owner(cfg, source_dir).await;
     let owner = app_git::owner_of(std::path::Path::new(source_dir))?;
     let url = match repo_url {
-        // The URL saved on the app page is not checked when it is saved, and
-        // a Docker app's update came here with it unchecked: root fetches it.
         Some(u) => {
             check_repo_url(u)?;
             Some(u.to_string())
@@ -2306,8 +1905,6 @@ pub(crate) async fn pull_checkout(
     Ok(())
 }
 
-/// npm ci (preferred when package-lock.json exists) or npm install, then
-/// `npm run build` when package.json defines one.
 async fn install_and_build(
     cfg: &crate::config::Config,
     source_dir: &str,
@@ -2374,15 +1971,9 @@ async fn install_and_build(
 #[derive(Serialize)]
 pub struct PatchEnvResp {
     pub ok: bool,
-    /// False when the app has no routing slot (it stays down, see
-    /// set_routing) or no unit yet: the values are saved for its next start.
     pub restarted: bool,
 }
 
-/// Upsert entries into the app's EnvironmentFile and restart it. Keys not in
-/// the request keep their values. It used to rewrite the whole file from the
-/// request, so patching one key (MCP apps.patch_env) deleted DATABASE_URL and
-/// every other variable. Variables a build reads still need an Update.
 pub async fn patch_env(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -2409,7 +2000,6 @@ pub async fn patch_env(
     }
     let unit = format!("{VPS_APP_PREFIX}{name}.service");
     let has_unit = PathBuf::from(format!("/etc/systemd/system/{unit}")).is_file();
-    // An app with no slot must not be started on its stale port.
     let restarted = if has_unit && ensure_has_slot(&state, &name).await.is_ok() {
         app_systemctl(&["restart"], &unit).await?;
         true
@@ -2421,14 +2011,9 @@ pub async fn patch_env(
 
 #[derive(Serialize)]
 pub struct EnvResp {
-    /// The EnvironmentFile's KEY=VALUE pairs in file order. A Docker app's
-    /// values as stored (newlines escaped as `\n`), a Node app's as the app
-    /// gets them. Empty when the file does not exist.
     pub env: Vec<EnvKv>,
 }
 
-/// The app's EnvironmentFile (`/etc/vps-panel/apps/<name>.env`). Holds
-/// secrets: the panel reads it for admins only and no MCP tool calls it.
 pub async fn get_env(Path(name): Path<String>) -> AgentResult<Json<EnvResp>> {
     validate_name(&name)?;
     let body = tokio::fs::read_to_string(format!("/etc/vps-panel/apps/{name}.env"))
@@ -2439,11 +2024,6 @@ pub async fn get_env(Path(name): Path<String>) -> AgentResult<Json<EnvResp>> {
     }))
 }
 
-/// List every `.env*` file inside an app's source directory. These are the
-/// files the app's own framework reads (e.g. Next.js `.env.local`), distinct
-/// from the systemd EnvironmentFile at `/etc/vps-panel/apps/<name>.env`.
-/// Works for panel-managed and external apps alike — source dir is resolved
-/// from panel.db / the unit file, falling back to `/srv/apps/<name>`.
 pub async fn list_env_files(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -2454,7 +2034,6 @@ pub async fn list_env_files(
 
     let mut files: Vec<EnvFileEntry> = Vec::new();
     let mut truncated = false;
-    // DFS via an explicit stack so a deep tree can't blow the call stack.
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
     'outer: while let Some((dir, depth)) = stack.pop() {
         let mut rd = match tokio::fs::read_dir(&dir).await {
@@ -2512,10 +2091,6 @@ pub async fn list_env_files(
     }))
 }
 
-/// Create or overwrite a `.env*` file inside an app's source directory, then
-/// (optionally) restart the app so the new values take effect. The path is
-/// locked to a relative `.env*` path inside the source dir, so this can't be
-/// abused to write arbitrary files on the box.
 pub async fn save_env_file(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -2532,12 +2107,9 @@ pub async fn save_env_file(
     let rel = validate_env_rel_path(&req.path)?;
     let target = PathBuf::from(&source_dir).join(&rel);
 
-    // Preserve an existing file's mode; default 0640 for a new one.
     let mode = existing_file_mode(&target).await.unwrap_or(0o640);
     fs_atomic::write(&target, req.content.as_bytes(), mode).await?;
 
-    // Chown to the source dir's owner so the app's own user (apps for panel
-    // apps, root for external ones) can read the file it just created.
     if let Some((uid, gid)) = dir_owner(&PathBuf::from(&source_dir)).await {
         let _ = fs_atomic::chown_blocking(&target, uid, gid);
     }
@@ -2553,9 +2125,6 @@ pub async fn save_env_file(
     }))
 }
 
-/// Delete a `.env*` file from the app's source dir, then optionally restart.
-/// `path` is validated the same way as save (relative, `.env*`, can't escape
-/// the folder). NotFound if the file isn't there.
 pub async fn delete_env_file(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -2585,10 +2154,6 @@ pub async fn delete_env_file(
     }))
 }
 
-/// Rewrite the `ExecStart=` line of a panel-managed app's systemd unit, then
-/// daemon-reload + restart so the new entrypoint takes effect. Only the
-/// ExecStart line is touched; every other directive (WorkingDirectory, User,
-/// EnvironmentFile, sandboxing) is preserved verbatim.
 pub async fn set_entrypoint(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -2604,8 +2169,6 @@ pub async fn set_entrypoint(
     if exec.is_empty() {
         return Err(AgentError::Invalid("exec_start must not be empty".into()));
     }
-    // Same guard the deploy path uses: a control char could inject extra unit
-    // directives (e.g. a newline followed by `User=root`).
     if exec.chars().any(|c| c.is_control()) {
         return Err(AgentError::Invalid(
             "exec_start must be a single line with no control characters".into(),
@@ -2638,8 +2201,6 @@ pub async fn set_entrypoint(
     fs_atomic::write(&unit_path, new_body.as_bytes(), 0o644).await?;
 
     exec::run("systemctl", ["daemon-reload"]).await?;
-    // An app with no slot must not be started on its stale port (see
-    // ensure_has_slot): the new command is saved for its next start.
     let restarted = ensure_has_slot(&state, &name).await.is_ok();
     if restarted {
         app_systemctl(&["restart"], &unit).await?;
@@ -2649,34 +2210,20 @@ pub async fn set_entrypoint(
 
 #[derive(Deserialize)]
 pub struct SetRouting {
-    /// FQDN of the port-mode site to bind to, or null to take the app off its
-    /// slot. Must be given together with `port`.
     pub subdomain: Option<String>,
-    /// The site's upstream_port - what the app must listen on.
     pub port: Option<u16>,
 }
 
 #[derive(Serialize)]
 pub struct SetRoutingResp {
     pub ok: bool,
-    /// "assigned" | "unassigned"
     pub state: String,
-    /// Assign only: the app came up on the new port within the wait window.
     pub bound: bool,
-    /// journalctl tail when `bound` is false, so the panel can show why.
     pub log: Vec<String>,
 }
 
-/// Same window run_deploy gives a fresh app: covers compile-on-start and
-/// first-run migrations.
 const ROUTING_BIND_WAIT_SECS: u64 = 45;
 
-/// Move a panel-managed app onto another routing slot (a port-mode site from
-/// /domains) or take it off its slot. The site owns the vhost and the cert,
-/// so the app side of a move is only: rewrite PORT, drop a self-owned app
-/// vhost if the app still has one, restart. Unassign stops AND disables the
-/// unit - an app with no slot must not come back on reboot and quietly serve
-/// whatever site still proxies to its old port.
 pub async fn set_routing(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -2685,8 +2232,6 @@ pub async fn set_routing(
     validate_name(&name)?;
     let unit = format!("{VPS_APP_PREFIX}{name}.service");
     let unit_path = PathBuf::from(format!("/etc/systemd/system/{unit}"));
-    // Panel-managed apps only: external units use a different name, run as
-    // root and carry no PORT= line we could safely rewrite.
     let unit_body = tokio::fs::read_to_string(&unit_path)
         .await
         .map_err(|_| AgentError::NotFound)?;
@@ -2702,8 +2247,6 @@ pub async fn set_routing(
             if !(1024..65535).contains(&port) {
                 return Err(AgentError::Invalid("port must be in 1024..65535".into()));
             }
-            // Only port-mode sites are valid targets: the site vhost is what
-            // routes the name, so there is never a second vhost to write here.
             let site_vhost = format!("/etc/nginx/sites-available/site-{sub}");
             if !PathBuf::from(&site_vhost).exists() {
                 return Err(AgentError::Invalid(format!(
@@ -2719,14 +2262,10 @@ pub async fn set_routing(
         }
     };
 
-    // Stop before anything else: releases the old port (so the in-use check
-    // below can't trip over ourselves) and guarantees nothing serves a
-    // half-rewritten config.
     let _ = exec::run("systemctl", ["stop", &unit]).await;
 
     if let Some((_, port)) = &target {
         if *port != old_port && port_in_use(*port).await {
-            // Put the app back the way we found it before reporting.
             if old_port != 0 {
                 let _ = app_systemctl(&["start"], &unit).await;
             }
@@ -2736,9 +2275,6 @@ pub async fn set_routing(
         }
     }
 
-    // A vhost the deploy wrote itself (app deployed before a site existed
-    // for the name) leaves together with the app, exactly like delete().
-    // `site-*` files are never touched - they are the free slot afterwards.
     let leaving_old = !old_subdomain.is_empty()
         && match &target {
             Some((sub, _)) => sub != &old_subdomain,
@@ -2758,9 +2294,6 @@ pub async fn set_routing(
         }));
     };
 
-    // A Docker app's port is the host side of its `-p` publish, so its unit
-    // is rendered again; the container keeps listening on its own port and
-    // PORT in its env file is the container's business.
     let docker = docker_apps::read_config(&name).await;
     if port != old_port {
         match &docker {
@@ -2781,10 +2314,6 @@ pub async fn set_routing(
     let bound = up.is_ok();
     let mut log = Vec::new();
     if let Err(reason) = up {
-        // The binding itself is what the operator asked for and stays; only
-        // the app is misbehaving (typically a start script with its own
-        // hard-coded -p). Hand back the journal and end the crash loop:
-        // stopped AND disabled, so it does not return on reboot either.
         log.push(reason);
         if let Ok(out) = exec::run(
             "journalctl",
@@ -2805,9 +2334,6 @@ pub async fn set_routing(
     }))
 }
 
-/// A panel row with port=0 means the app was taken off its routing slot on
-/// purpose (set_routing). Starting it would bind the stale port and serve
-/// whatever site still points there, so every start path checks this.
 async fn ensure_has_slot(state: &AppState, name: &str) -> AgentResult<()> {
     if let Some((_, 0, _)) = lookup_app(state, name).await {
         return Err(AgentError::Conflict(format!(
@@ -2817,8 +2343,6 @@ async fn ensure_has_slot(state: &AppState, name: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// Remove `/etc/nginx/sites-available/<subdomain>` (+ symlink) only when its
-/// first line is this app's own marker, then reload nginx.
 async fn remove_app_vhost(name: &str, subdomain: &str) {
     let avail = PathBuf::from(format!("/etc/nginx/sites-available/{subdomain}"));
     let Ok(body) = tokio::fs::read_to_string(&avail).await else {
@@ -2839,8 +2363,6 @@ async fn remove_app_vhost(name: &str, subdomain: &str) {
     }
 }
 
-/// Replace the unit's `Environment=PORT=` line, or insert one after
-/// `EnvironmentFile=` if a hand-edited unit lost it.
 async fn write_unit_port(unit_path: &std::path::Path, body: &str, port: u16) -> AgentResult<()> {
     let mut lines: Vec<String> = Vec::new();
     let mut replaced = false;
@@ -2864,9 +2386,6 @@ async fn write_unit_port(unit_path: &std::path::Path, body: &str, port: u16) -> 
     fs_atomic::write(unit_path, out.as_bytes(), 0o644).await
 }
 
-/// systemd lets `EnvironmentFile=` override `Environment=`, so a PORT= line
-/// in /etc/vps-panel/apps/<name>.env would silently win over the unit.
-/// Rewrite it when present; when absent the unit's value already rules.
 async fn rewrite_env_file_port(
     cfg: &crate::config::Config,
     name: &str,
@@ -2892,16 +2411,12 @@ async fn rewrite_env_file_port(
         .join("\n");
     out.push('\n');
     fs_atomic::write(&env_path, out.as_bytes(), 0o640).await?;
-    // Atomic write leaves the file root:root; the unit's user must read it.
     if cfg.apps_uid != 0 {
         let _ = fs_atomic::chown_blocking(&env_path, 0, cfg.apps_gid);
     }
     Ok(())
 }
 
-/// Resolve an app's source directory: panel.db / unit-file lookup first, then
-/// the `/srv/apps/<name>` convention. Errors with NotFound if neither exists
-/// on disk.
 async fn resolve_source_dir(state: &AppState, name: &str) -> AgentResult<String> {
     if let Some((_, _, dir)) = lookup_app(state, name).await {
         if !dir.is_empty() && PathBuf::from(&dir).is_dir() {
@@ -2915,9 +2430,6 @@ async fn resolve_source_dir(state: &AppState, name: &str) -> AgentResult<String>
     Err(AgentError::NotFound)
 }
 
-/// Validate a relative `.env*` path supplied by the operator. Enforces:
-/// relative (no leading `/`), no `..`/`.` segments, no backslashes, safe
-/// characters, at most 4 segments, and a file name starting with `.env`.
 fn validate_env_rel_path(p: &str) -> AgentResult<PathBuf> {
     let p = p.trim();
     if p.is_empty() || p.len() > 256 {
@@ -2959,10 +2471,6 @@ fn validate_env_rel_path(p: &str) -> AgentResult<PathBuf> {
     Ok(PathBuf::from(p))
 }
 
-/// Restart the systemd unit backing an app. Prefers the panel-managed
-/// `vps-app-<name>.service`; falls back to the external `<name>.service`
-/// convention. Returns the unit it restarted, or None when no unit exists
-/// (e.g. the operator is editing env files before the first deploy).
 async fn restart_unit_for(state: &AppState, name: &str) -> Option<String> {
     let panel_unit = format!("{VPS_APP_PREFIX}{name}.service");
     if PathBuf::from(format!("/etc/systemd/system/{panel_unit}")).is_file() {
@@ -2974,8 +2482,6 @@ async fn restart_unit_for(state: &AppState, name: &str) -> Option<String> {
             .ok()
             .map(|_| panel_unit);
     }
-    // External app: `<name>.service`. external_service_status returns empty
-    // strings when the unit doesn't exist (LoadState=not-found).
     let (active, _) = external_service_status(name).await;
     if active.is_empty() {
         return None;
@@ -3030,13 +2536,6 @@ fn validate_env_keys(env: &[EnvKv]) -> AgentResult<()> {
     Ok(())
 }
 
-/// An app's env file has two readers. `docker run --env-file` takes every
-/// line literally. systemd (a Node app's EnvironmentFile) drops backslashes,
-/// strips a leading quote and joins lines after a trailing backslash: written
-/// the literal way, a JSON value lost the `\` of its `\n`s, a newline became
-/// the letter `n`, and a value starting with `'` swallowed the variables after
-/// it. So a Node app's file is written quoted for systemd and read back the
-/// way systemd reads it, and the app gets exactly the value it was given.
 fn render_app_env(env: &[EnvKv], docker: bool) -> String {
     if docker {
         render_env_file(env)
@@ -3053,18 +2552,10 @@ fn parse_app_env(body: &str, docker: bool) -> Vec<EnvKv> {
     }
 }
 
-/// An env file written for systemd, as the file `docker run --env-file`
-/// reads the same values from. Which of the two an app is, is only known
-/// from its first deploy on: variables saved before it (patch_env) are
-/// written for systemd, and a first Docker deploy that kept that file gave
-/// the container every quoted value with its quotes and backslashes.
 fn unit_env_to_docker(body: &str) -> String {
     render_env_file(&parse_unit_env_file(body))
 }
 
-/// One value as systemd's EnvironmentFile parser takes it: as is when nothing
-/// in it is special there, else in double quotes, where only `"`, `\`, `$`
-/// and a backtick need a backslash and a newline is kept.
 fn systemd_env_quote(value: &str) -> String {
     let plain = !value.contains(['\\', '\n'])
         && !value.starts_with(['\'', '"', ' ', '\t'])
@@ -3092,9 +2583,6 @@ fn render_unit_env_file(env: &[EnvKv]) -> String {
     out
 }
 
-/// The variables systemd gets from an EnvironmentFile, in file order: its
-/// parser's rules (systemd.exec(5), env-file.c), so a file written before
-/// render_unit_env_file existed reads as what its app has been running with.
 pub(crate) fn parse_unit_env_file(body: &str) -> Vec<EnvKv> {
     #[derive(Clone, Copy, PartialEq)]
     enum S {
@@ -3124,7 +2612,6 @@ pub(crate) fn parse_unit_env_file(body: &str) -> Vec<EnvKv> {
     let mut state = S::PreKey;
     let mut key = String::new();
     let mut value = String::new();
-    // Where the unquoted value's trailing whitespace starts: it is dropped.
     let mut trailing: Option<usize> = None;
     for c in body.chars() {
         let newline = c == '\n' || c == '\r';
@@ -3237,10 +2724,6 @@ pub(crate) fn parse_unit_env_file(body: &str) -> Vec<EnvKv> {
     out
 }
 
-/// KEY=VALUE pairs of a Docker app's env file written by `render_env_file`,
-/// in file order. Values come back as stored (newlines stay escaped), so
-/// rendering them again is lossless. Comments, blank and malformed lines are
-/// skipped.
 pub(crate) fn parse_env_file(body: &str) -> Vec<EnvKv> {
     body.lines()
         .filter_map(|line| {
@@ -3257,10 +2740,6 @@ pub(crate) fn parse_env_file(body: &str) -> Vec<EnvKv> {
         .collect()
 }
 
-/// The app's EnvironmentFile as (key, value) pairs for a build, so variables
-/// read at build time (`NEXT_PUBLIC_*`, anything next.config reads) reach it
-/// with the values the running app gets. Empty when the file does not exist
-/// yet.
 async fn build_env_for(name: &str) -> Vec<(String, String)> {
     tokio::fs::read_to_string(format!("/etc/vps-panel/apps/{name}.env"))
         .await
@@ -3273,7 +2752,6 @@ async fn build_env_for(name: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// ExecStart of an existing unit file, for a re-deploy that did not send one.
 async fn existing_exec_start(unit_path: &std::path::Path) -> Option<String> {
     let body = tokio::fs::read_to_string(unit_path).await.ok()?;
     body.lines()
@@ -3291,10 +2769,6 @@ fn render_env_file(env: &[EnvKv]) -> String {
     out
 }
 
-/// The port answers, and not because this app's own unit holds it (a
-/// re-deploy of a running app is not a conflict). Its unit counts only when
-/// it runs on that very port: a running app redeployed onto a port another
-/// program holds used to pass, and the restart onto it took the app down.
 pub(crate) async fn port_held_by_other(port: u16, own_unit: &str) -> bool {
     if !port_in_use(port).await {
         return false;
@@ -3305,8 +2779,6 @@ pub(crate) async fn port_held_by_other(port: u16, own_unit: &str) -> bool {
     !(unit_port(&body) == Some(port) && unit_prop(own_unit, "ActiveState").await == "active")
 }
 
-/// The port an app's unit runs it on: `Environment=PORT=` (a Node app) or
-/// the `-p 127.0.0.1:<port>:` publish (a Docker app).
 fn unit_port(unit_body: &str) -> Option<u16> {
     const PUBLISH: &str = "-p 127.0.0.1:";
     for line in unit_body.lines().map(str::trim) {
@@ -3341,7 +2813,6 @@ async fn dns_resolves_locally(host: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// The Repository URL saved on the app page, if any.
 pub(crate) fn stored_repo_url(state: &AppState, name: &str) -> Option<String> {
     state
         .panel_db
@@ -3377,8 +2848,6 @@ async fn normalize_checkout_owner(cfg: &crate::config::Config, dir: &str) {
     }
 }
 
-/// Where the app's code comes from: the Repository URL saved on the app page,
-/// else what an older checkout recorded (legacy_fetch_url).
 async fn fetch_url(state: &AppState, name: &str, owner: Option<&app_git::Owner>, dir: &str) -> Option<String> {
     match stored_repo_url(state, name) {
         Some(u) => Some(u),
@@ -3386,9 +2855,6 @@ async fn fetch_url(state: &AppState, name: &str, owner: Option<&app_git::Owner>,
     }
 }
 
-/// For apps with no Repository URL saved: the URL the mirror was made from,
-/// or the checkout's own origin if it is still a remote URL. Either way it
-/// must pass is_safe_git_url, since root fetches it.
 async fn legacy_fetch_url(name: &str, owner: Option<&app_git::Owner>, dir: &str) -> Option<String> {
     if let Some(u) = app_git::mirror_url(name).await {
         return Some(u);
@@ -3429,7 +2895,6 @@ pub(crate) async fn lookup_app(state: &AppState, name: &str) -> Option<(String, 
         return from_db;
     }
 
-    // Fallback: scan disk if the panel.db row is missing (manual cleanup, panel out of sync).
     let unit_path = std::path::PathBuf::from(format!(
         "/etc/systemd/system/{VPS_APP_PREFIX}{name}.service"
     ));
@@ -3509,31 +2974,24 @@ ExecStart=/usr/bin/npm start
         ];
         let body = render_unit_env_file(&env);
         assert_eq!(parse_unit_env_file(&body), env);
-        // Nothing special in it: written as before.
         assert!(body.starts_with("PLAIN=postgres://u:p@127.0.0.1:5432/db?sslmode=disable\nEMPTY=\n"));
         assert!(body.contains("INNER=it's fine\n"));
         assert!(body.contains("BACKSLASH=\"C:\\\\data\\\\new\"\n"));
-        // CRLF pasted from a browser.
         assert_eq!(render_unit_env_file(&[kv("A", "x\r\ny")]), "A=\"x\ny\"\n");
     }
 
     #[test]
     fn an_older_env_file_reads_the_way_systemd_reads_it() {
-        // What render_env_file wrote for a Node app, and what systemd made
-        // of each line.
         let body = "# comment\nA=\"x y\"\nB=it's\nC=a\\nb\nD=  padded \n\nE='single' \nBAD KEY=1\nF=\\\"q\n";
         assert_eq!(
             parse_unit_env_file(body),
             vec![kv("A", "x y"), kv("B", "it's"), kv("C", "anb"), kv("D", "padded"), kv("E", "single"), kv("F", "\"q")]
         );
-        // A value starting with a quote ran on into the next lines.
         assert_eq!(parse_unit_env_file("A='oops\nB=2\n"), vec![kv("A", "oops\nB=2\n")]);
-        // A Docker app's file is still every line as it is.
         assert_eq!(parse_app_env("A=\"x y\"\nC=a\\nb\n", true), vec![kv("A", "\"x y\""), kv("C", "a\\nb")]);
         assert_eq!(render_app_env(&[kv("A", "\"x\"\ny")], true), "A=\"x\"\\ny\n");
     }
 
-    /// A TaskTracker on a throwaway panel.db.
     fn tracker() -> (tempfile::TempDir, crate::ipc::tasks::TaskTracker) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::PanelDb::open(&dir.path().join("panel.db")).unwrap();
@@ -3560,27 +3018,21 @@ ExecStart=/usr/bin/npm start
         std::fs::write(&module, "good").unwrap();
         let source_dir = src.to_str().unwrap();
 
-        // An update saves the build, npm ci empties node_modules, and the
-        // agent is restarted: nothing discards or restores the snapshot.
         let interrupted = ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await;
         assert_eq!(interrupted.names, ["node_modules"]);
         std::fs::remove_dir_all(src.join("node_modules")).unwrap();
         std::fs::create_dir_all(src.join("node_modules/half")).unwrap();
         drop(interrupted);
 
-        // The next run puts the saved build back before it saves again.
         let next = ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await;
         assert_eq!(std::fs::read_to_string(&module).unwrap(), "good");
         assert!(!src.join("node_modules/half").exists());
         assert_eq!(next.names, ["node_modules"]);
-        // And a build that fails after it still has that build to go back to.
         std::fs::remove_dir_all(src.join("node_modules")).unwrap();
         assert!(next.restore(&task).await);
         assert_eq!(std::fs::read_to_string(&module).unwrap(), "good");
         assert!(!snaps.exists());
 
-        // A snapshot the agent was stopped in the middle of saving is partial
-        // and the live build is whole: it is not put back.
         std::fs::create_dir_all(snaps.join("node_modules")).unwrap();
         let again = ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await;
         assert_eq!(std::fs::read_to_string(&module).unwrap(), "good");
@@ -3588,7 +3040,6 @@ ExecStart=/usr/bin/npm start
         task.finish(true);
     }
 
-    /// A tree with an installed and built app in it.
     #[cfg(unix)]
     fn built_app(src: &std::path::Path, build: &str) {
         for (file, body) in [
@@ -3617,11 +3068,8 @@ ExecStart=/usr/bin/npm start
         let module = src.join("node_modules/pkg/index.js");
         let page = src.join(".next/server/app.js");
 
-        // No leftover snapshot, nothing to do.
         assert!(ArtifactSnapshot::left_by_interrupted_run(snaps.clone(), source_dir).await.is_none());
 
-        // An update saves the build, `npm ci` deletes node_modules and has
-        // unpacked half of the new one when the agent stops.
         drop(ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await);
         assert_eq!(snapshot_source_dir(&snaps).await.as_deref(), Some(source_dir));
         std::fs::remove_dir_all(src.join("node_modules")).unwrap();
@@ -3634,22 +3082,16 @@ ExecStart=/usr/bin/npm start
         assert_eq!(std::fs::read_to_string(&page).unwrap(), "good");
         assert!(!snaps.exists());
 
-        // Stopped during `next build`: the output directory was emptied and
-        // has no BUILD_ID yet. The install before it had finished.
         drop(ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await);
         std::fs::remove_dir_all(src.join(".next")).unwrap();
         std::fs::create_dir_all(src.join(".next/cache")).unwrap();
-        // Replaced, not rewritten: the snapshot is hard links to the old files.
         std::fs::remove_file(&module).unwrap();
         std::fs::write(&module, "new").unwrap();
         let left = ArtifactSnapshot::left_by_interrupted_run(snaps.clone(), source_dir).await.unwrap();
         assert!(left.restore(&task).await);
-        // Both go back: the old build output belongs to the old node_modules.
         assert_eq!(std::fs::read_to_string(&page).unwrap(), "good");
         assert_eq!(std::fs::read_to_string(&module).unwrap(), "good");
 
-        // Stopped after the build had finished (the new version was being
-        // started): the new build is whole and stays.
         drop(ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await);
         std::fs::remove_dir_all(src.join("node_modules")).unwrap();
         std::fs::remove_dir_all(src.join(".next")).unwrap();
@@ -3658,8 +3100,6 @@ ExecStart=/usr/bin/npm start
         assert_eq!(std::fs::read_to_string(&page).unwrap(), "newer");
         assert!(snaps.join("node_modules").is_dir(), "the snapshot waits for the next build");
 
-        // A snapshot from before the marker named its tree is left to the
-        // next Install, Build or Update, and so is one still being saved.
         std::fs::remove_dir_all(src.join("node_modules")).unwrap();
         std::fs::write(snaps.join(SNAPSHOT_COMPLETE), "").unwrap();
         assert_eq!(snapshot_source_dir(&snaps).await, None);
@@ -3670,7 +3110,6 @@ ExecStart=/usr/bin/npm start
 
     #[test]
     fn an_env_file_saved_before_a_first_docker_deploy_is_rewritten_for_docker() {
-        // What patch_env writes while the app is not known to be a Docker app.
         let env = vec![
             kv("PLAIN", "postgres://u:p@127.0.0.1:5432/db"),
             kv("JSON", r#"{"key":"a\nb","id":"x"}"#),
@@ -3681,15 +3120,12 @@ ExecStart=/usr/bin/npm start
         ];
         let for_systemd = render_app_env(&env, false);
         assert!(for_systemd.contains(r#"JSON="{\"key\":\"a\\nb\",\"id\":\"x\"}""#), "{for_systemd}");
-        // docker reads every line as it is: the quoting would reach the container.
         assert_ne!(parse_app_env(&for_systemd, true), env);
         let for_docker = unit_env_to_docker(&for_systemd);
         assert_eq!(parse_app_env(&for_docker, true), env);
         assert_eq!(for_docker, render_app_env(&env, true));
-        // A file with nothing systemd-specific in it is the same in both.
         let plain = "A=1\nB=two words\n";
         assert_eq!(unit_env_to_docker(plain), plain);
-        // A real newline is stored escaped, as a Docker app's values are.
         assert_eq!(unit_env_to_docker("K=\"line one\nline two\"\n"), "K=line one\\nline two\n");
     }
 

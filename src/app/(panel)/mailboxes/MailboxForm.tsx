@@ -24,8 +24,6 @@ export default function MailboxForm({
   domains: string[];
   diskFreeBytes: number | null;
 }) {
-  // A refused mailbox keeps every field. A created one clears the password
-  // and quota; the username and the domain picker keep their values.
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
   const [localpart, setLocalpart] = useState("");
   const [domain, setDomain] = useState(domains[0] ?? "");
@@ -40,10 +38,6 @@ export default function MailboxForm({
 
   return (
     <form ref={formRef} action={formAction}>
-      {/* Username gets its own row so the domain <select>'s open dropdown
-          can lay out naturally without bleeding into a sibling cell. The
-          inner flex uses `min-width: 0` + `flex: 1` on the children so the
-          longest domain name doesn't push the layout wider than the row. */}
       <label className={styles.field} style={{ marginBottom: 12 }}>
         Username
         <div

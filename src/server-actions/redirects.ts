@@ -56,11 +56,6 @@ function duplicateMessage(domain: string, f: Fields): string {
   return `${domain} already has ${how} redirect for ${f.source_path}.`;
 }
 
-/**
- * Every mutation is "write the row, then push the domain's whole rule set to
- * the agent". If the agent refuses (bad rule, no vhost, nginx -t failed) the
- * row is rolled back so the page never shows a rule nginx isn't serving.
- */
 export async function createRedirectAction(
   _prev: RedirectActionResult | null,
   fd: FormData,
@@ -148,8 +143,6 @@ export async function updateRedirectAction(
   return { ok: true };
 }
 
-// Returns the agent's refusal for the delete dialog: thrown, its message is
-// replaced by Next in a production build.
 export async function deleteRedirectAction(id: number): Promise<RedirectActionResult> {
   const s = await requireAdmin();
   const row = getRedirect(id);
@@ -162,9 +155,6 @@ export async function deleteRedirectAction(id: number): Promise<RedirectActionRe
   try {
     await syncDomainRedirects(row.domain);
   } catch (e) {
-    // 409 = the domain has no panel-managed vhost any more (site or app was
-    // removed). Nothing on disk is serving the rule, so dropping the row is
-    // the right outcome - keep going instead of resurrecting a dead rule.
     if (!(e instanceof AgentError && e.status === 409)) {
       db()
         .prepare(

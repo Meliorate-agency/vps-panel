@@ -35,7 +35,6 @@ export async function triggerUpdateAction(): Promise<TriggerResult> {
     });
     return { ok: true, taskId: accepted.task_id };
   } catch (e) {
-    // e.g. "wait for the running tasks to finish before updating the panel: apps.update:x"
     const msg = agentErrorMessage(e).replace(/^conflict: /, "");
     writeAudit({
       actorId: s.userId,

@@ -16,10 +16,6 @@ import {
   type SubjectSearch,
 } from "@/lib/privacy";
 
-// Settings > Privacy. Every action returns its refusal instead of throwing
-// it: Next replaces a thrown message in a production build.
-
-/** How many rows of the panel's own tables the new retention deleted. */
 export type PrivacyPruned = { audit: number; logins: number; tasks: number };
 
 export type PrivacySaveResult =
@@ -27,9 +23,7 @@ export type PrivacySaveResult =
   | {
       ok: false;
       error: string;
-      /** The setting is stored; only applying it on the server failed. */
       saved?: boolean;
-      /** Saving deletes data: the operator has to confirm first. */
       needsConfirm?: boolean;
     };
 
@@ -40,7 +34,6 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** The settings are stored; the agent then brings the system to them. */
 async function applyAfterSave(
   actorId: number,
   pruned?: PrivacyPruned | null,
@@ -56,7 +49,6 @@ async function applyAfterSave(
   return { ok: true, status: applied.status, pruned };
 }
 
-/** Website logs: visitor addresses full or masked, query strings kept or left out. */
 export async function savePrivacyLogsAction(logIp: string, logQuery: string): Promise<PrivacySaveResult> {
   const s = await requireAdmin();
   try {
@@ -69,12 +61,6 @@ export async function savePrivacyLogsAction(logIp: string, logQuery: string): Pr
   }
 }
 
-/**
- * "Keep logs for N days"; `days` empty = no limit. A value that deletes data
- * the current one keeps is only saved with `confirmed`, which the form sends
- * after the operator said yes. The panel's own tables are pruned right away,
- * not at the next daily run.
- */
 export async function savePrivacyRetentionAction(
   days: string,
   confirmed: boolean,
@@ -100,7 +86,6 @@ export async function savePrivacyRetentionAction(
   }
 }
 
-/** Outside lookups: the server locations on My Networks. Panel only, no agent. */
 export async function savePrivacyLookupsAction(serverGeo: string): Promise<PrivacyResult> {
   const s = await requireAdmin();
   try {
@@ -114,18 +99,12 @@ export async function savePrivacyLookupsAction(serverGeo: string): Promise<Priva
   }
 }
 
-/** What holds on the server now ("Check again"). */
 export async function privacyStatusAction(): Promise<PrivacyDataResult<PrivacyStatus>> {
   await requireAdmin();
   const status = await loadPrivacyStatus();
   return "error" in status ? { ok: false, error: status.error } : { ok: true, data: status };
 }
 
-/**
- * Personal data request: what the server and the panel hold about one email
- * address or IP address. The value comes in the action's POST body, never in
- * a URL, and the audit entry holds a hash of it.
- */
 export async function subjectSearchAction(kind: string, value: string): Promise<PrivacyDataResult<SubjectSearch>> {
   const s = await requireAdmin();
   try {
@@ -136,7 +115,6 @@ export async function subjectSearchAction(kind: string, value: string): Promise<
   }
 }
 
-/** Erases the subject from the listed sources; see lib/privacy.ts eraseSubject. */
 export async function subjectEraseAction(
   kind: string,
   value: string,

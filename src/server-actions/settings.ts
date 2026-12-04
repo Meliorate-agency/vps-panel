@@ -12,10 +12,6 @@ import { TAB_TITLE_KEY, tabTitleValue } from "@/lib/tabTitle";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
 
-// The settings the forms save through setSettingAction. Every other key has
-// an action of its own that checks the value (the panel access list, the
-// timezone, the upload limit, the MCP token, ...): taken here, it was written
-// without those checks.
 const PLAIN_SETTING_KEYS = ["dns.ns_pair", "panel.ip_allowlist", "panel.session_ttl_minutes"];
 
 export async function setSettingAction(key: string, value: string): Promise<ActionResult> {
@@ -23,18 +19,12 @@ export async function setSettingAction(key: string, value: string): Promise<Acti
   if (!PLAIN_SETTING_KEYS.includes(key) || typeof value !== "string") {
     return { ok: false, error: "This setting cannot be changed here." };
   }
-  // Two nameservers or none: the agent ignores anything else and quietly
-  // falls back to the per-zone defaults.
   if (key === "dns.ns_pair") {
     const [ns1 = "", ns2 = "", ...rest] = value.split(",");
     const pair = rest.length > 0 ? { error: "Two nameservers at most." } : nsPairValue(ns1, ns2);
     if ("error" in pair) return { ok: false, error: pair.error };
     value = pair.value;
   }
-  // The agent splits this list on commas and writes each entry into
-  // fail2ban's ignoreip as it is (firewall.rs sync_operator_ignoreip), so
-  // every entry has to be an IP address or a CIDR range. The form checks
-  // that too, but the action can be called without the form.
   if (key === "panel.ip_allowlist") {
     const entries = value
       .split(",")
@@ -59,11 +49,6 @@ export async function setSettingAction(key: string, value: string): Promise<Acti
 
   revalidatePath("/settings");
 
-  // Mirror the trusted IPs into fail2ban's dovecot ignoreip so a
-  // misconfigured mail client can't get the office banned. The agent reads
-  // the setting back from panel.db itself; we just signal that it changed.
-  // The value stays saved either way, but a failed sync is reported instead
-  // of showing "Saved." while fail2ban still bans those IPs.
   if (key === "panel.ip_allowlist") {
     try {
       await agent.firewall.syncOperatorIgnoreip();
@@ -83,9 +68,6 @@ export async function setSettingAction(key: string, value: string): Promise<Acti
   return { ok: true };
 }
 
-// Dedicated action for `panel.timezone` because we want IANA-TZ validation
-// (a bad value would crash every page that formats a time). Same backing
-// store as setSettingAction, just with a sanity check up front.
 export async function setPanelTimezoneAction(
   _prev: ActionResult | null,
   fd: FormData,
@@ -96,7 +78,6 @@ export async function setPanelTimezoneAction(
     return { ok: false, error: "timezone is required" };
   }
   try {
-    // Throws RangeError if the runtime doesn't recognize the IANA name.
     new Intl.DateTimeFormat("en", { timeZone: tz });
   } catch {
     return {
@@ -117,14 +98,10 @@ export async function setPanelTimezoneAction(
     result: "ok",
     message: tz,
   });
-  // Topbar and audit page both read this on render; revalidate broadly so
-  // the new tz lights up everywhere without a hard refresh.
   revalidatePath("/", "layout");
   return { ok: true };
 }
 
-// Dedicated action for the upload limit: a whole number of MB that the agent
-// and nginx behind the upload route can take (see lib/uploadLimit.ts).
 export async function setUploadLimitAction(next: string): Promise<ActionResult> {
   const s = await requireAdmin();
   const mb = Number(String(next).trim());
@@ -148,8 +125,6 @@ export async function setUploadLimitAction(next: string): Promise<ActionResult> 
   return { ok: true };
 }
 
-// Settings > Appearance: the panel's name in browser tabs (lib/tabTitle.ts).
-// Empty puts the default back.
 export async function setTabTitleAction(name: string): Promise<ActionResult> {
   const s = await requireAdmin();
   const r = tabTitleValue(String(name));
@@ -167,7 +142,6 @@ export async function setTabTitleAction(name: string): Promise<ActionResult> {
     result: "ok",
     message: r.value || "(default)",
   });
-  // Every page's <title> comes from the root layout.
   revalidatePath("/", "layout");
   return { ok: true };
 }

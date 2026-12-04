@@ -8,20 +8,6 @@ import { agentErrorMessage } from "@/lib/redirects";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
 
-/**
- * Defense-in-depth check that `name` is a real Linux account before we ask
- * the agent to write SSH-key files for it. The agent is the actual security
- * boundary (it resolves the home dir via getpwnam and rejects unknown users),
- * but validating here gives the operator an immediate, clear error instead of
- * a raw "agent 400: no such user" — and stops a tampered form POST (the user
- * field is a dropdown, but dropdowns are trivially editable) from reaching the
- * socket with a bogus name.
- *
- * If the user list can't be fetched (agent/socket down), we fall through to
- * `true` rather than hard-blocking: the same outage would fail the subsequent
- * write anyway, and we'd rather surface that real error than a misleading
- * "no such user". This is a convenience gate, not the trust boundary.
- */
 async function isKnownSystemUser(name: string): Promise<boolean> {
   if (!name) return false;
   try {
@@ -39,9 +25,6 @@ const ROOT_LOGIN_MODES: readonly SshRootLogin[] = [
   "no",
 ];
 
-/** The SSH server form's result. `needsForce`: the agent refused a change
- *  that would leave no way to log in (password login off while nobody has a
- *  key); the operator may confirm and send it again with force. */
 export type SshConfigResult =
   | { ok: true }
   | { ok: false; error: string; needsForce?: boolean };
@@ -53,9 +36,6 @@ export async function setSshServerConfigAction(
   const s = await requireAdmin();
   const str = (k: string) => String(fd.get(k) ?? "").trim();
 
-  // Only fields that differ from the live values (the form's current_*
-  // inputs) are sent. The form used to send everything, so saving a new port
-  // also rewrote the root-login mode it had displayed wrongly.
   const body: {
     port?: number;
     idle_timeout_minutes?: number;
@@ -78,7 +58,6 @@ export async function setSshServerConfigAction(
     }
     body.idle_timeout_minutes = m;
   }
-  // An unchecked checkbox is not submitted at all, so "off" is its absence.
   const passwordAuth = fd.get("password_auth") === "on";
   if (passwordAuth !== (str("current_password_auth") === "1")) {
     body.password_auth = passwordAuth;
@@ -94,8 +73,6 @@ export async function setSshServerConfigAction(
     return { ok: false, error: "Nothing changed." };
   }
 
-  // Only the form's confirmation button sends this, after the agent refused
-  // the same change.
   const forced = fd.get("force") === "1";
   try {
     await agent.ssh.setConfig(forced ? { ...body, force: true } : body);
@@ -112,9 +89,6 @@ export async function setSshServerConfigAction(
     return { ok: true };
   } catch (e: unknown) {
     const msg = agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
-    // Refused because nobody could log in afterwards: nothing changed, the
-    // operator decides. A 409 for a port another service holds is not
-    // something force can fix, so it stays a plain error.
     if (
       e instanceof AgentError &&
       e.status === 409 &&
@@ -159,8 +133,6 @@ export async function addSshKeyAction(
   }
 }
 
-// Returns the agent's refusal: thrown, its message is replaced by Next in a
-// production build and the delete dialog showed a generic text.
 export async function removeSshKeyAction(
   user: string,
   fp: string,
@@ -212,9 +184,6 @@ export async function fetchSshPublicKeyAction(
   }
 }
 
-// Private-key reads are audit-logged as a sensitive action — the operator
-// is exporting key material via the panel, which is the closest thing the
-// system has to a "credential reveal" event.
 export async function fetchSshPrivateKeyAction(
   user: string,
   name: string,
@@ -313,7 +282,6 @@ async function saveSshFile(
       result: "ok",
       message: `${content.length} bytes`,
     });
-    // The key table on the page is read from these files.
     revalidatePath("/ssh-keys");
     return { ok: true };
   } catch (e) {
@@ -377,11 +345,6 @@ export type GenerateKeypairResult =
   | { ok: true; publicKey: string; privateKeyPath: string; publicKeyPath: string }
   | { ok: false; error: string };
 
-// Generate an ed25519 keypair on the server, append the .pub to
-// authorized_keys (so the same keypair also works for inbound SSH), and
-// register a Host alias in ~/.ssh/config pointing at github.com. Typical
-// use case: lets the panel itself git-clone from a private GitHub repo
-// without the operator hand-rolling ssh-keygen.
 export async function generateSshKeypairAction(
   _prev: GenerateKeypairResult | null,
   fd: FormData,

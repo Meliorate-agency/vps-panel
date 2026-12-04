@@ -18,10 +18,6 @@ pub fn is_safe_subdomain(s: &str) -> bool {
     re.is_match(s)
 }
 
-/// A folder a static site may serve from. The agent creates it and runs
-/// `chown -R www-data:www-data` on it, so it must be a folder of its own
-/// under /var/www or /srv/drive: any absolute path was accepted, and a folder
-/// site on `/etc` or `/` would have handed the system to www-data.
 pub fn is_safe_folder_path(p: &str) -> bool {
     if p.is_empty() || p.len() > 256 {
         return false;
@@ -33,7 +29,6 @@ pub fn is_safe_folder_path(p: &str) -> bool {
     if rest.is_empty() || rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
         return false;
     }
-    // The ACME webroot lives under /var/www too; a site must not take it.
     if p.trim_end_matches('/') == crate::nginx_template::ACME_WEBROOT
         || p.starts_with(&format!("{}/", crate::nginx_template::ACME_WEBROOT))
     {

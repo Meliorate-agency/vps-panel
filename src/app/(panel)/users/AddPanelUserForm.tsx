@@ -6,13 +6,6 @@ import { useFormActionState } from "@/lib/useFormActionState";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * Inline form for creating a new panel-login user. Mirrors RootPasswordForm
- * styling — email + password + confirm + role select + reveal toggle.
- * On success, the form resets so the operator can immediately enroll
- * another account without shoulder-surf risk from a lingering password
- * value in the field.
- */
 export default function AddPanelUserForm({
   action,
 }: {

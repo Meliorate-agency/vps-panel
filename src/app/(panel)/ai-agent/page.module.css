@@ -1,7 +1,3 @@
-/* /ai-agent — MCP preview UI. Reuses the panel's common page.module.css
- * for buttons / inputs / .section / .code; this file only adds the bits
- * specific to the connection-info card and the per-page tool tree. */
-
 .statusRow {
   display: flex;
   align-items: center;
@@ -87,8 +83,6 @@
   color: var(--text);
   margin: 14px 0 0 0;
 }
-
-/* ─── Tool catalog ─────────────────────────────────────────────────── */
 
 .toolsSummary {
   color: var(--text-dim);

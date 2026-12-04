@@ -7,8 +7,6 @@ export type FolderSizesResult =
   | { ok: true; sizes: FolderSizes }
   | { ok: false; error: string };
 
-/** Folder sizes on / for the dashboard. A forced re-measure reads the whole
- *  disk, so only an admin may ask for one. */
 export async function folderSizesAction(refresh: boolean): Promise<FolderSizesResult> {
   if (refresh) await requireAdmin();
   else await requireSession();

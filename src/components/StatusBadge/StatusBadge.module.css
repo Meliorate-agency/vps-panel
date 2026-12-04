@@ -33,8 +33,6 @@
   border-color: rgba(var(--text-dim-rgb), 0.25);
 }
 
-/* Light-blue tone for in-flight states (e.g. task RUNNING). Distinguishes
-   "work in progress" from "finished successfully" (green ok). */
 .info {
   color: #7cc4ff;
   background: rgba(124, 196, 255, 0.12);

@@ -40,8 +40,6 @@
   outline-offset: 1px;
 }
 
-/* Portaled to <body>; left/top are the icon's centre and top (or bottom,
-   with .below) in viewport coordinates. */
 .tooltip {
   position: fixed;
   transform: translate(-50%, calc(-100% - 8px));
@@ -69,8 +67,6 @@
   transform: translate(-50%, 8px);
 }
 
-/* The arrow points at the icon even when the bubble was pushed in from the
-   viewport edge (--arrow-dx). */
 .tooltip::after {
   content: "";
   position: absolute;

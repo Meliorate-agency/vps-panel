@@ -27,15 +27,6 @@ import { membersExcept, pushRoster } from "@/lib/networks/sync";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/**
- * POST /api/peer/join - a server joins a network this server owns, with a
- * one-time join code. The request is signed with the joining server's key;
- * before adding it, this server fetches /api/peer/identity at the address
- * it gave and checks that it answers with the same key. The answer is the
- * new member list, signed with the owner key the joiner pinned from the
- * code. A member moving to a new address comes through here too, without a
- * code.
- */
 export async function POST(req: NextRequest) {
   const ip = clientIp(req);
   if (overLimit("join", ip, 20, 10 * 60_000)) {
@@ -50,8 +41,6 @@ export async function POST(req: NextRequest) {
     noteFailure(ip);
     return peerError(404, "this server does not own that network");
   }
-  // A member already in the network needs no code: it is moving to a new
-  // address (its panel's host name changed), checked like a join below.
   const existing = getMember(net.id, key);
   if (!existing) {
     if (typeof body.invite !== "string" || typeof body.secret !== "string") {
@@ -84,7 +73,6 @@ export async function POST(req: NextRequest) {
     return peerError(400, `the network's owner could not reach ${url}: ${e instanceof Error ? e.message : e}`);
   }
 
-  // Checked again after the wait above: a member removed meanwhile stays out.
   if (existing) {
     if (!readdressMember(net.id, { key, name, url })) {
       return peerError(403, "this server is no longer in that network");

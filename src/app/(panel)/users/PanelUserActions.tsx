@@ -12,23 +12,13 @@ type Props = {
   userId: number;
   email: string;
   role: string;
-  /** Bound to a specific userId on the page side. */
   resetAction: (
     prev: Result | null,
     fd: FormData,
   ) => Promise<Result>;
-  /** Bound to a specific userId on the page side. */
   deleteAction: () => Promise<Result>;
 };
 
-/**
- * Renders the "Reset password" + "Delete" buttons for one panel-user row.
- * Each button opens its own ConfirmDialog modal — the reset dialog embeds a
- * fresh password form so admins can set the new value without leaving the
- * page; the delete dialog uses the existing danger tone with a typed-
- * confirm-style explanation but a single click to confirm (consistent with
- * the rest of the panel's delete UX).
- */
 export default function PanelUserActions({
   userId,
   email,
@@ -38,23 +28,17 @@ export default function PanelUserActions({
 }: Props) {
   const router = useRouter();
 
-  // ─── Reset password dialog ─────────────────────────────────────────
   const [resetOpen, setResetOpen] = useState(false);
   const [revealed, setRevealed] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const [resetState, resetFormAction, resetPending, keepRef] = useFormActionState<
     Result | null
   >(resetAction, null, formRef);
-  // The result the dialog was opened with. useActionState keeps the last
-  // result, so without this a second Reset password (this user or, after a
-  // row above was deleted, the next one) opened on the old "Password reset."
-  // and closed itself before anything could be typed.
   const [openedWith, setOpenedWith] = useState<Result | null>(null);
   const result = resetState !== openedWith ? resetState : null;
 
   useEffect(() => {
     if (result?.ok === true && resetOpen) {
-      // Auto-close after a beat so the operator sees the success notice.
       const t = setTimeout(() => {
         setResetOpen(false);
         setRevealed(false);
@@ -64,7 +48,6 @@ export default function PanelUserActions({
     }
   }, [result, resetOpen]);
 
-  // ─── Delete dialog ─────────────────────────────────────────────────
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deletePending, startDelete] = useTransition();
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -78,8 +61,6 @@ export default function PanelUserActions({
           setDeleteError(res.error);
           return;
         }
-        // Server action calls revalidatePath; tell the router to swap in the
-        // fresh server-rendered tree so the row disappears immediately.
         router.refresh();
         setDeleteOpen(false);
       } catch (e: unknown) {
@@ -117,7 +98,6 @@ export default function PanelUserActions({
         </button>
       </div>
 
-      {/* Reset password dialog */}
       <ConfirmDialog
         open={resetOpen}
         title={`Reset password for ${email}`}
@@ -211,7 +191,6 @@ export default function PanelUserActions({
         </form>
       </ConfirmDialog>
 
-      {/* Delete dialog */}
       <ConfirmDialog
         open={deleteOpen}
         title={`Delete ${email}?`}

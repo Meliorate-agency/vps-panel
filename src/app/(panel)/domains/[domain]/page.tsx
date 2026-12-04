@@ -59,8 +59,6 @@ export default async function DomainDetailPage({
 }: {
   params: Promise<{ domain: string }>;
 }) {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const { domain } = await params;
 
@@ -72,8 +70,6 @@ export default async function DomainDetailPage({
     )
     .get(domain) as SiteRow | undefined;
 
-  // A port slot bound to an app is edited from the app's page: changing the
-  // port or removing routing here would desync the unit's PORT.
   const boundApp =
     (
       db().prepare(`SELECT name FROM apps WHERE subdomain = ?`).get(domain) as
@@ -85,8 +81,6 @@ export default async function DomainDetailPage({
     .prepare(`SELECT name, dnssec FROM domains WHERE name = ?`)
     .get(domain) as DomainRow | undefined;
 
-  // Count of sub-sites under this zone (e.g. app.<zone>, blog.<zone>) so the
-  // cascade-delete dialog can warn about them. The apex itself is excluded.
   const subSiteCount = (
     db()
       .prepare(
@@ -121,17 +115,11 @@ export default async function DomainDetailPage({
     }
     return null;
   })();
-  // The routing form below creates a zone only for a name that has none
-  // and no managed parent: only then does it offer the IPv6 choice.
   const ipv6Status =
     !site && !zoneExistsInPdns && !parentManagedZone
       ? await agent.ipv6.status().catch(() => null)
       : null;
 
-  // Reconcile SSL status: the agent issues certs in a background task and
-  // never writes back to panel.db, so we self-heal here. If a cert is on
-  // disk but the row still shows pending, mark it issued for this and
-  // future renders.
   if (
     site &&
     site.ssl_requested === 1 &&
@@ -182,7 +170,6 @@ export default async function DomainDetailPage({
         )}
       </div>
 
-      {/* Keyed by domain: another domain's page starts with its own state. */}
       {dnsZone && (
         <Ipv6Card
           key={domain}
@@ -238,20 +225,7 @@ export default async function DomainDetailPage({
                 zone={domain}
               />
             </div>
-            {/*
-              `layout="auto"` so Name sizes to its content (longest FQDN in
-              the zone). Type/Prio/TTL/Actions keep their explicit widths.
-              Content has NO width — browser gives it the remaining row
-              width. Long TXT values (DKIM, SPF) still need an explicit
-              max-width on the inner wrapper to force wrapping; otherwise
-              auto layout would let the column grow unbounded and push
-              everything else off the right side of the viewport.
 
-              `scrollX` adds mobile-only horizontal scroll inside the card
-              so the table doesn't push the whole page wider than the
-              viewport on phones. EditRecordRow portals its edit popover
-              to document.body to escape the wrap's clipping context.
-            */}
             <Table
               layout="auto"
               scrollX
@@ -279,10 +253,6 @@ export default async function DomainDetailPage({
                     className={styles.code}
                     style={{
                       display: "block",
-                      // Hard cap so a 1000-char DKIM TXT doesn't widen
-                      // its table column. Operators see the full value
-                      // wrapped inside the cell, with the raw string also
-                      // exposed via the `title` tooltip for quick copy.
                       maxWidth: "min(560px, 50vw)",
                       overflowWrap: "anywhere",
                       wordBreak: "break-all",
@@ -459,8 +429,6 @@ function renderSslStatus(site: SiteRow, status: SiteStatus | null) {
     );
   }
   if (site.ssl_requested === 1 && site.last_ssl_error === null) {
-    // Re-renders the page until the reconciler settles the row, as on the
-    // list: a plain badge stayed on "issuing..." until a manual reload.
     return <SslIssuingBadge label="SSL issuing..." />;
   }
   if (site.ssl_requested === 1 && site.last_ssl_error !== null) {

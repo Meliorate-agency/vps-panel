@@ -2,9 +2,6 @@ import "server-only";
 import { agent, type Ipv6NewDomains } from "@/lib/agent";
 import { optionalString, type Tool } from "../types";
 
-// Settings > DNS & SSL > IPv6 over MCP. One zone's switch is
-// domains.ipv6 / domains.set_ipv6 in tools/domains.ts.
-
 export const TOOLS: Tool[] = [
   {
     page: "Settings",
@@ -33,7 +30,6 @@ export const TOOLS: Tool[] = [
     call: async (args) => {
       const address = optionalString(args, "address");
       const newDomains = optionalString(args, "new_domains");
-      // The route does not enforce a schema's enum, so check it here.
       if (newDomains !== undefined && newDomains !== "on" && newDomains !== "off") {
         throw new Error("argument new_domains must be one of: on, off");
       }

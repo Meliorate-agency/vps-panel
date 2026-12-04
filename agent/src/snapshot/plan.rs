@@ -1,28 +1,13 @@
-//! What a server snapshot holds, as a fixed list of sections, and the walk
-//! over them that both the size estimate and the archive use.
-//!
-//! The list is code, not input: no request can add a path. The import
-//! decides separately what it puts back where; anything here that holds a
-//! per-install secret or this machine's identity is either left out
-//! (`.env`, the agent token, the restic key, SSH host keys, Tailscale's node
-//! state) or carried only for reference (the Postfix / Dovecot / PowerDNS
-//! configuration).
-
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Which direct children of a root are taken.
 #[derive(Clone, Debug)]
 pub enum ChildFilter {
     All,
-    /// Children with one of these names.
     Only(Vec<String>),
-    /// Every child but these.
     Except(Vec<String>),
-    /// Children whose name starts with one of these.
     Prefix(Vec<String>),
-    /// Children whose name contains this.
     Contains(String),
 }
 
@@ -61,15 +46,10 @@ pub struct Section {
     pub roots: Vec<Root>,
 }
 
-/// What is true of this server, gathered before planning (so planning
-/// itself touches nothing and can be tested).
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
-    /// Home folders of the accounts made on the /users page.
     pub home_dirs: Vec<PathBuf>,
-    /// `_data` folders of the Docker volumes, by volume name.
     pub docker_volumes: Vec<(String, PathBuf)>,
-    /// Redis keeps its dump here when it is installed.
     pub redis_dir: Option<PathBuf>,
 }
 
@@ -88,8 +68,6 @@ pub fn plan_sections(facts: &Facts, opts: &PlanOptions) -> Vec<Section> {
             id: "config",
             title: "Panel and service settings",
             roots: vec![
-                // Certificates, app env files, the ACME account. Never the
-                // per-install secrets: the importing panel keeps its own.
                 Root::with(
                     "/etc/vps-panel",
                     ChildFilter::Except(names(&[".env", "agent.token", "backup.key"])),
@@ -103,8 +81,6 @@ pub fn plan_sections(facts: &Facts, opts: &PlanOptions) -> Vec<Section> {
                         "vps-panel-access.conf",
                     ])),
                 ),
-                // The apps' units and their drop-ins, MariaDB's Docker
-                // bridge drop-in; not the provider's own units.
                 Root::with(
                     "/etc/systemd/system",
                     ChildFilter::Prefix(names(&["vps-app-", "mariadb.service.d"])),
@@ -123,7 +99,6 @@ pub fn plan_sections(facts: &Facts, opts: &PlanOptions) -> Vec<Section> {
                     "/etc/mysql/mariadb.conf.d",
                     ChildFilter::Only(names(&["99-vps-panel-docker.cnf"])),
                 ),
-                // Deploy keys, Host aliases, known_hosts, authorized_keys.
                 Root::all("/root/.ssh"),
             ],
         },
@@ -171,12 +146,9 @@ pub fn plan_sections(facts: &Facts, opts: &PlanOptions) -> Vec<Section> {
     sections
 }
 
-/// Left out wherever they are found: rebuildable caches, and the panel's
-/// own dumps, backups and snapshots (a snapshot inside a snapshot).
 #[derive(Clone, Debug)]
 pub struct Excludes {
     paths: Vec<PathBuf>,
-    /// Directories whose path ends with one of these (`.next/cache`).
     dir_suffixes: Vec<String>,
 }
 
@@ -216,23 +188,15 @@ impl Excludes {
     }
 }
 
-/// What the walk found at one path.
 pub enum Found<'a> {
     Dir(&'a Path, &'a std::fs::Metadata),
     File(&'a Path, &'a std::fs::Metadata),
     Symlink(&'a Path, &'a std::fs::Metadata),
-    /// A socket, fifo or device: never copied.
     Special(&'a Path),
-    /// A folder on another filesystem below the root: not descended into.
     OtherFilesystem(&'a Path),
-    /// Could not be read (the error says why).
     Unreadable(&'a Path, std::io::Error),
 }
 
-/// Walks one root depth first in name order, so a database file comes
-/// before its `-wal` / `-shm` siblings. The visitor returns false to stop.
-/// A root that does not exist is no error: not every server has every
-/// service.
 pub fn walk(root: &Root, excludes: &Excludes, visit: &mut dyn FnMut(Found) -> bool) {
     let Ok(meta) = std::fs::symlink_metadata(&root.path) else { return };
     if excludes.excluded(&root.path, meta.is_dir()) {
@@ -248,8 +212,6 @@ pub fn walk(root: &Root, excludes: &Excludes, visit: &mut dyn FnMut(Found) -> bo
     }
     let mut first_level = true;
     let mut stack: Vec<PathBuf> = vec![root.path.clone()];
-    // Directories are expanded in the order they were pushed; children are
-    // pushed in reverse name order so they pop in name order.
     let mut seen: HashSet<PathBuf> = HashSet::new();
     while let Some(dir) = stack.pop() {
         if !seen.insert(dir.clone()) {
@@ -274,7 +236,6 @@ pub fn walk(root: &Root, excludes: &Excludes, visit: &mut dyn FnMut(Found) -> bo
             }
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(m) => m,
-                // Gone between the listing and the look: nothing to copy.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     if !visit(Found::Unreadable(&path, e)) {
@@ -301,7 +262,6 @@ pub fn walk(root: &Root, excludes: &Excludes, visit: &mut dyn FnMut(Found) -> bo
                 return;
             }
         }
-        // Files of a folder first, then its subfolders in name order.
         for sub in subdirs.into_iter().rev() {
             stack.push(sub);
         }
@@ -319,7 +279,6 @@ fn visit_one(path: &Path, meta: &std::fs::Metadata, visit: &mut dyn FnMut(Found)
     }
 }
 
-/// Apparent size and file count of one section.
 pub fn estimate(section: &Section, excludes: &Excludes) -> (u64, u64) {
     let mut bytes = 0u64;
     let mut files = 0u64;
@@ -417,6 +376,6 @@ mod tests {
             &Section { id: "t", title: "t", roots: vec![r] },
             &Excludes::default(),
         );
-        assert_eq!(bytes, 2 + 2 + 1); // index.js, app.db, app.db-wal
+        assert_eq!(bytes, 2 + 2 + 1);
     }
 }

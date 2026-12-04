@@ -1,22 +1,3 @@
-//! Operator notifications configured on /notifications (panel.db table
-//! `notifications`): email through the local Postfix, JSON webhooks (with
-//! `text` / `content` fields, so Slack and Discord webhooks work as is) and
-//! Telegram messages from the operator's own bot.
-//!
-//! What is reported: failed tasks (`event_for_task`), tasks an agent restart
-//! cut short, and what `monitor_loop` finds every 5 minutes (failed units,
-//! required services stopped or disabled, full disks and inodes, mail stuck
-//! in the queue, the kernel's OOM killer), plus the background jobs that call
-//! in here (certificates close to expiry, the privacy settings, a panel
-//! update). The panel raises the My Networks events through /notifications/send.
-//!
-//! A condition is reported once when it starts and, for services, disks and
-//! the mail queue, once when it ends. What is reported is kept in
-//! `notify_state` (panel.db), so an agent restart (every panel update is one)
-//! does not report anything again. Delivery never holds up the caller: it
-//! runs in its own task, retries a channel that is briefly unreachable, and
-//! leaves its result on the channel's row for the Notifications page.
-
 use crate::db::PanelDb;
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
@@ -37,9 +18,6 @@ pub fn init(panel_host: &str) {
     let _ = HOST.set(panel_host.to_string());
 }
 
-/// The panel's .env. PANEL_HOST and COOKIE_SECURE are read from it for each
-/// message: the agent's own config is read once at start and names the old
-/// host after a hostname change until the agent restarts.
 const ENV_PATH: &str = "/etc/vps-panel/.env";
 
 fn env_value(env: &str, key: &str) -> Option<String> {
@@ -49,10 +27,6 @@ fn env_value(env: &str, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// The name messages give this server, and the address of the panel: the
-/// hostname from .env (an IP address before one is set), else the one the
-/// agent started with. https once the panel has its certificate
-/// (COOKIE_SECURE=1), http before that.
 fn host_and_base(env: &str, started_with: Option<&str>) -> (String, String) {
     let host = env_value(env, "PANEL_HOST")
         .map(|h| h.to_lowercase())
@@ -76,8 +50,6 @@ fn host() -> String {
     host_now().0
 }
 
-/// Every event that can be sent. src/lib/notificationEvents.ts offers the
-/// same ids on the Notifications page (a test below checks both lists).
 pub const EVENTS: &[&str] = &[
     "ssl.fail",
     "backup.fail",
@@ -94,7 +66,6 @@ pub const EVENTS: &[&str] = &[
     "network.peer_up",
 ];
 
-/// The /notifications event a failed task of this kind reports as.
 pub fn event_for_task(kind: &str) -> &'static str {
     if kind.starts_with("ssl.") || kind.starts_with("sites.ssl") || kind.starts_with("mail.ssl") {
         "ssl.fail"
@@ -107,7 +78,6 @@ pub fn event_for_task(kind: &str) -> &'static str {
     }
 }
 
-/// A task kind as an operator reads it: "Certificate renewal for example.com".
 fn describe_task(kind: &str) -> String {
     let (head, arg) = match kind.split_once(':') {
         Some((h, a)) => (h, a),
@@ -134,39 +104,21 @@ fn describe_task(kind: &str) -> String {
     }
 }
 
-/// Tasks whose failure is not reported: a Tailscale login ends "failed" when
-/// it is cancelled, replaced by another or left unanswered for 15 minutes,
-/// and the operator who started it is watching it on the page. Update all
-/// is not either: each app it updates reports its own failure.
 fn reported(kind: &str) -> bool {
     kind != "tailscale:up" && kind != crate::handlers::app_update_queue::QUEUE_TASK_KIND
 }
 
-/// Task kinds a background loop starts again every day while they fail (the
-/// renewal loop): reported once, until one of that kind succeeds.
 fn retried_daily(kind: &str) -> bool {
     kind.starts_with("ssl.renew:") || kind.starts_with("mail.ssl:")
 }
 
-// ---------------------------------------------------------------------------
-// Messages
-// ---------------------------------------------------------------------------
-
-/// One notification, before it is put in a channel's shape.
 #[derive(Clone, Debug)]
 pub struct Message {
     pub event: &'static str,
-    /// What happened, in one line: what a lock screen shows.
     pub subject: String,
-    /// What it means and what to do, without log lines.
     pub body: String,
-    /// When it happened, or was first seen.
     pub since: DateTime<Utc>,
-    /// Where in the panel to look: the page's name and its path.
     pub look: Option<(String, String)>,
-    /// Raw lines (a task log, a unit's journal, Postfix's reasons) under a
-    /// heading. They can hold email and IP addresses, so only email (sent
-    /// from this server) and the channels that opted in get them.
     pub detail: Option<(String, String)>,
 }
 
@@ -206,14 +158,11 @@ fn panel_url(path: &str) -> String {
     format!("{}{path}", host_now().1)
 }
 
-/// `[host] subject`, on one line.
 fn subject_line(msg: &Message) -> String {
     let s: String = msg.subject.replace(['\r', '\n'], " ").chars().take(200).collect();
     format!("[{}] {s}", host())
 }
 
-/// The body, the facts every message carries, and the detail lines when
-/// `with_detail`; without them, a line saying they were left out.
 fn body_head(msg: &Message, with_detail: bool) -> String {
     let mut t = msg.body.trim_end().to_string();
     t.push_str(&format!("\n\nServer: {}\nWhen: {}", host(), fmt_time(msg.since)));
@@ -234,8 +183,6 @@ fn render_text(msg: &Message, with_detail: bool) -> String {
     }
 }
 
-/// `head` and as many of the LAST detail lines as fit in `max` (as
-/// `measure` counts): the end of a log is where the error is.
 fn fit(head: &str, detail: Option<&(String, String)>, max: usize, measure: fn(&str) -> usize) -> String {
     if let Some((heading, lines)) = detail {
         let full = format!("{head}\n\n{heading}:\n{lines}");
@@ -266,7 +213,6 @@ fn fit(head: &str, detail: Option<&(String, String)>, max: usize, measure: fn(&s
     cut_end(head, max, measure)
 }
 
-/// `s` cut to `max`, marked when it was.
 fn cut_end(s: &str, max: usize, measure: fn(&str) -> usize) -> String {
     const MARK: &str = " [...]";
     if measure(s) <= max {
@@ -296,8 +242,6 @@ fn byte_len(s: &str) -> usize {
     s.len()
 }
 
-/// Telegram counts a message's 4096 characters in UTF-16 units: an emoji is
-/// two. Plain text (no parse_mode), so nothing in it needs escaping.
 const TELEGRAM_MAX: usize = 4000;
 
 fn telegram_text(msg: &Message, with_detail: bool) -> String {
@@ -306,7 +250,6 @@ fn telegram_text(msg: &Message, with_detail: bool) -> String {
     fit(&head, detail, TELEGRAM_MAX, utf16_len)
 }
 
-/// Discord rejects content over 2000 characters.
 const WEBHOOK_TEXT_MAX: usize = 1900;
 
 fn webhook_payload(msg: &Message, with_detail: bool) -> serde_json::Value {
@@ -325,7 +268,6 @@ fn webhook_payload(msg: &Message, with_detail: bool) -> serde_json::Value {
     })
 }
 
-/// A header value as RFC 2047 encoded words when it is not plain ASCII.
 fn encode_header(value: &str) -> String {
     use base64::Engine;
     if value.chars().all(|c| (' '..='~').contains(&c)) {
@@ -349,10 +291,8 @@ fn encode_header(value: &str) -> String {
         .join("\n ")
 }
 
-/// A line of an email body stays under SMTP's 998 octets.
 const EMAIL_LINE_MAX: usize = 900;
 
-/// The message as `sendmail -t` reads it.
 fn email_text(msg: &Message, from: Option<&str>, to: &str) -> String {
     let mut out = String::new();
     if let Some(f) = from {
@@ -361,8 +301,6 @@ fn email_text(msg: &Message, from: Option<&str>, to: &str) -> String {
     out.push_str(&format!("To: {to}\n"));
     out.push_str(&format!("Subject: {}\n", encode_header(&subject_line(msg))));
     out.push_str("MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n");
-    // Out-of-office replies and the like are not sent back to an automatic
-    // message (RFC 3834).
     out.push_str("Auto-Submitted: auto-generated\n");
     out.push_str(&format!("X-Panel-Event: {}\n\n", msg.event));
     for line in render_text(msg, true).lines() {
@@ -372,22 +310,13 @@ fn email_text(msg: &Message, from: Option<&str>, to: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Channels
-// ---------------------------------------------------------------------------
-
-/// One row of `notifications`. `id` is None for a test of a channel that is
-/// not saved.
 #[derive(Clone, Debug)]
 struct Channel {
     id: Option<i64>,
     channel: String,
     target: String,
     events: String,
-    /// A Telegram channel's bot token.
     secret: Option<String>,
-    /// The channel gets log lines. Email always does: it is sent from this
-    /// server, as the logs are kept on it.
     log_lines: bool,
 }
 
@@ -397,8 +326,6 @@ impl Channel {
     }
 }
 
-/// An empty event list subscribes to everything, events added by later
-/// versions included.
 fn subscribes(events: &str, event: &str) -> bool {
     let mut list = events.split(',').map(str::trim).filter(|e| !e.is_empty()).peekable();
     list.peek().is_none() || list.any(|e| e == event)
@@ -416,8 +343,6 @@ fn read_channels(conn: &Connection, id: Option<i64>) -> rusqlite::Result<Vec<Cha
         })
     };
     let filter = if id.is_some() { " WHERE id = ?1" } else { "" };
-    // log_lines comes with the panel's migration; until the panel has run it
-    // every channel gets them, as before.
     let with = format!("SELECT id, channel, target, events, secret, log_lines FROM notifications{filter}");
     let without = format!("SELECT id, channel, target, events, secret, 1 FROM notifications{filter}");
     let mut stmt = match conn.prepare(&with) {
@@ -435,11 +360,6 @@ fn is_plain_address(a: &str) -> bool {
     a.contains('@') && !a.contains([',', ' ', '<', '>', '"', '\r', '\n'])
 }
 
-/// `notifications.email_from`: the mailbox notification email is sent as
-/// (From header and envelope sender), so the tenant domain's SPF and DKIM
-/// cover it and bounces land in that mailbox. Unset, Postfix sends as
-/// root@<myhostname>: no SPF record covers that name and its bounces are
-/// lost.
 fn email_from(db: &PanelDb) -> Option<String> {
     db.with(|conn| {
         conn.query_row(
@@ -453,7 +373,6 @@ fn email_from(db: &PanelDb) -> Option<String> {
     .filter(|v| is_plain_address(v))
 }
 
-/// `<digits>:<key>`, the form @BotFather hands out.
 fn is_bot_token(t: &str) -> bool {
     t.split_once(':').is_some_and(|(id, key)| {
         !id.is_empty()
@@ -463,13 +382,11 @@ fn is_bot_token(t: &str) -> bool {
     })
 }
 
-/// A numeric Telegram user ID (negative for a group).
 fn is_chat_id(t: &str) -> bool {
     let digits = t.strip_prefix('-').unwrap_or(t);
     (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Why a channel cannot be sent to as configured.
 fn check_channel(ch: &Channel) -> Result<(), String> {
     let target = ch.target.trim();
     if target.is_empty() || target.contains(['\r', '\n']) {
@@ -491,8 +408,6 @@ fn check_channel(ch: &Channel) -> Result<(), String> {
             if !(target.starts_with("https://") || target.starts_with("http://")) {
                 Err(format!("not an http(s) URL: {target}"))
             } else if target.chars().any(|c| c.is_control()) {
-                // The URL is written into a curl config file, one option per
-                // line: a line break in it would start a second option.
                 Err("the webhook URL must not contain line breaks or control characters".into())
             } else {
                 Ok(())
@@ -502,13 +417,6 @@ fn check_channel(ch: &Channel) -> Result<(), String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Delivery
-// ---------------------------------------------------------------------------
-
-/// A delivery that did not work. `retry`: worth another try after at least
-/// this long (the far end was unreachable or busy); None when trying again
-/// cannot help (a refused token, a wrong address, a redirect).
 #[derive(Debug, PartialEq)]
 struct Fail {
     why: String,
@@ -524,18 +432,12 @@ impl Fail {
     }
 }
 
-/// Delivered, with a note when it is not on its way yet.
 type Attempt = Result<Option<String>, Fail>;
 
-/// The waits between tries of one delivery: three tries in about 6 minutes.
 const RETRY_DELAYS: &[Duration] = &[Duration::from_secs(30), Duration::from_secs(300)];
-/// The longest a channel's own "retry after" is waited for.
 const RETRY_MAX: Duration = Duration::from_secs(600);
-/// One try, at most.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// curl's exit codes for a network that did not get through: resolve,
-/// connect, timeout, TLS handshake, empty reply, send, receive.
 fn curl_transient(code: i32) -> bool {
     matches!(code, 5 | 6 | 7 | 28 | 35 | 52 | 55 | 56)
 }
@@ -569,9 +471,6 @@ async fn attempt(ch: &Channel, from: Option<&str>, msg: &Message) -> Attempt {
     }
 }
 
-/// Email success means Postfix took the message; it delivers (and retries)
-/// on its own. With Postfix stopped, `sendmail` still leaves the message in
-/// its queue, where it waits until Postfix runs again: said in the note.
 async fn send_email(to: &str, from: Option<&str>, msg: &Message) -> Attempt {
     let text = email_text(msg, from, to);
     let mut args = vec!["-t", "-oi"];
@@ -594,17 +493,12 @@ async fn send_telegram(ch: &Channel, msg: &Message) -> Attempt {
         "text": telegram_text(msg, ch.with_detail()),
         "disable_web_page_preview": true,
     });
-    // The token is part of the URL, so the whole request reaches curl as a
-    // config on stdin: argv shows in every user's process list.
     let config = format!(
         "url = \"https://api.telegram.org/bot{token}/sendMessage\"\n\
          header = \"Content-Type: application/json\"\n\
          data-binary = \"{}\"\n",
         curl_quote(&payload.to_string())
     );
-    // No -f: a refusal comes back as {"ok":false,"description":...}, and
-    // "chat not found" (the user never pressed Start in the bot) is worth
-    // showing as is.
     let out = exec::run_with_input("curl", ["-sS", "-m", "15", "-K", "-"], &config)
         .await
         .map_err(exec_fail)?;
@@ -633,12 +527,6 @@ fn telegram_answer(body: &str) -> Attempt {
 
 async fn send_webhook(ch: &Channel, msg: &Message) -> Attempt {
     let payload = webhook_payload(msg, ch.with_detail());
-    // A Slack or Discord webhook URL is the whole credential: whoever has it
-    // can post to the channel. Like the Telegram token it stays off argv
-    // (the process list); curl reads it from a root-only config file, and
-    // the payload from stdin. -g: the URL is used as typed, where curl took
-    // {a,b} in it as a list of URLs. No -f and no -L: the answer's status is
-    // read below, and a redirect is not followed with the message.
     let url_file = curl_url_file(ch.target.trim()).map_err(|e| Fail::transient(e.to_string()))?;
     let url_config = url_file.path().to_string_lossy().into_owned();
     let out = exec::run_with_input(
@@ -656,8 +544,6 @@ async fn send_webhook(ch: &Channel, msg: &Message) -> Attempt {
     webhook_answer(&out.stdout)
 }
 
-/// The answer to a webhook POST: curl's output ending in a line with the
-/// status code and the redirect target.
 fn webhook_answer(out: &str) -> Attempt {
     let (body, status) = out.rsplit_once('\n').unwrap_or(("", out));
     let mut parts = status.trim().splitn(2, ' ');
@@ -677,34 +563,27 @@ fn webhook_answer(out: &str) -> Attempt {
     }
 }
 
-/// `s` inside a double-quoted value of a curl config file.
 fn curl_quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// A curl config (`-K`) that holds only the URL, in a file only root reads.
-/// /run is RAM; the file goes when the returned handle drops.
 fn curl_url_file(url: &str) -> std::io::Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let dir = std::path::Path::new("/run/vps-panel");
     let mut b = tempfile::Builder::new();
     b.prefix("notify-url-");
-    // 0600 by default.
     let mut f = if dir.is_dir() { b.tempfile_in(dir)? } else { b.tempfile()? };
     writeln!(f, "url = \"{}\"", curl_quote(url))?;
     f.flush()?;
     Ok(f)
 }
 
-/// How long to wait before try number `tried + 1`, or None to give up.
 fn next_wait(tried: usize, fail: &Fail, delays: &[Duration]) -> Option<Duration> {
     let asked = fail.retry?;
     let ours = *delays.get(tried.checked_sub(1)?)?;
     Some(ours.max(asked.min(RETRY_MAX)))
 }
 
-/// Deliver `msg` to `ch`, trying again after `delays` while the failure is
-/// one that can pass.
 async fn deliver(ch: &Channel, from: Option<&str>, msg: &Message, delays: &[Duration]) -> Result<Option<String>, String> {
     let mut tried = 0;
     loop {
@@ -722,24 +601,17 @@ async fn deliver(ch: &Channel, from: Option<&str>, msg: &Message, delays: &[Dura
     }
 }
 
-/// Leave the outcome of a delivery on the channel's row, for the
-/// Notifications page. Nothing is sent about a failed delivery: a channel
-/// that cannot be reached would only report itself to itself.
 fn record(conn: &Connection, id: i64, event: &str, result: &Result<Option<String>, String>) {
     let (ok, detail) = match result {
         Ok(note) => (1, note.clone()),
         Err(why) => (0, Some(why.clone())),
     };
-    // The columns come with the panel's migration; before it this fails and
-    // only the page's line is missing.
     let _ = conn.execute(
         "UPDATE notifications SET last_at = ?1, last_event = ?2, last_ok = ?3, last_detail = ?4 WHERE id = ?5",
         params![Utc::now().to_rfc3339(), event, ok, detail, id],
     );
 }
 
-/// Send `msg` to every channel subscribed to its event, in the background:
-/// the caller does not wait, and a slow channel does not hold up another.
 pub fn notify(db: &PanelDb, msg: Message) {
     debug_assert!(EVENTS.contains(&msg.event), "{} is not in EVENTS", msg.event);
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -775,14 +647,6 @@ pub fn notify(db: &PanelDb, msg: Message) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// What was reported (notify_state)
-// ---------------------------------------------------------------------------
-
-/// The table behind "once per occurrence". `reported`: 0 seen but not yet
-/// reported (waiting for a second look), 1 reported, 2 already so when the
-/// agent first looked (never reported, so its end is not either). `value`
-/// holds a scan's position (the OOM watch).
 pub fn ensure_schema(db: &PanelDb) -> AgentResult<()> {
     db.with(|conn| {
         conn.execute_batch(
@@ -801,7 +665,6 @@ fn parse_time(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now())
 }
 
-/// Record `key` as reported. True the first time, false while it stands.
 fn mark_once(conn: &Connection, key: &str, now: DateTime<Utc>) -> rusqlite::Result<bool> {
     Ok(conn.execute(
         "INSERT OR IGNORE INTO notify_state (key, since, reported) VALUES (?1, ?2, 1)",
@@ -809,7 +672,6 @@ fn mark_once(conn: &Connection, key: &str, now: DateTime<Utc>) -> rusqlite::Resu
     )? == 1)
 }
 
-/// Forget `key`; returns when it was first reported, if it was.
 fn unmark(conn: &Connection, key: &str) -> rusqlite::Result<Option<DateTime<Utc>>> {
     let since: Option<String> = conn
         .query_row("SELECT since FROM notify_state WHERE key = ?1", [key], |r| r.get(0))
@@ -818,9 +680,6 @@ fn unmark(conn: &Connection, key: &str) -> rusqlite::Result<Option<DateTime<Utc>
     Ok(since.map(|s| parse_time(&s)))
 }
 
-/// A condition seen by one scan. `raise`: it is bad enough to report (a
-/// disk at 90%); without it, it only keeps a reported condition from
-/// clearing (a disk still at 87% after a report at 90%).
 #[derive(Debug, Clone)]
 struct Seen {
     key: String,
@@ -829,17 +688,10 @@ struct Seen {
 
 #[derive(Debug, Default, PartialEq)]
 struct Changes {
-    /// Conditions to report now, with when they were first seen.
     raised: Vec<(String, DateTime<Utc>)>,
-    /// Reported conditions that ended, with when they started.
     cleared: Vec<(String, DateTime<Utc>)>,
 }
 
-/// Compare one scan of a family of conditions (keys starting with
-/// `family`) with what is recorded. A condition is reported once it has been
-/// seen in `debounce` scans in a row, and once more when it is gone, if it
-/// was reported. The first scan of a family ever records what it finds
-/// without reporting it: what was already so before this existed.
 fn reconcile(
     conn: &Connection,
     family: &str,
@@ -922,22 +774,15 @@ fn reconcile_db(db: &PanelDb, family: &str, seen: &[Seen], debounce: i64) -> Opt
     }
 }
 
-/// Report `msg` once for `key`, until `resolved(key)`.
 pub fn problem(db: &PanelDb, key: &str, msg: Message) {
     if let Ok(true) = db.with(|conn| mark_once(conn, &format!("problem:{key}"), msg.since)) {
         notify(db, msg);
     }
 }
 
-/// The condition reported under `key` (if it was) has ended. Silent: the
-/// ones whose end is worth a message have their own event.
 pub fn resolved(db: &PanelDb, key: &str) {
     let _ = db.with(|conn| unmark(conn, &format!("problem:{key}")));
 }
-
-// ---------------------------------------------------------------------------
-// Tasks
-// ---------------------------------------------------------------------------
 
 fn task_message(kind: &str, id: &str, log_tail: &str) -> Message {
     let what = describe_task(kind);
@@ -953,7 +798,6 @@ fn task_message(kind: &str, id: &str, log_tail: &str) -> Message {
         .detail("Last log lines", log_tail)
 }
 
-/// A task ended failed (ipc/tasks.rs).
 pub fn task_failed(db: &PanelDb, kind: &str, id: &str, log_tail: &str) {
     if !reported(kind) {
         return;
@@ -967,18 +811,12 @@ pub fn task_failed(db: &PanelDb, kind: &str, id: &str, log_tail: &str) {
     notify(db, task_message(kind, id, log_tail));
 }
 
-/// A task ended well: a daily retry that failed before is reported again
-/// the next time it fails.
 pub fn task_succeeded(db: &PanelDb, kind: &str) {
     if retried_daily(kind) {
         let _ = db.with(|conn| unmark(conn, &format!("task:{kind}")));
     }
 }
 
-/// At agent start, before the tasks a previous agent left running are
-/// marked failed (TaskTracker::sweep_interrupted): one message per event
-/// naming them. Panel updates are left out: they restart the agent on
-/// purpose and are settled by system::finalize_self_update.
 pub fn interrupted_tasks(db: &PanelDb) {
     let rows: Vec<(String, String)> = db
         .with(|conn| {
@@ -1023,7 +861,6 @@ fn interrupted_messages(rows: &[(String, String)]) -> Vec<Message> {
         .collect()
 }
 
-/// The last `n` lines of `s`.
 pub fn last_lines(s: &str, n: usize) -> &str {
     let s = s.trim_end();
     match s.rmatch_indices('\n').nth(n.saturating_sub(1)) {
@@ -1033,9 +870,6 @@ pub fn last_lines(s: &str, n: usize) -> &str {
     }
 }
 
-/// A panel update that update.sh reported failed, once the agent it
-/// restarted has settled the task (system::finalize_self_update). `log` is
-/// what that appends to the task.
 pub fn self_update_failed(db: &PanelDb, task_id: &str, log: &str) {
     let (subject, body) = if log.contains("the update was rolled back: the previous version is running again") {
         (
@@ -1059,13 +893,6 @@ pub fn self_update_failed(db: &PanelDb, task_id: &str, log: &str) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Background jobs that report here (one-line calls in their handlers)
-// ---------------------------------------------------------------------------
-
-/// A certificate in use, from the renewal loop (handlers/ssl.rs): reported
-/// when it is 14 days from expiry or closer, again only after a renewal
-/// brought it back over 30.
 pub fn cert_expiry(db: &PanelDb, domain: &str, days: i64) {
     let key = format!("cert.expiry:{domain}");
     if days >= 30 {
@@ -1095,8 +922,6 @@ pub fn cert_expiry(db: &PanelDb, domain: &str, days: i64) {
     }
 }
 
-/// The renewal loop could not start the order of a mail certificate
-/// (handlers/ssl.rs): reported once, until it starts.
 pub fn cert_cannot_start(db: &PanelDb, tenant: &str, why: &str) {
     problem(
         db,
@@ -1119,8 +944,6 @@ pub fn cert_started(db: &PanelDb, tenant: &str) {
     resolved(db, &format!("cert.start:{tenant}"));
 }
 
-/// The result of applying Settings > Privacy (at agent start and daily,
-/// handlers/privacy.rs): what is not in effect, reported once.
 pub fn privacy_applied(db: &PanelDb, problems: Vec<String>) {
     if problems.is_empty() {
         resolved(db, "privacy");
@@ -1143,8 +966,6 @@ pub fn privacy_applied(db: &PanelDb, problems: Vec<String>) {
     );
 }
 
-/// Postfix could not be brought in line with the mail IP settings at agent
-/// start (handlers/mail_ip.rs); the change was undone.
 pub fn mail_settings_failed(db: &PanelDb, why: &str) {
     problem(
         db,
@@ -1168,8 +989,6 @@ pub fn mail_settings_applied(db: &PanelDb) {
     resolved(db, "mail.settings");
 }
 
-/// Outgoing mail sent over IPv6 and, at agent start, no longer can (the
-/// address is gone): it leaves over IPv4 now (handlers/mail_ip.rs).
 pub fn mail_ipv6_dropped(db: &PanelDb, address: &str) {
     problem(
         db,
@@ -1192,13 +1011,6 @@ pub fn mail_ipv6_back(db: &PanelDb) {
     resolved(db, "mail.ipv6");
 }
 
-// ---------------------------------------------------------------------------
-// The monitor
-// ---------------------------------------------------------------------------
-
-/// Every 5 minutes: the conditions below. Each is reported once when it
-/// starts; services, disks and the mail queue once more when they are fine
-/// again.
 pub async fn monitor_loop(db: PanelDb) {
     loop {
         check_failed_units(&db).await;
@@ -1223,8 +1035,6 @@ async fn active_state(unit: &str) -> String {
 
 const FAILED: &str = "unit.failed:";
 
-/// systemd units in the failed state (a crash-looping app lands there once
-/// it hits its start limit).
 async fn check_failed_units(db: &PanelDb) {
     let Ok(out) = exec::run(
         "systemctl",
@@ -1286,9 +1096,6 @@ async fn check_failed_units(db: &PanelDb) {
     }
 }
 
-/// The services the panel needs: (name, the unit that runs, the unit that
-/// is enabled). Ubuntu runs Postfix as postfix@-.service under a
-/// postfix.service that only groups it and reads "active" either way.
 const REQUIRED: &[(&str, &str, &str)] = &[
     ("nginx", "nginx.service", "nginx.service"),
     ("Postfix", "postfix@-.service", "postfix.service"),
@@ -1310,7 +1117,6 @@ struct UnitState {
     file: String,
 }
 
-/// `systemctl show` blocks, one per unit asked for, in the order asked.
 fn parse_show(out: &str) -> Vec<UnitState> {
     out.split("\n\n")
         .filter(|b| !b.trim().is_empty())
@@ -1333,10 +1139,6 @@ fn parse_show(out: &str) -> Vec<UnitState> {
         .collect()
 }
 
-/// How a required service is not as it should be, as a phrase, and whether
-/// that is reason to report it. None: it is fine, or not installed. Failed
-/// is the failed-units check's to report; here it only keeps a report of
-/// "stopped" from reading as fixed.
 fn service_trouble(run: &UnitState, enable: &UnitState) -> Option<(String, bool)> {
     if run.load == "not-found" || run.load.is_empty() {
         return None;
@@ -1357,9 +1159,6 @@ fn service_trouble(run: &UnitState, enable: &UnitState) -> Option<(String, bool)
     }
 }
 
-/// The services the panel needs, stopped (not failed: a clean stop, or
-/// crashing over and over) or disabled. Seen twice in a row before it is
-/// reported, so a restart (a panel update restarts the panel) is not.
 async fn check_required_services(db: &PanelDb) {
     let mut units: Vec<&str> = Vec::new();
     for (_, run, enable) in REQUIRED {
@@ -1409,7 +1208,6 @@ async fn check_required_services(db: &PanelDb) {
         );
     }
     for (key, since) in changes.cleared {
-        // Uninstalled since: nothing to say.
         if !installed.get(&key).copied().unwrap_or(false) {
             continue;
         }
@@ -1435,7 +1233,6 @@ const DISK: &str = "disk:";
 const DISK_RAISE: u32 = 90;
 const DISK_CLEAR: u32 = 85;
 
-/// One filesystem from `df --output=source,fstype,pcent,ipcent,target`.
 #[derive(Debug, PartialEq)]
 struct Fs {
     mount: String,
@@ -1443,7 +1240,6 @@ struct Fs {
     inodes: Option<u32>,
 }
 
-/// The real filesystems, each once (a bind mount of one is the same disk).
 fn parse_df(out: &str) -> Vec<Fs> {
     let mut by_source: BTreeMap<String, Fs> = BTreeMap::new();
     for line in out.lines().skip(1) {
@@ -1471,8 +1267,6 @@ fn parse_df(out: &str) -> Vec<Fs> {
     list
 }
 
-/// Disks of the kinds a server writes to: not RAM, not snap images or
-/// container layers (always full or a copy of a real disk).
 const DF_ARGS: &[&str] = &[
     "--output=source,fstype,pcent,ipcent,target",
     "-l",
@@ -1480,18 +1274,12 @@ const DF_ARGS: &[&str] = &[
     "-x", "efivarfs", "-x", "ramfs", "-x", "iso9660", "-x", "nsfs",
 ];
 
-/// Every disk (the root one, /var, a mail volume) at 90% of its space or
-/// of its inodes, and back under 85%.
 async fn check_disks(db: &PanelDb) {
-    // df exits 1 when one mount cannot be read but lists the others: its
-    // output is used either way.
     let script = format!("df {} 2>/dev/null; exit 0", DF_ARGS.join(" "));
     let Ok(out) = exec::run("sh", ["-c", script.as_str()]).await else {
         return;
     };
     let disks = parse_df(&out.stdout);
-    // Without the root disk the listing is not to be trusted: comparing it
-    // would report every other disk as fine again.
     if !disks.iter().any(|d| d.mount == "/") {
         return;
     }
@@ -1558,15 +1346,11 @@ async fn check_disks(db: &PanelDb) {
 
 const MAILQ: &str = "mail.queue";
 
-/// What `postqueue -j` says about the queue.
 #[derive(Debug, Default, PartialEq)]
 struct Queue {
-    /// Messages waiting (not the ones put on hold by hand).
     waiting: usize,
-    /// Deferred for longer than MAILQ_OLD.
     old: usize,
     oldest: Option<i64>,
-    /// Postfix's reasons, most frequent first, with how many recipients.
     reasons: Vec<(String, usize)>,
 }
 
@@ -1602,18 +1386,13 @@ fn parse_queue(out: &str, now: i64) -> Queue {
     q
 }
 
-/// Reported at 50 messages waiting or 3 deferred for over 6 hours; over
-/// once under 25 waiting with at most one that old.
 fn queue_seen(q: &Queue) -> Option<Seen> {
     let raise = q.waiting >= 50 || q.old >= 3;
     let keep = q.waiting >= 25 || q.old >= 2;
     (raise || keep).then(|| Seen { key: format!("{MAILQ}:postfix"), raise })
 }
 
-/// Outgoing mail piling up in Postfix's queue or deferred for hours.
 async fn check_mail_queue(db: &PanelDb) {
-    // Not installed or not running: nothing to read (a stopped Postfix is
-    // the services check's to report), and what was reported stands.
     let Ok(out) = exec::run("postqueue", ["-j"]).await else {
         return;
     };
@@ -1670,11 +1449,8 @@ async fn check_mail_queue(db: &PanelDb) {
 const OOM_CURSOR: &str = "oom.cursor";
 const OOM_PENDING: &str = "oom.pending";
 const OOM_SENT: &str = "oom.sent";
-/// At most one OOM message an hour; kills in between go in the next one.
 const OOM_EVERY: i64 = 3600;
 
-/// The processes the kernel's OOM killer killed, from `journalctl -o json`
-/// lines after `after_us`, and the newest entry's time.
 fn parse_oom(out: &str, after_us: i64) -> (Vec<String>, i64) {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -1698,10 +1474,6 @@ fn parse_oom(out: &str, after_us: i64) -> (Vec<String>, i64) {
     (killed, newest)
 }
 
-/// The kernel killed processes for want of memory. Read from the kernel's
-/// journal entries since the last look (kept in notify_state, so the kill of
-/// the agent itself is found by the next one); the first look ever starts
-/// from now.
 async fn check_oom(db: &PanelDb) {
     let now = Utc::now();
     let get = |key: &str| -> Option<(String, Option<String>)> {
@@ -1740,7 +1512,6 @@ async fn check_oom(db: &PanelDb) {
     if newest != cursor {
         put(OOM_CURSOR, now, &newest.to_string());
     }
-    // Kills not reported yet: name -> count, and the first one's time.
     let (mut first, mut pending): (DateTime<Utc>, BTreeMap<String, u32>) = match get(OOM_PENDING) {
         Some((since, Some(v))) => (parse_time(&since), serde_json::from_str(&v).unwrap_or_default()),
         _ => (now, BTreeMap::new()),
@@ -1782,12 +1553,6 @@ async fn check_oom(db: &PanelDb) {
     let _ = db.with(|c| c.execute("DELETE FROM notify_state WHERE key = ?1", [OOM_PENDING]));
 }
 
-// ---------------------------------------------------------------------------
-// Routes
-// ---------------------------------------------------------------------------
-
-/// Events the panel raises itself (My Networks: a server in a network stops
-/// answering, or answers again). Delivery stays here, with the channels.
 const PANEL_EVENTS: &[&str] = &["network.peer_down", "network.peer_up"];
 
 #[derive(Deserialize)]
@@ -1797,8 +1562,6 @@ pub struct SendReq {
     pub body: String,
 }
 
-/// POST /notifications/send - deliver a panel-raised event to the channels
-/// subscribed to it, in the background.
 pub async fn send_event(
     State(state): State<AppState>,
     Json(req): Json<SendReq>,
@@ -1816,13 +1579,10 @@ pub async fn send_event(
 
 #[derive(Deserialize)]
 pub struct TestReq {
-    /// The saved channel: it is read from panel.db, as a real event reads
-    /// it, and the result is recorded on it.
     #[serde(default)]
     pub id: Option<i64>,
     pub channel: String,
     pub target: String,
-    /// A Telegram channel's bot token.
     #[serde(default)]
     pub secret: Option<String>,
 }
@@ -1844,9 +1604,6 @@ fn test_message() -> Message {
     )
 }
 
-/// POST /notifications/test - send a test message right away, through the
-/// same code a real event takes (one try: the operator is waiting), and
-/// report whether the channel accepted it.
 pub async fn test(
     State(state): State<AppState>,
     Json(req): Json<TestReq>,
@@ -1882,19 +1639,15 @@ mod tests {
 
     #[test]
     fn messages_name_the_host_and_scheme_the_panel_has_now() {
-        // A hostname change rewrites .env; the agent still holds the old one.
         let env = "JWT_SECRET=x\nPANEL_HOST=Panel.Example.com\nCOOKIE_SECURE=1\n";
         assert_eq!(
             host_and_base(env, Some("old.example.com")),
             ("panel.example.com".to_string(), "https://panel.example.com".to_string())
         );
-        // Before a certificate the panel answers on plain HTTP, by address.
         let env = "PANEL_HOST=203.0.113.7\nCOOKIE_SECURE=0\n";
         assert_eq!(host_and_base(env, None).1, "http://203.0.113.7");
-        // No PANEL_HOST line, or an empty one: what the agent started with.
         assert_eq!(host_and_base("PANEL_HOST=\nCOOKIE_SECURE=1\n", Some("a.example")).0, "a.example");
         assert_eq!(host_and_base("", Some(" ")).0, "vps-panel");
-        // PANEL_HOSTNAME is another key.
         assert_eq!(host_and_base("PANEL_HOSTNAME=x.example\n", Some("a.example")).0, "a.example");
     }
 
@@ -1925,7 +1678,6 @@ mod tests {
 
     #[test]
     fn telegram_token_and_chat_id() {
-        // Shaped unlike a real token so secret scanners leave it alone.
         assert!(is_bot_token("123:example_key-example_key"));
         assert!(!is_bot_token("123456789"));
         assert!(!is_bot_token("abc:example_key-example_key"));
@@ -1960,7 +1712,6 @@ mod tests {
         assert!(!reported("tailscale:up") && reported("quick-install:tailscale"));
     }
 
-    /// The page offers what the agent sends, no more and no less.
     #[test]
     fn the_panel_lists_the_same_events() {
         let ts = include_str!("../../src/lib/notificationEvents.ts");
@@ -1989,30 +1740,22 @@ mod tests {
     fn a_condition_is_reported_once_and_its_end_once() {
         let c = conn();
         let t = Utc::now();
-        // First look ever: what is so already is recorded, not reported.
         let ch = reconcile(&c, "disk:", &seen(&[("disk:space:/", true)]), 1, t).unwrap();
         assert_eq!(ch, Changes::default());
-        // Still so: nothing. Its end: nothing either, it was never reported.
         assert_eq!(reconcile(&c, "disk:", &seen(&[("disk:space:/", true)]), 1, t).unwrap(), Changes::default());
         assert_eq!(reconcile(&c, "disk:", &[], 1, t).unwrap(), Changes::default());
-        // Now new: reported once.
         let ch = reconcile(&c, "disk:", &seen(&[("disk:space:/var", true)]), 1, t).unwrap();
         assert_eq!(keys(&ch.raised), ["disk:space:/var"]);
         let ch = reconcile(&c, "disk:", &seen(&[("disk:space:/var", true)]), 1, t).unwrap();
         assert!(ch.raised.is_empty());
-        // Under the raise threshold but over the clear one: still on.
         let ch = reconcile(&c, "disk:", &seen(&[("disk:space:/var", false)]), 1, t).unwrap();
         assert_eq!(ch, Changes::default());
-        // Gone: its end, once.
         let ch = reconcile(&c, "disk:", &[], 1, t).unwrap();
         assert_eq!(keys(&ch.cleared), ["disk:space:/var"]);
         assert_eq!(reconcile(&c, "disk:", &[], 1, t).unwrap(), Changes::default());
-        // Between the thresholds without a report first: nothing.
         assert_eq!(reconcile(&c, "disk:", &seen(&[("disk:space:/var", false)]), 1, t).unwrap(), Changes::default());
-        // And again: a new occurrence, reported again.
         let ch = reconcile(&c, "disk:", &seen(&[("disk:space:/var", true)]), 1, t).unwrap();
         assert_eq!(keys(&ch.raised), ["disk:space:/var"]);
-        // Another family is not touched.
         assert_eq!(reconcile(&c, "svc.down:", &[], 2, t).unwrap(), Changes::default());
         let ch = reconcile(&c, "disk:", &seen(&[("disk:space:/var", true)]), 1, t).unwrap();
         assert!(ch.raised.is_empty() && ch.cleared.is_empty());
@@ -2024,25 +1767,20 @@ mod tests {
         let t0 = Utc::now();
         reconcile(&c, "svc.down:", &[], 2, t0).unwrap();
         let nginx = seen(&[("svc.down:nginx.service", true)]);
-        // A restart seen once is not reported, and its end is not either.
         assert_eq!(reconcile(&c, "svc.down:", &nginx, 2, t0).unwrap(), Changes::default());
         assert_eq!(reconcile(&c, "svc.down:", &[], 2, t0).unwrap(), Changes::default());
-        // Twice in a row is, with the time it was first seen.
         reconcile(&c, "svc.down:", &nginx, 2, t0).unwrap();
         let t1 = t0 + chrono::Duration::minutes(5);
         let ch = reconcile(&c, "svc.down:", &nginx, 2, t1).unwrap();
         assert_eq!(keys(&ch.raised), ["svc.down:nginx.service"]);
         assert_eq!(ch.raised[0].1.timestamp(), t0.timestamp());
         assert!(reconcile(&c, "svc.down:", &nginx, 2, t1).unwrap().raised.is_empty());
-        // Failed now (keep only): still reported, no "runs again".
         let failed = seen(&[("svc.down:nginx.service", false)]);
         assert_eq!(reconcile(&c, "svc.down:", &failed, 2, t1).unwrap(), Changes::default());
         let ch = reconcile(&c, "svc.down:", &[], 2, t1).unwrap();
         assert_eq!(keys(&ch.cleared), ["svc.down:nginx.service"]);
     }
 
-    /// An agent restart (a new connection to the same panel.db) reports
-    /// nothing again.
     #[test]
     fn a_restart_does_not_report_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -2061,7 +1799,6 @@ mod tests {
         let ch = db
             .with(|c| reconcile(c, "unit.failed:", &seen(&[("unit.failed:a.service", true), ("unit.failed:b.service", true)]), 1, t))
             .unwrap();
-        // b failed while the agent was away: that is new.
         assert_eq!(keys(&ch.raised), ["unit.failed:b.service"]);
         assert!(!db.with(|c| mark_once(c, "task:ssl.renew:example.com", t)).unwrap());
         assert!(db.with(|c| unmark(c, "task:ssl.renew:example.com")).unwrap().is_some());
@@ -2146,7 +1883,6 @@ mod tests {
         let q = parse_queue(&out, now);
         assert_eq!((q.waiting, q.old, q.oldest), (4, 2, Some(old - 10)));
         assert_eq!(q.reasons[0].1, 2);
-        // Two stuck for hours: not yet. A third: yes. Then it holds at two.
         assert!(queue_seen(&q).is_some_and(|s| !s.raise));
         let q3 = Queue { old: 3, ..Queue::default() };
         assert!(queue_seen(&q3).unwrap().raise);
@@ -2216,13 +1952,11 @@ mod tests {
         assert!(tg.contains("Backup failed on the server."));
         assert!(tg.contains("(the last ones)"));
         assert!(tg.ends_with("line 1999 😀"));
-        // A message of emoji only is cut by Telegram's count, not by chars.
         let wide = Message::new("task.fail", "x", "😀".repeat(3000));
         assert!(utf16_len(&telegram_text(&wide, false)) <= TELEGRAM_MAX);
         let text = webhook_payload(&m, true)["text"].as_str().unwrap().to_string();
         assert!(text.len() <= WEBHOOK_TEXT_MAX);
         assert!(text.ends_with("line 1999 😀"));
-        // One very long last line is cut, not dropped.
         let one = msg().detail("Last log lines", "y".repeat(10_000));
         let tg = telegram_text(&one, true);
         assert!(utf16_len(&tg) <= TELEGRAM_MAX && tg.ends_with(" [...]"));
@@ -2248,10 +1982,6 @@ mod tests {
         assert!(!email_text(&msg(), None, "ops@example.com").contains("From:"));
     }
 
-    /// The email as it is sent, through the real sendmail into a scratch
-    /// Postfix (MAIL_CONFIG names its config; never the server's own).
-    /// Postfix not running, the message waits in its maildrop and the
-    /// delivery says so. `postcat` shows what was queued.
     #[tokio::test]
     #[ignore = "needs a scratch Postfix: MAIL_CONFIG=<copy of /etc/postfix> cargo test -- --ignored"]
     async fn email_through_a_scratch_postfix() {
@@ -2279,7 +2009,6 @@ mod tests {
         assert_eq!(slow.retry, Some(Duration::from_secs(40)));
         let gone = telegram_answer(r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#).unwrap_err();
         assert_eq!(gone, Fail::permanent("Telegram: Bad Request: chat not found"));
-        // Waits: ours, or the channel's own when longer (capped).
         let d = [Duration::from_secs(30), Duration::from_secs(300)];
         assert_eq!(next_wait(1, &Fail::transient("x"), &d), Some(Duration::from_secs(30)));
         assert_eq!(next_wait(2, &slow, &d), Some(Duration::from_secs(300)));
@@ -2324,7 +2053,6 @@ mod tests {
         .unwrap();
         let before = read_channels(&c, None).unwrap();
         assert!(before[0].log_lines, "before the migration every channel got log lines");
-        // Recording a result is a no-op without the columns, not an error.
         record(&c, 1, "test", &Ok(None));
         c.execute_batch(
             "ALTER TABLE notifications ADD COLUMN log_lines INTEGER NOT NULL DEFAULT 1;
@@ -2380,8 +2108,6 @@ mod tests {
         assert!(deliver(&hook(url), None, &msg(), &[]).await.is_err());
     }
 
-    /// A local listener that answers each request with the next of
-    /// `answers`, and hands back the requests it got.
     fn listen(answers: Vec<&'static str>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2421,14 +2147,12 @@ mod tests {
         std::process::Command::new("curl").arg("--version").output().is_ok()
     }
 
-    /// The whole webhook path through the real curl, against a local listener.
     #[tokio::test]
     async fn webhook_posts_the_payload_to_the_url_as_typed() {
         if !have_curl() {
             return;
         }
         let (port, server) = listen(vec!["HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"]);
-        // Braces and brackets are what curl would expand without -g.
         let url = format!("http://127.0.0.1:{port}/hook/{{a,b}}?ids[]=1");
         let m = Message::new("test", "Subject", "Body \"quoted\"\nline 2").detail("Log", "secret@example.com");
         deliver(&hook(&url), None, &m, &[]).await.unwrap();
@@ -2440,11 +2164,9 @@ mod tests {
         assert_eq!(v["event"], "test");
         assert!(v["message"].as_str().unwrap().starts_with("Body \"quoted\"\nline 2\n\nServer: "));
         assert!(v["text"].as_str().unwrap().contains("] Subject\nBody \"quoted\"\nline 2"));
-        // Log lines stay off a channel that did not opt in.
         assert!(!body.contains("secret@example.com"));
     }
 
-    /// A 5xx is tried again; a redirect is not followed and fails.
     #[tokio::test]
     async fn webhook_retries_a_server_error_and_refuses_a_redirect() {
         if !have_curl() {
@@ -2467,7 +2189,6 @@ mod tests {
         assert!(err.contains("301") && err.contains("https://example.com/new"), "{err}");
         assert_eq!(server.join().unwrap().len(), 1);
 
-        // Nobody listening: tried as often as allowed, then given up.
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()

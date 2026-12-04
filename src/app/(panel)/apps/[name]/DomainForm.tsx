@@ -11,14 +11,10 @@ type Result = ActionResult<RoutingOutcome>;
 type Slot = { domain: string; port: number };
 
 type Props = {
-  /** Slot the app is bound to now; null when unassigned. */
   current: Slot | null;
-  /** Slots this app may pick: unowned ones plus its own. */
   slots: Slot[];
-  /** Slots kept out of the picker, with the reason, for the hint line. */
   unavailable: { domain: string; reason: string }[];
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
-  /** A Docker app: the slot's port is where its container is published. */
   docker?: boolean;
 };
 
@@ -28,12 +24,6 @@ function slotKey(s: Slot | null): string {
   return s ? `${s.domain}|${s.port}` : NONE;
 }
 
-/**
- * Domain picker on /apps/[name]. Picking another slot moves the app to that
- * slot's port and restarts it; "No domain" stops + disables the app, so that
- * one goes through a confirm first. Save stays greyed out until the value
- * differs from what the server has - same UX as the entrypoint editor.
- */
 export default function DomainForm({ current, slots, unavailable, action, docker }: Props) {
   const [state, formAction, pending] = useActionState<Result | null, FormData>(
     action,
@@ -45,15 +35,10 @@ export default function DomainForm({ current, slots, unavailable, action, docker
   const formRef = useRef<HTMLFormElement>(null);
   const confirmedRef = useRef(false);
 
-  // revalidatePath after a save makes the server's binding the clean baseline.
   useEffect(() => {
     setSelected(currentKey);
   }, [currentKey]);
 
-  // React 19 resets the form after a successful action; the <select> DOM
-  // snaps to its default option while React's value (unchanged between
-  // renders) is never re-written. Re-apply it once the reset has landed -
-  // same workaround as DeployForm.
   const selectRef = useRef<HTMLSelectElement>(null);
   useEffect(() => {
     const form = formRef.current;
@@ -70,8 +55,6 @@ export default function DomainForm({ current, slots, unavailable, action, docker
   const dirty = selected !== currentKey;
   const canSave = !pending && dirty;
   const unassigning = selected === NONE;
-  // The current binding may not be a site (app deployed with its own vhost);
-  // keep it selectable so the form can always show where the app is.
   const showCurrentExtra =
     current !== null && !slots.some((s) => s.domain === current.domain);
 

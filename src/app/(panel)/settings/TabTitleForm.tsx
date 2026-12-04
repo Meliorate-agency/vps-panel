@@ -8,12 +8,6 @@ import { DEFAULT_TAB_TITLE, MAX_TAB_TITLE, tabTitleValue } from "@/lib/tabTitle"
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * Settings > Appearance: the panel's name in browser tabs, with a mock tab
- * that shows it next to the favicon. The favicon is the BoltMark in the
- * theme's three accent shades; the mark here reads them from the same CSS
- * variables, so it follows the theme form above, saved or only previewed.
- */
 export default function TabTitleForm({
   value,
   host,

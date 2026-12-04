@@ -9,7 +9,6 @@ import type { ActionResult } from "@/server-actions/databases";
 type Props = {
   database: string;
   users: DbGrantedUser[];
-  /** revokeDbGrantAction — (user, host, database) → ActionResult. */
   revokeAction: (
     user: string,
     host: string,
@@ -20,12 +19,6 @@ type Props = {
 const GLOBAL_GRANTS_NOTE =
   "Users with db-level grants on this database. Users granted globally (ON *.*, e.g. via phpMyAdmin's global privileges) hold access too but are not listed per-database.";
 
-/**
- * The "Granted users" cell of the MariaDB databases table: one chip per
- * user@host with db-level grants, each with a × that revokes after a danger
- * confirm. The revoke action revalidates /databases, so a successful revoke
- * re-renders the row without the chip — no local list state to maintain.
- */
 export default function GrantedUsers({ database, users, revokeAction }: Props) {
   const [target, setTarget] = useState<DbGrantedUser | null>(null);
   const [error, setError] = useState<string | null>(null);

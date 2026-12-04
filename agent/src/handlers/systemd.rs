@@ -21,11 +21,6 @@ pub async fn list_services() -> Result<Json<Vec<ServiceRow>>, AgentError> {
     .await?;
     let mut rows = parse_list_units(&out.stdout);
 
-    // list-units only has the units systemd keeps in memory, and it drops a
-    // service that is stopped and disabled: one stopped from the panel (an
-    // app, fail2ban from the Firewall page) left this list, and with it the
-    // only place to start it again and the Logs page's unit menu. The unit
-    // files say which services are installed and disabled.
     let files = exec::run(
         "systemctl",
         ["list-unit-files", "--type=service", "--state=disabled", "--no-pager", "--no-legend", "--plain"],
@@ -35,19 +30,15 @@ pub async fn list_services() -> Result<Json<Vec<ServiceRow>>, AgentError> {
     .unwrap_or_default();
     let missing = disabled_units_not_listed(&files, &rows);
     if !missing.is_empty() {
-        // `show` loads each unit for the answer: a stopped one reads
-        // "loaded inactive dead", as it did in list-units while it was enabled.
         let mut args = vec!["show", "--no-pager", "-p", "Id,LoadState,ActiveState,SubState,Description", "--"];
         args.extend(missing.iter().map(String::as_str));
         let shown = exec::run("systemctl", args).await.map(|o| o.stdout).unwrap_or_default();
         rows.extend(rows_from_show(&shown, &missing));
-        // The order list-units gives.
         rows.sort_by_key(|r| r.unit.to_lowercase());
     }
     Ok(Json(rows))
 }
 
-/// Rows of `systemctl list-units --plain --no-legend`.
 fn parse_list_units(out: &str) -> Vec<ServiceRow> {
     let mut rows = Vec::new();
     for line in out.lines() {
@@ -71,9 +62,6 @@ fn parse_list_units(out: &str) -> Vec<ServiceRow> {
     rows
 }
 
-/// The services in `systemctl list-unit-files --state=disabled` output that
-/// `rows` does not have. Templates (`getty@.service`) are left out: they are
-/// not units and cannot be started.
 fn disabled_units_not_listed(unit_files: &str, rows: &[ServiceRow]) -> Vec<String> {
     let listed: std::collections::HashSet<&str> = rows.iter().map(|r| r.unit.as_str()).collect();
     let mut missing: Vec<String> = Vec::new();
@@ -92,9 +80,6 @@ fn disabled_units_not_listed(unit_files: &str, rows: &[ServiceRow]) -> Vec<Strin
     missing
 }
 
-/// One row per unit in `wanted`, from the blocks `systemctl show` prints
-/// (blank-line separated `Key=Value` lines). A unit it did not answer for is
-/// listed as stopped.
 fn rows_from_show(shown: &str, wanted: &[String]) -> Vec<ServiceRow> {
     let mut by_id: std::collections::HashMap<String, ServiceRow> = std::collections::HashMap::new();
     for block in shown.split("\n\n") {
@@ -144,8 +129,6 @@ pub async fn service_action(
     if !is_safe_unit_name(&unit) {
         return Err(AgentError::Invalid("invalid unit name".into()));
     }
-    // `--`: a name may start with `-` (`-.mount` is a real unit), and without
-    // it `--help` was read as an option and reported as a successful action.
     exec::run("systemctl", [action.as_str(), "--", unit.as_str()]).await?;
     Ok(Json(OkResponse::default()))
 }
@@ -176,7 +159,6 @@ nginx.service                loaded    active   running A high performance web s
         assert_eq!((rows[2].unit.as_str(), rows[2].sub.as_str()), ("nginx.service", "running"));
         assert_eq!(rows[2].description, "A high performance web server and a reverse proxy server");
 
-        // list-unit-files --state=disabled: unit, state, preset.
         let files = "\
 console-getty.service        disabled disabled
 nginx.service                disabled enabled
@@ -187,10 +169,8 @@ ssh.socket                   disabled enabled
 evil;rm.service              disabled enabled
 ";
         let missing = disabled_units_not_listed(files, &rows);
-        // Not the one already listed, not the template, only services.
         assert_eq!(missing, ["console-getty.service", "redis-server.service", "vps-app-shop.service"]);
 
-        // systemctl show prints the properties in its own order.
         let shown = "\
 Id=console-getty.service
 Description=Console Getty
@@ -209,7 +189,6 @@ SubState=dead
         assert_eq!(added[1].unit, "redis-server.service");
         assert_eq!(added[1].description, "Advanced key-value store");
         assert_eq!((added[1].load.as_str(), added[1].active.as_str(), added[1].sub.as_str()), ("loaded", "inactive", "dead"));
-        // One `show` had no answer for is still there to be started.
         assert_eq!((added[2].unit.as_str(), added[2].sub.as_str()), ("vps-app-shop.service", "dead"));
     }
 

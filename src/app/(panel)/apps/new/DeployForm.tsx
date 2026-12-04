@@ -16,35 +16,13 @@ type SourceState = "missing" | "empty" | "populated" | null;
 type Props = {
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
   portSites: PortSite[];
-  /** Server action that probes `/srv/apps/<name>/` and returns whether
-   *  it's missing / empty / populated. The Deploy button is disabled
-   *  until this resolves to "populated" — otherwise the agent would
-   *  write a systemd unit pointing at an empty folder. */
   checkSourceState: (name: string) => Promise<SourceState>;
-  /** "github" → show the Repository URL field and submit repo_url so the
-   *  agent's deploy task git-clones into source_dir first.
-   *  "manual" (default) → assume code is already in source_dir. */
   sourceMethod?: "github" | "manual";
-  /** Host-alias names from /root/.ssh/config that have a private key on
-   *  disk under /root/.ssh/<name>. Surfaced as a clickable list so the
-   *  operator can pick one and build the correct URL form without
-   *  guessing whether the alias goes in user@ or host position. */
   rootKeypairs?: string[];
-  /** When set, render the App name input read-only and pre-filled with
-   *  this value. Used by the external-app recovery flow on
-   *  /apps/[name] where the operator is binding an existing
-   *  /srv/apps/<name>/ folder to panel management — the name is fixed by
-   *  the URL and must not change. */
   lockedName?: string;
-  /** Optional pre-fill for the Repository URL field. Used by the
-   *  external-app recovery flow so the operator's saved repo URL (if any)
-   *  shows up without re-typing. */
   initialRepoUrl?: string;
 };
 
-// Hard-coded by the agent (agent/src/handlers/apps.rs::APPS_BASE_DIR). All
-// panel-deployed apps live under this prefix; the operator only picks the
-// leaf folder name (which is always the app name itself).
 const APPS_BASE_DIR = "/srv/apps";
 
 function slotKey(s: PortSite | null | undefined): string {
@@ -63,42 +41,19 @@ export default function DeployForm({
   const router = useRouter();
   const [state, formAction, pending] = useActionState<Result | null, FormData>(action, null);
   const [name, setName] = useState(lockedName ?? "");
-  // Cached folder state for the current name. `null` = unknown (either we
-  // haven't checked yet, or the name doesn't pass the agent's validator).
-  // Deploy stays disabled unless this is "populated".
   const [sourceState, setSourceState] = useState<SourceState>(null);
-  // `true` while the source-state probe is in flight. Hides the disabled
-  // tooltip flicker when the operator quickly types a valid name.
   const [sourceChecking, setSourceChecking] = useState(false);
-  // Tracks which submit button was last clicked so TaskProgress's onComplete
-  // knows whether to bounce the operator back to /apps (only on Deploy / All)
-  // or leave them on the form to continue staging (Pull / Install / Build).
   const lastStepRef = useRef<string>("deploy");
-  // Track the picked slot via a stable string "domain|port" key instead of
-  // an object reference. Two reasons: (a) survives reference changes if the
-  // server re-renders portSites, (b) makes the select element's `value`
-  // prop a primitive string so React's reconciler can detect changes
-  // reliably even after the form is reset.
   const [pickedSlotKey, setPickedSlotKey] = useState<string>(
     slotKey(portSites[0]),
   );
   const pickedSlot =
     portSites.find((s) => slotKey(s) === pickedSlotKey) ?? portSites[0] ?? null;
   const [repoUrl, setRepoUrl] = useState(initialRepoUrl);
-  // Exec start must survive the post-action form.reset() (React 19) like the
-  // other operator-typed fields, or a multi-step deploy silently reverts it to
-  // the default and starts the wrong entrypoint.
   const [execStart, setExecStart] = useState("/usr/bin/npm start");
   const sourceDir = name ? `${APPS_BASE_DIR}/${name}` : `${APPS_BASE_DIR}/<app-name>`;
   const nameLocked = !!lockedName;
 
-  // React 19 calls form.reset() after a successful server action. The DOM
-  // resets all fields (the <select> snaps back to the first option), and
-  // for controlled inputs whose React-computed value didn't change between
-  // renders, the reconciler skips re-writing the DOM — leaving the visual
-  // reset stuck. Counter that by re-applying our React state to the DOM
-  // immediately after the form fires its `reset` event. Runs on the next
-  // microtask so it lands after React's reset has finished.
   const formRef = useRef<HTMLFormElement>(null);
   const selectRef = useRef<HTMLSelectElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
@@ -108,8 +63,6 @@ export default function DeployForm({
     const form = formRef.current;
     if (!form) return;
     const onReset = () => {
-      // Defer to after the reset has applied so we overwrite the cleared
-      // DOM values, not the values we already had.
       queueMicrotask(() => {
         if (selectRef.current) selectRef.current.value = pickedSlotKey;
         if (nameRef.current) nameRef.current.value = name;
@@ -121,11 +74,6 @@ export default function DeployForm({
     return () => form.removeEventListener("reset", onReset);
   }, [pickedSlotKey, name, repoUrl, execStart]);
 
-  // Probe the source folder whenever the name changes. Debounced so we don't
-  // hammer the agent on every keystroke. Stale-result guarded via `cancelled`
-  // so an in-flight probe for an old name can't overwrite a newer name's
-  // result. A short name (< 2 chars) wouldn't satisfy the agent validator
-  // anyway, so skip the round-trip there.
   useEffect(() => {
     if (!name || name.length < 2) {
       setSourceState(null);
@@ -146,10 +94,6 @@ export default function DeployForm({
     };
   }, [name, checkSourceState]);
 
-  // Re-probe whenever a pipeline step finishes successfully. Pull most
-  // obviously flips the folder from "empty" → "populated", but Install /
-  // Build also touch on-disk state, and the operator might also have
-  // cp'd files into /srv/apps/<name> in another terminal between steps.
   const reprobeSourceState = async () => {
     if (!name) return;
     setSourceChecking(true);
@@ -178,13 +122,8 @@ export default function DeployForm({
 
   return (
     <form action={formAction} ref={formRef}>
-      {/* The agent always provisions code under /srv/apps/<name>. We submit a
-          hidden source_dir computed from the app name so the operator can't
-          point the deploy at an arbitrary path on disk. */}
       <input type="hidden" name="source_dir" value={name ? `${APPS_BASE_DIR}/${name}` : ""} />
 
-      {/* Subdomain + port come from the chosen site; submit as hidden so the
-          existing server action signature stays unchanged. */}
       <input type="hidden" name="subdomain" value={pickedSlot?.domain ?? ""} />
       <input
         type="hidden"
@@ -385,9 +324,6 @@ export default function DeployForm({
                     type="button"
                     onClick={() =>
                       setRepoUrl((prev) => {
-                        // If the field is empty or doesn't already use the
-                        // git@alias: form, inject a template. Otherwise just
-                        // swap the alias and keep the owner/repo path.
                         const m = prev.match(/^git@[^:]+:(.*)$/);
                         const tail = m ? m[1] : "owner/repo.git";
                         return `git@${name}:${tail}`;
@@ -431,11 +367,6 @@ export default function DeployForm({
         </label>
       )}
 
-      {/* Project .env files - the files the app's framework actually loads
-          (e.g. Next.js .env.local). Editable once the source folder has code
-          (after Pull), so the operator can create/edit .env before Build and
-          Deploy. Its Save/Create buttons are type="button" and call the agent
-          directly, so they don't submit this deploy form. */}
       {name && sourceState === "populated" && (
         <div style={{ marginBottom: 16 }}>
           <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
@@ -445,17 +376,11 @@ export default function DeployForm({
         </div>
       )}
 
-      {/* SSL + DNS for this subdomain are owned by the /domains site; the
-          apps deploy reuses whatever's already set up there. */}
       <input type="hidden" name="issue_ssl" value="" />
       <input type="hidden" name="skip_dns_check" value="on" />
 
       {state?.ok === false && <div className={styles.error}>{state.error}</div>}
 
-      {/* Source-folder gate hint. Visible whenever Deploy would be disabled
-          because /srv/apps/<name>/ doesn't have any code yet. Wrapped in a
-          stable height container so the button row doesn't jump up when the
-          hint disappears after a successful Pull. */}
       {name && sourceState !== "populated" && !sourceChecking && (
         <div className={styles.muted} style={{ fontSize: 12, marginBottom: 10 }}>
           {sourceMethod === "github" ? (
@@ -482,10 +407,6 @@ export default function DeployForm({
         </div>
       )}
 
-      {/* Four-stage pipeline. Each button submits the same form but with a
-          different `step` value, the agent only runs the matching stage.
-          Pull/Install/Build are "preview" stages: they don't write to
-          panel.db. Deploy commits the systemd unit + persists the row. */}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         {sourceMethod === "github" && (
           <button
@@ -540,22 +461,13 @@ export default function DeployForm({
       </div>
 
       {state?.ok && state.data?.taskId && (
-        // Keyed by task: each step starts with an empty log and its own
-        // status, not the previous step's lines under the new task's id.
         <TaskProgress
           key={state.data.taskId}
           taskId={state.data.taskId}
           onComplete={(s) => {
-            // Re-probe the folder state regardless of which step ran — Pull
-            // flips empty → populated, Install/Build can change file count
-            // too, and the operator may have copied files in by hand
-            // between steps.
             if (s === "succeeded") {
               reprobeSourceState();
             }
-            // Bounce back to /apps once the systemd unit is up so the
-            // operator sees their new row. Pull / Install / Build are
-            // preview stages — leave them on the form to continue staging.
             if (
               s === "succeeded" &&
               (lastStepRef.current === "deploy" || lastStepRef.current === "all")

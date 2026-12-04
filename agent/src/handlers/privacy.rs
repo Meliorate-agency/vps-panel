@@ -1,18 +1,3 @@
-//! Settings > Privacy, the system side: what nginx writes into its access
-//! log (masked visitor addresses, no query strings) and for how long logs
-//! with personal data are kept (the journal, nginx's rotated files, and the
-//! text files rsyslog, ufw and fail2ban keep next to the journal).
-//!
-//! The panel stores the settings in panel.db and calls POST /privacy/apply;
-//! the agent applies them again when it starts and once a day. With every
-//! setting at its default nothing here writes anything: nginx, journald and
-//! logrotate are exactly as the system set them up, and a setting that is
-//! switched off again takes out what it put in.
-//!
-//! GET /privacy/status reads the system (nginx's own dump of its
-//! configuration, journald's merged configuration, the files on disk); it
-//! does not repeat the settings.
-
 use crate::db::PanelDb;
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
@@ -29,26 +14,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAY: u64 = 86_400;
 
-/// One apply at a time: the start-up run and the panel's can meet.
 static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-// ---------------------------------------------------------------------------
-// Settings
-// ---------------------------------------------------------------------------
-
-/// The three settings the agent acts on. The default is today's behaviour.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Settings {
-    /// `privacy.log_ip = masked`
     pub mask_ip: bool,
-    /// `privacy.log_query = strip`
     pub strip_query: bool,
-    /// `privacy.retention_days`, 7..=3650
     pub retention_days: Option<u32>,
 }
 
-/// A value that is not one of the documented ones counts as the default:
-/// the panel checks what it saves, but not a row something else wrote.
 fn parse_settings(log_ip: Option<&str>, log_query: Option<&str>, retention: Option<&str>) -> Settings {
     Settings {
         mask_ip: log_ip.map(str::trim) == Some("masked"),
@@ -61,7 +35,6 @@ fn parse_settings(log_ip: Option<&str>, log_query: Option<&str>, retention: Opti
 
 fn read_settings(db: &PanelDb) -> AgentResult<Settings> {
     db.with(|conn| {
-        // A database the panel has not set up yet holds no settings.
         let has_table: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings')",
             [],
@@ -82,13 +55,7 @@ fn read_settings(db: &PanelDb) -> AgentResult<Settings> {
     })
 }
 
-/// The masked form of an address, the same everywhere (nginx's access log
-/// through nginx::ADDR_MAP, the panel, the personal-data tools): IPv4 with
-/// the last octet zeroed; IPv6 with its last five groups zeroed, written the
-/// shortest way (`2001:db8:85a3:8d3::7` is `2001:db8:85a3::`, `2001:db8::1`
-/// is `2001:db8::`, `::ffff:203.0.113.87` is `::`). None for anything that
-/// is not one address.
-#[cfg_attr(not(test), allow(dead_code))] // the definition nginx::ADDR_MAP is tested against
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn mask_ip(raw: &str) -> Option<String> {
     match raw.trim().parse::<IpAddr>().ok()? {
         IpAddr::V4(a) => {
@@ -102,20 +69,13 @@ pub fn mask_ip(raw: &str) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// What the endpoints answer
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Serialize, PartialEq)]
 pub struct PrivacyPart {
     pub id: &'static str,
     pub label: &'static str,
-    /// What the settings ask for.
     pub wanted: String,
-    /// What the system does now.
     pub actual: String,
     pub ok: bool,
-    /// When not ok: why, and what to do.
     pub detail: String,
 }
 
@@ -128,7 +88,6 @@ pub struct PrivacyStatus {
     pub notes: Vec<String>,
 }
 
-/// Why a part could not be applied; None for a part that went through.
 #[derive(Debug, Default)]
 struct Failures {
     nginx: Option<String>,
@@ -137,16 +96,11 @@ struct Failures {
     nginx_files: Option<String>,
 }
 
-/// GET /privacy/status
 pub async fn status(State(state): State<AppState>) -> AgentResult<Json<PrivacyStatus>> {
     let settings = read_settings(&state.panel_db)?;
     Ok(Json(read_status(settings, Failures::default()).await))
 }
 
-/// POST /privacy/apply: bring the system to the stored settings, then answer
-/// what holds. A part that could not be applied comes back `ok: false` with
-/// the reason; only unreadable settings fail the call, and then nothing is
-/// touched (applying defaults instead would switch the protection off).
 pub async fn apply(State(state): State<AppState>) -> AgentResult<Json<PrivacyStatus>> {
     let settings = read_settings(&state.panel_db)?;
     let _guard = APPLY_LOCK.lock().await;
@@ -154,11 +108,6 @@ pub async fn apply(State(state): State<AppState>) -> AgentResult<Json<PrivacySta
     Ok(Json(read_status(settings, failures).await))
 }
 
-/// Spawned when the agent starts: a fresh install, an update and a restored
-/// panel.db all reach the stored settings without anyone pressing a button.
-/// Once a day after that, which also deletes rotated files that have passed
-/// the retention on a server too quiet for logrotate to turn them over, and
-/// puts the log format back after a package upgrade replaced nginx.conf.
 pub async fn ensure_at_startup(state: AppState) {
     loop {
         match read_settings(&state.panel_db) {
@@ -269,7 +218,6 @@ fn notes() -> Vec<String> {
     ]
 }
 
-/// An error as a sentence fragment for `detail`: the command's own words.
 fn why(e: &AgentError) -> String {
     match e {
         AgentError::Subprocess { cmd, stderr, .. } => format!("{cmd}: {}", stderr.trim()),
@@ -290,30 +238,16 @@ fn mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-// ---------------------------------------------------------------------------
-// Running processes: has a daemon started since its configuration changed?
-// ---------------------------------------------------------------------------
-
-/// `comm` and start time (clock ticks since boot) from /proc/<pid>/stat.
-/// The name sits in parentheses and may itself hold spaces or parentheses.
 fn parse_proc_stat(stat: &str) -> Option<(&str, u64)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let comm = stat.get(open + 1..close)?;
-    // After the name: state, ppid, ...; starttime is field 22 of the line.
     let start = stat.get(close + 1..)?.split_whitespace().nth(19)?.parse().ok()?;
     Some((comm, start))
 }
 
-/// /proc counts a process's start in USER_HZ ticks, 100 a second on every
-/// architecture Ubuntu runs on.
 const PROC_TICKS_PER_SEC: u64 = 100;
 
-/// When the newest process called `comm` started, in seconds since 1970.
-/// nginx starts new workers on every reload, so for nginx this is the time
-/// of its last start or reload. (In a container whose /proc/stat shows its
-/// own boot time the result lies in the future, and the checks built on it
-/// find nothing to complain about.)
 fn newest_process_start(comm: &str) -> Option<u64> {
     let boot: u64 = std::fs::read_to_string("/proc/stat")
         .ok()?
@@ -340,31 +274,19 @@ fn newest_process_start(comm: &str) -> Option<u64> {
     newest
 }
 
-/// The start time is rounded down to the second twice over (boot time and
-/// ticks), so a daemon restarted right after a write can look a moment older
-/// than the file.
 const START_SLACK: u64 = 2;
-
-// ---------------------------------------------------------------------------
-// nginx's access log
-// ---------------------------------------------------------------------------
 
 enum NginxReading {
     NotInstalled,
-    /// nginx's configuration does not pass its own test.
     Broken(String),
     State {
         state: nginx::LogState,
         running: bool,
-        /// nginx has started or reloaded since its configuration changed.
         reloaded: bool,
-        /// An apply would still change nginx's files.
         pending: bool,
     },
 }
 
-/// (nginx is running, it has started or reloaded since its configuration
-/// last changed).
 fn nginx_processes() -> (bool, bool) {
     let started = newest_process_start("nginx");
     let changed = [nginx::NGINX_CONF, nginx::LOG_PRIVACY_CONF]
@@ -376,9 +298,6 @@ fn nginx_processes() -> (bool, bool) {
     (started.is_some(), started.is_some_and(|s| s + START_SLACK >= changed))
 }
 
-/// A reload returns at once and nginx starts its new workers a moment
-/// later. Until then requests are logged the old way, and the status read
-/// right after an apply would say so.
 async fn wait_for_nginx_reload() {
     for _ in 0..30 {
         let (running, reloaded) = tokio::task::spawn_blocking(nginx_processes).await.unwrap_or((false, false));
@@ -456,7 +375,6 @@ fn nginx_part(s: Settings, reading: &NginxReading) -> PrivacyPart {
                         places(&state.http_full)
                     ));
                 }
-                // In the operator's own format the panel cannot tell what is logged.
                 match state.http_full.iter().find_map(|a| a.format.as_deref()) {
                     Some(name) => (
                         format!("{} writes the access log in a format of its own (`{name}`).", nginx::NGINX_CONF),
@@ -498,26 +416,12 @@ fn nginx_part(s: Settings, reading: &NginxReading) -> PrivacyPart {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The systemd journal
-// ---------------------------------------------------------------------------
-
 const JOURNAL_LABEL: &str = "System logs (mail, SSH, services)";
 const JOURNALD_DROPIN_DIR: &str = "/etc/systemd/journald.conf.d";
-/// Sorted late, so it wins over the distribution's own drop-ins. The size
-/// limit the installer puts in journald.conf is another key and stays.
 const JOURNALD_DROPIN: &str = "/etc/systemd/journald.conf.d/90-vps-panel-retention.conf";
 const JOURNAL_DIR: &str = "/var/log/journal";
-/// journald's MaxFileSec when nothing sets it.
 const DEFAULT_FILE_SECS: u64 = 2_629_800;
 
-/// (MaxRetentionSec, MaxFileSec) in days for "keep N days". journald deletes
-/// by time only whole archived files, and goes by a file's FIRST entry
-/// (journal-vacuum.c compares the timestamp in the file's name). With a new
-/// file every S days and a limit of N-S days, the oldest entry left is never
-/// older than N days. S is one day up to 30 days and grows after that, so
-/// the number of files stays far below journald's limit of 100
-/// (SystemMaxFiles), which would otherwise cut a long retention short.
 fn journal_limits(days: u32) -> (u32, u32) {
     let file = days.div_ceil(30);
     (days - file, file)
@@ -536,8 +440,6 @@ fn journald_dropin(days: u32) -> String {
     )
 }
 
-/// Whether journald started after `dropin` was last written. None when
-/// either cannot be told (no such file, no journald).
 fn journald_has_read(dropin: &Path) -> Option<bool> {
     let written = epoch_secs(mtime(dropin)?);
     let started = newest_process_start("systemd-journal")?;
@@ -556,14 +458,12 @@ async fn apply_journal(days: Option<u32>) -> Result<(), String> {
             },
             None => {
                 let removed = fs_atomic::remove_if_exists(path).await;
-                // The directory too, when it is left empty.
                 let _ = tokio::fs::remove_dir(JOURNALD_DROPIN_DIR).await;
                 removed
             }
         };
         written.map_err(|e| format!("{JOURNALD_DROPIN} could not be written: {e}."))?;
     } else {
-        // Nothing to change. A restart that failed last time is tried again.
         let pending = desired.is_some()
             && tokio::task::spawn_blocking(|| journald_has_read(Path::new(JOURNALD_DROPIN)))
                 .await
@@ -574,7 +474,6 @@ async fn apply_journal(days: Option<u32>) -> Result<(), String> {
             return Ok(());
         }
     }
-    // journald reads its configuration only when it starts.
     exec::run("systemctl", ["restart", "systemd-journald"]).await.map_err(|e| {
         let what = match days {
             Some(_) => "The journal's time limit is saved, but journald could not be restarted",
@@ -583,8 +482,6 @@ async fn apply_journal(days: Option<u32>) -> Result<(), String> {
         format!("{what} ({}); the change applies from journald's next start.", why(&e))
     })?;
     if let Some(days) = days {
-        // journald deletes by time only when it rotates a file. Rotate and
-        // vacuum now, so what is past the limit goes at once.
         let limit = format!("--vacuum-time={}d", journal_limits(days).0);
         exec::run("journalctl", ["--rotate", limit.as_str()]).await.map_err(|e| {
             format!(
@@ -598,7 +495,6 @@ async fn apply_journal(days: Option<u32>) -> Result<(), String> {
     Ok(())
 }
 
-/// A systemd time span ("6day", "1month", "2h 30min", "90") in seconds.
 fn parse_timespan(raw: &str) -> Option<u64> {
     let mut total = 0f64;
     let mut rest = raw.trim();
@@ -628,14 +524,9 @@ fn parse_timespan(raw: &str) -> Option<u64> {
     Some(total as u64)
 }
 
-/// What journald's configuration says once the main file and every drop-in
-/// are merged (the output of `systemd-analyze cat-config`: the files in the
-/// order journald reads them, the last assignment of a key wins).
 #[derive(Debug, Default, PartialEq)]
 struct JournaldConf {
-    /// MaxRetentionSec in seconds; None when off.
     retention: Option<u64>,
-    /// MaxFileSec in seconds; None when no file sets it, Some(0) when off.
     file: Option<u64>,
     max_use: Option<String>,
 }
@@ -662,9 +553,6 @@ fn journald_conf(cat_config: &str) -> JournaldConf {
 }
 
 impl JournaldConf {
-    /// The age the oldest entry can reach: a file is deleted when its first
-    /// entry passes the limit, and may by then hold a whole file span more.
-    /// None when nothing limits it by time.
     fn longest_kept(&self) -> Option<u64> {
         let retention = self.retention?;
         match self.file.unwrap_or(DEFAULT_FILE_SECS) {
@@ -674,9 +562,6 @@ impl JournaldConf {
     }
 }
 
-/// When an archived journal file begins: journald puts the time of the
-/// file's first entry at the end of its name,
-/// `system@<id>-<sequence>-<microseconds, hex>.journal`.
 fn journal_file_start(name: &str) -> Option<SystemTime> {
     let stem = name.strip_suffix(".journal")?;
     let (_, at) = stem.split_once('@')?;
@@ -687,8 +572,6 @@ fn journal_file_start(name: &str) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_micros(micros))
 }
 
-/// The start of the oldest archived journal file of this machine. The files
-/// still written to are not counted; with one file per day they are young.
 fn oldest_journal_file(dir: &Path) -> Option<SystemTime> {
     let mut oldest: Option<SystemTime> = None;
     for machine in std::fs::read_dir(dir).ok()?.flatten() {
@@ -796,18 +679,7 @@ fn journal_part(days: Option<u32>, journal: &JournalReading, files: &[RotateRead
     }
 }
 
-// ---------------------------------------------------------------------------
-// Log files logrotate turns over
-// ---------------------------------------------------------------------------
-
-/// A package's logrotate file and the copy of it the panel puts in front.
-/// Two logrotate entries for one log are an error that stops the later one,
-/// and editing the package's file (a conffile) would make its next upgrade
-/// ask what to keep. So the package's file is never touched: `over` sorts
-/// before it in /etc/logrotate.d and says `ignoreduplicates`, which makes
-/// logrotate use the first entry for a log and pass over the later one.
 struct RotateTarget {
-    /// For the status line.
     what: &'static str,
     package: &'static str,
     over: &'static str,
@@ -819,10 +691,6 @@ static NGINX_FILES: RotateTarget = RotateTarget {
     over: "/etc/logrotate.d/0-vps-panel-nginx",
 };
 
-/// Text files that hold the same lines as the journal (rsyslog writes
-/// auth.log and mail.log from it) or addresses of their own. Ubuntu keeps
-/// four weeks of each, which a shorter limit on the journal alone would not
-/// touch. A file whose package is not installed is skipped.
 static SYSTEM_FILES: [RotateTarget; 3] = [
     RotateTarget {
         what: "syslog, auth.log and mail.log",
@@ -843,35 +711,25 @@ static SYSTEM_FILES: [RotateTarget; 3] = [
 
 const LOGROTATE_CONF: &str = "/etc/logrotate.conf";
 
-/// One `paths { ... }` block of a logrotate file.
 #[derive(Debug, PartialEq)]
 struct Stanza {
     paths: Vec<String>,
-    /// Days between rotations, when the block says.
     period: Option<u32>,
     rotate: Option<u32>,
-    /// A directive that makes "N old files" mean something else than N
-    /// periods; such a block is left alone.
     blocker: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Line {
-    /// Copied as it is.
     Keep,
-    /// The `{` line of stanza n.
     Open(usize),
-    /// How often stanza n rotates.
     Frequency(usize),
-    /// `rotate`, `maxage`, `ignoreduplicates`: ours replace them.
     Replaced,
 }
 
 struct Scan {
     stanzas: Vec<Stanza>,
-    /// One entry per line of the text.
     lines: Vec<Line>,
-    /// Outside any block: how often and how many, for blocks that do not say.
     period: Option<u32>,
     rotate: Option<u32>,
 }
@@ -886,11 +744,6 @@ fn period_days(word: &str) -> Option<u32> {
     }
 }
 
-/// logrotate's files are read a line at a time: the paths, `{`, one
-/// directive per line, `}`. A file laid out another way is refused rather
-/// than guessed at. `global` allows directives outside a block
-/// (/etc/logrotate.conf); in a package's file they would change the defaults
-/// of every file read after our copy, so there they are refused.
 fn scan_logrotate(text: &str, global: bool) -> Result<Scan, String> {
     #[derive(PartialEq)]
     enum At {
@@ -980,8 +833,6 @@ fn scan_logrotate(text: &str, global: bool) -> Result<Scan, String> {
     Ok(scan)
 }
 
-/// How often and how many old files, for blocks that do not say: what
-/// /etc/logrotate.conf sets (Ubuntu: weekly, 4).
 fn logrotate_defaults() -> (Option<u32>, Option<u32>) {
     std::fs::read_to_string(LOGROTATE_CONF)
         .ok()
@@ -990,11 +841,6 @@ fn logrotate_defaults() -> (Option<u32>, Option<u32>) {
         .unwrap_or((None, None))
 }
 
-/// The copy of a package's logrotate file that keeps nothing older than
-/// `days`. Every block keeps its own rhythm and gets `rotate` set to the
-/// number of whole periods that fit, less the one still being written
-/// (nginx, daily, 7 days: the live file and 6 old ones). A block that
-/// rotates less often than every `days` days is made daily.
 fn render_override(target: &RotateTarget, package_text: &str, days: u32, default_period: Option<u32>) -> Result<String, String> {
     let package = target.package;
     let scan = scan_logrotate(package_text, false)
@@ -1036,12 +882,10 @@ fn render_override(target: &RotateTarget, package_text: &str, days: u32, default
     Ok(out)
 }
 
-/// The block's own period, when it fits into `days` at least once.
 fn kept_period(stanza: &Stanza, days: u32, default_period: Option<u32>) -> Option<u32> {
     stanza.period.or(default_period).filter(|p| *p <= days)
 }
 
-/// `*` and `?` as a shell matches them in a file name.
 fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
     match (pattern.first(), name.first()) {
         (None, None) => true,
@@ -1052,8 +896,6 @@ fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
     }
 }
 
-/// The log a rotated file belongs to: `access.log.3.gz` and `access.log.1`
-/// give `access.log`. None for a name logrotate's numbering does not make.
 fn rotated_base(name: &str) -> Option<&str> {
     let stem = [".gz", ".bz2", ".xz", ".zst", ".lz4", ".Z"]
         .iter()
@@ -1064,8 +906,6 @@ fn rotated_base(name: &str) -> Option<&str> {
     (numbered && !base.is_empty()).then_some(base)
 }
 
-/// The rotated copies of the logs `pattern` names (a path, wildcards in its
-/// last part only), each with the time it was last written to.
 fn rotated_files(pattern: &str) -> Vec<(PathBuf, SystemTime)> {
     let path = Path::new(pattern);
     let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|f| f.to_str())) else {
@@ -1086,7 +926,6 @@ fn rotated_files(pattern: &str) -> Vec<(PathBuf, SystemTime)> {
         if !wildcard(file.as_bytes(), base.as_bytes()) {
             continue;
         }
-        // A link or a directory with such a name is not a log file.
         match std::fs::symlink_metadata(entry.path()) {
             Ok(m) if m.file_type().is_file() => {
                 if let Ok(modified) = m.modified() {
@@ -1099,15 +938,10 @@ fn rotated_files(pattern: &str) -> Vec<(PathBuf, SystemTime)> {
     out
 }
 
-/// Seconds after its last line at which a rotated file is past the limit:
-/// its first line is one period older than its last.
 fn rotated_limit(days: u32, period: u32) -> u64 {
     u64::from(days.saturating_sub(period)) * DAY
 }
 
-/// Delete the rotated files that hold lines older than `days`: the ones a
-/// lowered limit leaves behind (logrotate only ever removes the one file
-/// past its count), and the ones of a log too quiet to be rotated.
 fn sweep(scan: &Scan, days: u32, default_period: Option<u32>) -> usize {
     let mut deleted = 0;
     for stanza in &scan.stanzas {
@@ -1123,8 +957,6 @@ fn sweep(scan: &Scan, days: u32, default_period: Option<u32>) -> usize {
     deleted
 }
 
-/// The error lines of a failed `logrotate -d` that are about our file or the
-/// one it stands in front of.
 fn logrotate_errors(stderr: &str, target: &RotateTarget) -> Vec<String> {
     let base = |p: &'static str| p.rsplit('/').next().unwrap_or(p);
     let (over, package) = (base(target.over), base(target.package));
@@ -1145,12 +977,10 @@ async fn apply_rotate(target: &'static RotateTarget, days: Option<u32>) -> Resul
         (Some(days), Some(text)) => match render_override(target, text, days, default_period) {
             Ok(body) => Some(body),
             Err(e) => {
-                // Not ours to rewrite: a copy from an earlier layout goes.
                 let _ = fs_atomic::remove_if_exists(over).await;
                 return Err(e);
             }
         },
-        // The setting is off, or the package is not installed.
         _ => None,
     };
     if current != desired {
@@ -1162,8 +992,6 @@ async fn apply_rotate(target: &'static RotateTarget, days: Option<u32>) -> Resul
                 fs_atomic::write(over, body.as_bytes(), 0o644)
                     .await
                     .map_err(|e| format!("{} could not be written: {e}.", target.over))?;
-                // logrotate reads the whole directory in one run. -d reads
-                // it the same way and changes nothing.
                 let refused = match exec::run("logrotate", ["-d", LOGROTATE_CONF]).await {
                     Ok(_) => None,
                     Err(AgentError::Subprocess { stderr, .. }) => {
@@ -1196,22 +1024,18 @@ async fn apply_rotate(target: &'static RotateTarget, days: Option<u32>) -> Resul
     Ok(())
 }
 
-/// What logrotate does with a target's logs now.
 struct RotateReading {
     target: &'static RotateTarget,
-    /// "at most 7 days" and the like.
     kept: String,
     ok: bool,
     problems: Vec<String>,
 }
 
-/// None when the package's file is not there (not installed).
 fn read_rotate(target: &'static RotateTarget, days: Option<u32>) -> Option<RotateReading> {
     let package = std::fs::read_to_string(target.package).ok()?;
     let over = std::fs::read_to_string(target.over).ok();
     let (default_period, default_rotate) = logrotate_defaults();
     let mut problems: Vec<String> = Vec::new();
-    // The copy stands in front of the package's file while it exists.
     let governing = over.as_deref().unwrap_or(&package);
     let scan = scan_logrotate(governing, false).ok();
     let longest = scan.as_ref().and_then(|scan| {
@@ -1236,7 +1060,6 @@ fn read_rotate(target: &'static RotateTarget, days: Option<u32>) -> Option<Rotat
                 problems.push(format!("{} is missing or out of date; apply again.", target.over));
             }
             Ok(_) => {
-                // A day of slack: the files turn over once a day.
                 let stale = scan.iter().flat_map(|s| &s.stanzas).any(|stanza| {
                     let limit = rotated_limit(n, stanza.period.or(default_period).unwrap_or(1)) + DAY;
                     stanza.paths.iter().flat_map(|p| rotated_files(p)).any(|(_, modified)| age_secs(modified) > limit)
@@ -1302,7 +1125,6 @@ mod tests {
             Settings { mask_ip: true, strip_query: true, retention_days: Some(30) }
         );
         assert_eq!(parse_settings(Some("full"), Some("keep"), Some("")), Settings::default());
-        // Not one of the documented values: the default, not a guess.
         assert_eq!(parse_settings(Some("MASKED"), Some("yes"), Some("6")), Settings::default());
         for bad in ["3651", "-7", "7.5", "seven", "0"] {
             assert_eq!(parse_settings(None, None, Some(bad)).retention_days, None, "{bad}");
@@ -1315,7 +1137,6 @@ mod tests {
     fn settings_are_read_from_the_panels_database() {
         let dir = tempfile::tempdir().unwrap();
         let db = PanelDb::open(&dir.path().join("panel.db")).unwrap();
-        // Before the panel made its tables.
         assert_eq!(read_settings(&db).unwrap(), Settings::default());
         db.with(|c| c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"))
             .unwrap();
@@ -1384,8 +1205,6 @@ mod tests {
              MaxRetentionSec=6day\n\
              MaxFileSec=1day\n"
         );
-        // What it sets reads back as "nothing older than N days", and a long
-        // retention does not make more files than journald keeps.
         for days in [7, 8, 29, 30, 31, 90, 365, 3650] {
             let conf = journald_conf(&journald_dropin(days));
             assert_eq!(conf.longest_kept(), Some(u64::from(days) * DAY), "{days}");
@@ -1418,8 +1237,6 @@ mod tests {
         }
     }
 
-    /// `systemd-analyze cat-config systemd/journald.conf` on Ubuntu 24.04
-    /// after the installer set the size limit, shortened.
     const CAT_CONFIG: &str = "# /etc/systemd/journald.conf\n#  This file is part of systemd.\n\n[Journal]\nStorage=persistent\n#Compress=yes\nSystemMaxUse=1G\n#MaxRetentionSec=\n#MaxFileSec=1month\n\n# /usr/lib/systemd/journald.conf.d/syslog.conf\n[Journal]\nForwardToSyslog=yes\n";
 
     #[test]
@@ -1435,13 +1252,10 @@ mod tests {
         assert_eq!(conf.max_use.as_deref(), Some("1G"));
         assert_eq!(conf.longest_kept(), Some(30 * DAY));
 
-        // A later file wins, and an empty value takes a setting back.
         let later = format!("{ours}\n# /etc/systemd/journald.conf.d/99-own.conf\n[Journal]\nMaxRetentionSec=\n");
         assert_eq!(journald_conf(&later).longest_kept(), None);
-        // A limit with the default month-long files keeps up to a month more.
         let coarse = "[Journal]\nMaxRetentionSec=1week\n";
         assert_eq!(journald_conf(coarse).longest_kept(), Some(7 * DAY + DEFAULT_FILE_SECS));
-        // Without time-based rotation a file never has to end.
         assert_eq!(journald_conf("[Journal]\nMaxRetentionSec=1week\nMaxFileSec=0\n").longest_kept(), None);
     }
 
@@ -1451,7 +1265,6 @@ mod tests {
         let start = journal_file_start(name).unwrap();
         assert_eq!(start, UNIX_EPOCH + Duration::from_micros(0x0006_2a1b_2c3d_4e5f));
         assert!(journal_file_start("user-1000@6a1b2c3d4e5f60718293a4b5c6d7e8f9-0000000000012abc-00062a1b2c3d4e5f.journal").is_some());
-        // The file being written to, a damaged one, anything else.
         for other in [
             "system.journal",
             "user-1000.journal",
@@ -1491,40 +1304,32 @@ mod tests {
 
     #[test]
     fn the_journal_part_says_what_holds() {
-        // Nothing wanted, nothing set.
         let part = journal_part(None, &journal(CAT_CONFIG, None, false, Some(200)), &[]);
         assert!(part.ok && part.detail.is_empty(), "{part:?}");
         assert_eq!(part.actual, "The journal has no time limit; it is kept up to 1G.");
         assert_eq!(part.wanted, "No time limit: kept as the system sets it.");
 
-        // Wanted and in force.
         let with_ours = format!("{CAT_CONFIG}\n{}", journald_dropin(7));
         let part = journal_part(Some(7), &journal(&with_ours, Some(true), true, Some(6)), &[]);
         assert!(part.ok, "{part:?}");
         assert_eq!(part.wanted, "Deleted after 7 days.");
         assert_eq!(part.actual, "No journal entry is kept longer than 7 days.");
 
-        // Saved, but journald still runs with what it read at its start.
         let part = journal_part(Some(7), &journal(&with_ours, Some(false), true, Some(6)), &[]);
         assert!(!part.ok && part.detail.contains("restart"), "{part:?}");
         assert_eq!(part.actual, "The limit is saved, but journald still runs with its earlier settings.");
-        // Old files that a vacuum should have taken.
         let part = journal_part(Some(7), &journal(&with_ours, Some(true), true, Some(40)), &[]);
         assert!(!part.ok && part.detail.contains("--vacuum-time=6d"), "{part:?}");
-        // Wanted, not set at all; and set, then overridden by a later file.
         let part = journal_part(Some(7), &journal(CAT_CONFIG, None, false, None), &[]);
         assert!(!part.ok && part.detail.contains("apply again"), "{part:?}");
         let overridden = format!("{with_ours}\n[Journal]\nMaxRetentionSec=1year\n");
         let part = journal_part(Some(7), &journal(&overridden, Some(true), true, None), &[]);
         assert!(!part.ok && part.detail.contains("Another file"), "{part:?}");
-        // Switched off, our file still there.
         let part = journal_part(None, &journal(&with_ours, Some(true), true, None), &[]);
         assert!(!part.ok && part.detail.contains("still there"), "{part:?}");
-        // An operator's own, stricter limit is fine.
         let strict = "[Journal]\nMaxRetentionSec=2day\nMaxFileSec=1day\n";
         assert!(journal_part(Some(7), &journal(strict, None, false, Some(2)), &[]).ok);
 
-        // The text files beside the journal count too.
         let files = [RotateReading {
             target: &SYSTEM_FILES[0],
             kept: "at most 35 days".into(),
@@ -1567,21 +1372,15 @@ mod tests {
         assert!(part.ok && part.detail.is_empty(), "{part:?}");
         assert_eq!(part.actual, "Visitor addresses masked; query strings left out of URLs and referrers.");
 
-        // Saved, not applied yet.
         let part = nginx_part(both, &NginxReading::State { state: stock(), running: true, reloaded: true, pending: true });
         assert!(!part.ok, "{part:?}");
         assert_eq!(part.detail, "The settings are saved but not applied to nginx; apply them again.");
-        // Applied, and nginx.conf's own access_log is one the panel leaves alone.
         let part = nginx_part(both, &nginx_state(stock()));
         assert!(!part.ok && part.detail.contains("/etc/nginx/nginx.conf line 41"), "{part:?}");
-        // Half of what is wanted.
         assert!(!nginx_part(both, &nginx_state(ours(true, false))).ok);
-        // Switched off, still on.
         let part = nginx_part(off, &nginx_state(ours(true, true)));
         assert!(!part.ok && part.detail.contains("apply them again"), "{part:?}");
 
-        // A hand-written vhost with its own log: said, with what to do; no
-        // matter while nothing is wanted.
         let mut own = ours(true, true);
         own.elsewhere.push(at("/etc/nginx/sites-enabled/shop", 3));
         let part = nginx_part(both, &nginx_state(own));
@@ -1592,23 +1391,19 @@ mod tests {
         own.elsewhere.push(at("/etc/nginx/sites-enabled/shop", 3));
         assert!(nginx_part(off, &nginx_state(own)).ok);
 
-        // nginx.conf with a format of the operator's own: named, left alone.
         let mut custom = stock();
         custom.http_full[0].format = Some("main".into());
         let part = nginx_part(both, &nginx_state(custom));
         assert!(!part.ok && part.detail.contains("line 41"), "{part:?}");
         assert_eq!(part.actual, "/etc/nginx/nginx.conf writes the access log in a format of its own (`main`).");
 
-        // Logged twice (a package upgrade put its nginx.conf back).
         let mut twice = ours(true, true);
         twice.http_full.push(at(nginx::NGINX_CONF, 41));
         let part = nginx_part(both, &nginx_state(twice));
         assert!(!part.ok && part.actual.contains("twice"), "{part:?}");
 
-        // Written and tested, but nginx has not reloaded.
         let part = nginx_part(both, &NginxReading::State { state: ours(true, true), running: true, reloaded: false, pending: false });
         assert!(!part.ok && part.detail.contains("Reload nginx"), "{part:?}");
-        // Stopped: nothing is logged the old way either.
         let part = nginx_part(both, &NginxReading::State { state: ours(true, true), running: false, reloaded: false, pending: false });
         assert!(part.ok && part.actual.ends_with("nginx is not running."), "{part:?}");
 
@@ -1618,7 +1413,6 @@ mod tests {
         assert!(!part.ok && part.detail.contains("unknown directive"));
     }
 
-    // The files Ubuntu 24.04's packages install, tabs and all.
     const NGINX_ROTATE: &str = "/var/log/nginx/*.log {\n\tdaily\n\tmissingok\n\trotate 14\n\tcompress\n\tdelaycompress\n\tnotifempty\n\tcreate 0640 www-data adm\n\tsharedscripts\n\tprerotate\n\t\tif [ -d /etc/logrotate.d/httpd-prerotate ]; then \\\n\t\t\trun-parts /etc/logrotate.d/httpd-prerotate; \\\n\t\tfi \\\n\tendscript\n\tpostrotate\n\t\tinvoke-rc.d nginx rotate >/dev/null 2>&1\n\tendscript\n}\n";
     const RSYSLOG_ROTATE: &str = "/var/log/syslog\n/var/log/mail.log\n/var/log/kern.log\n/var/log/auth.log\n/var/log/user.log\n/var/log/cron.log\n{\n\trotate 4\n\tweekly\n\tmissingok\n\tnotifempty\n\tcompress\n\tdelaycompress\n\tsharedscripts\n\tpostrotate\n\t\t/usr/lib/rsyslog/rsyslog-rotate\n\tendscript\n}\n";
     const FAIL2BAN_ROTATE: &str = "/var/log/fail2ban.log {\n\n    weekly\n    rotate 4\n    compress\n    # Do not rotate if empty\n    notifempty\n\n    delaycompress\n    missingok\n    postrotate\n\tfail2ban-client flushlogs 1>/dev/null\n    endscript\n\n    # If fail2ban runs as non-root it still needs to have write access\n    # to logfiles.\n    # create 640 fail2ban adm\n    create 640 root adm\n}\n";
@@ -1645,12 +1439,10 @@ mod tests {
         assert_eq!((global.period, global.rotate), (Some(7), Some(4)));
         assert!(global.stanzas.is_empty());
 
-        // A word of a script is not a directive.
         let script = "/var/log/x.log {\n\tpostrotate\n\t\trotate 99\n\t\tsize 5 }\n\tendscript\n}\n";
         let scan = scan_logrotate(script, false).unwrap();
         assert_eq!((scan.stanzas[0].rotate, &scan.stanzas[0].blocker), (None, &None));
 
-        // Layouts that are refused rather than guessed at.
         for odd in [
             "compress\n/var/log/x.log {\n\tdaily\n}\n",
             "/var/log/x.log { daily }\n",
@@ -1671,10 +1463,8 @@ mod tests {
 # Clearing the setting removes this file.\n\
 /var/log/nginx/*.log {\n\trotate 6\n\tmaxage 7\n\tignoreduplicates\n\tdaily\n\tmissingok\n\tcompress\n\tdelaycompress\n\tnotifempty\n\tcreate 0640 www-data adm\n\tsharedscripts\n\tprerotate\n\t\tif [ -d /etc/logrotate.d/httpd-prerotate ]; then \\\n\t\t\trun-parts /etc/logrotate.d/httpd-prerotate; \\\n\t\tfi \\\n\tendscript\n\tpostrotate\n\t\tinvoke-rc.d nginx rotate >/dev/null 2>&1\n\tendscript\n}\n";
         assert_eq!(render_override(&NGINX_FILES, NGINX_ROTATE, 7, Some(7)).unwrap(), expected);
-        // More than the package's two weeks works the same way.
         let long = render_override(&NGINX_FILES, NGINX_ROTATE, 90, Some(7)).unwrap();
         assert!(long.contains("\trotate 89\n\tmaxage 90\n\tignoreduplicates\n\tdaily\n"), "{long}");
-        // The copy reads back as what it sets.
         let scan = scan_logrotate(&long, false).unwrap();
         assert_eq!((scan.stanzas[0].period, scan.stanzas[0].rotate), (Some(1), Some(89)));
     }
@@ -1682,26 +1472,20 @@ mod tests {
     #[test]
     fn weekly_logs_keep_their_rhythm() {
         let system = &SYSTEM_FILES[0];
-        // One week: only the file being written, which is at most a week old.
         let week = render_override(system, RSYSLOG_ROTATE, 7, Some(7)).unwrap();
         assert!(week.contains("{\n\trotate 0\n\tmaxage 7\n\tignoreduplicates\n\tweekly\n\tmissingok\n"), "{week}");
         assert!(week.contains("/var/log/syslog\n/var/log/mail.log\n"));
-        // 30 days: four weeks fit.
         let month = render_override(system, RSYSLOG_ROTATE, 30, Some(7)).unwrap();
         assert!(month.contains("\trotate 3\n\tmaxage 30\n"), "{month}");
-        // fail2ban's file, with its blank lines, comments and four spaces.
         let f2b = render_override(&SYSTEM_FILES[2], FAIL2BAN_ROTATE, 14, Some(7)).unwrap();
         assert!(f2b.contains("/var/log/fail2ban.log {\n\trotate 1\n\tmaxage 14\n\tignoreduplicates\n\n    weekly\n    compress\n"), "{f2b}");
         assert!(f2b.contains("    # create 640 fail2ban adm\n    create 640 root adm\n}\n"));
 
-        // A block that says nothing takes logrotate.conf's rhythm.
         let silent = "/var/log/x.log {\n\tmissingok\n}\n";
         assert!(render_override(system, silent, 21, Some(7)).unwrap().contains("{\n\trotate 2\n\tmaxage 21\n\tignoreduplicates\n\tmissingok\n"));
-        // Monthly does not fit into 7 days: daily, and the old line goes.
         let monthly = "/var/log/x.log {\n\tmonthly\n\trotate 12\n}\n";
         let daily = render_override(system, monthly, 7, Some(7)).unwrap();
         assert!(daily.contains("{\n\tdaily\n\trotate 6\n\tmaxage 7\n\tignoreduplicates\n}\n"), "{daily}");
-        // Nothing says how often: daily as well.
         assert!(render_override(system, silent, 7, None).unwrap().contains("{\n\tdaily\n\trotate 6\n"));
     }
 
@@ -1756,16 +1540,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let p = |name: &str| d.join(name);
-        // Daily files as logrotate leaves them, 14 kept so far.
         file_aged(&p("access.log"), 0.0);
         for n in 1..=14u32 {
             let ext = if n == 1 { "" } else { ".gz" };
             file_aged(&p(&format!("access.log.{n}{ext}")), f64::from(n) - 0.5);
         }
-        // A log nothing wrote to for a month, and its old copy.
         file_aged(&p("error.log"), 30.0);
         file_aged(&p("error.log.1"), 31.0);
-        // Not logrotate's: never touched, however old.
         file_aged(&p("access.log.2019-backup"), 400.0);
         file_aged(&p("notes.txt.1"), 400.0);
         std::fs::create_dir(p("old.log.1")).unwrap();
@@ -1773,8 +1554,6 @@ mod tests {
 
         let text = format!("{}/*.log {{\n\tdaily\n\trotate 6\n}}\n", d.display());
         let scan = scan_logrotate(&text, false).unwrap();
-        // 7 days, daily: a file last written more than 6 days ago began
-        // more than 7 days ago. .1 to .6 stay, .7 to .14 and error.log.1 go.
         assert_eq!(sweep(&scan, 7, Some(7)), 9);
         let mut left: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
@@ -1795,11 +1574,8 @@ mod tests {
                 "old.log.1",
             ]
         );
-        // Again: nothing left to do.
         assert_eq!(sweep(&scan, 7, Some(7)), 0);
 
-        // Weekly files, 30 days: one last written more than 23 days ago
-        // holds lines older than 30.
         let weekly = tempfile::tempdir().unwrap();
         let w = weekly.path();
         for (n, age) in [(1, 3.0), (2, 10.0), (3, 17.0), (4, 24.0)] {
@@ -1820,9 +1596,6 @@ mod tests {
         assert!(logrotate_errors("error: mariadb:3 bad something\n", &NGINX_FILES).is_empty());
     }
 
-    /// `cargo test -- --ignored the_real_logrotate` on a disposable machine
-    /// with nginx's and logrotate's packages: writes into /etc/logrotate.d
-    /// and /var/log/nginx and takes everything out again.
     #[tokio::test]
     #[ignore = "root only: needs logrotate and nginx's package files; writes to /etc/logrotate.d and /var/log/nginx (cargo test -- --ignored)"]
     async fn the_real_logrotate_takes_the_copy_and_the_package_file_stays() {
@@ -1837,21 +1610,17 @@ mod tests {
         let copy = std::fs::read_to_string(NGINX_FILES.over).unwrap();
         assert!(copy.contains("\trotate 6\n\tmaxage 7\n\tignoreduplicates\n"), "{copy}");
         assert_eq!(std::fs::read(NGINX_FILES.package).unwrap(), package_before);
-        // logrotate reads the directory without an error and rotates the
-        // nginx logs by the copy.
         exec::run("logrotate", ["-d", LOGROTATE_CONF]).await.unwrap();
         assert!(!old.exists() && recent.exists());
         let reading = read_rotate(&NGINX_FILES, Some(7)).unwrap();
         assert!(reading.ok, "{:?}", reading.problems);
         assert_eq!(reading.kept, "at most 7 days");
 
-        // A longer limit than the package's own.
         apply_rotate(&NGINX_FILES, Some(60)).await.unwrap();
         assert!(std::fs::read_to_string(NGINX_FILES.over).unwrap().contains("\trotate 59\n"));
         assert_eq!(read_rotate(&NGINX_FILES, Some(60)).unwrap().kept, "at most 60 days");
         assert!(!read_rotate(&NGINX_FILES, Some(7)).unwrap().ok);
 
-        // Cleared: only the package's file is left, unchanged.
         apply_rotate(&NGINX_FILES, None).await.unwrap();
         assert!(!Path::new(NGINX_FILES.over).exists());
         assert_eq!(std::fs::read(NGINX_FILES.package).unwrap(), package_before);
@@ -1877,11 +1646,6 @@ mod tests {
         (status, serde_json::from_str(json).unwrap_or(serde_json::Value::Null))
     }
 
-    /// `cargo test -- --ignored the_endpoints --nocapture`, by itself, on a
-    /// disposable machine with nginx running from the stock nginx.conf and
-    /// logrotate installed. It turns every setting on through the two routes,
-    /// prints what they answer, and turns everything off again. Where
-    /// journald cannot be restarted (a container) the journal part says so.
     #[tokio::test]
     #[ignore = "root only: applies the privacy settings to this machine's nginx, logrotate and journald, then takes them back (cargo test -- --ignored)"]
     async fn the_endpoints_apply_and_report_on_a_real_machine() {
@@ -1925,8 +1689,6 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        // Before anything is applied: the settings are stored, the system
-        // still does what it did.
         let (code, before) = call(addr, "GET", "/privacy/status", None).await;
         println!("--- status before apply\n{}", serde_json::to_string_pretty(&before).unwrap());
         assert_eq!(code, 200);
@@ -1935,7 +1697,6 @@ mod tests {
         assert_eq!(before["parts"][0]["ok"], false);
         assert_eq!(std::fs::read(nginx::NGINX_CONF).unwrap(), nginx_before);
 
-        // The panel sends `{}`; no body at all is as good.
         let (code, on) = call(addr, "POST", "/privacy/apply", Some("{}")).await;
         println!("--- apply, everything on\n{}", serde_json::to_string_pretty(&on).unwrap());
         assert_eq!(code, 200);
@@ -1952,7 +1713,6 @@ mod tests {
         assert_eq!(part(&read, "nginx_logs"), part(&on, "nginx_logs"));
         assert_eq!(part(&read, "nginx_log_files"), part(&on, "nginx_log_files"));
 
-        // Everything off: what the packages installed, to the byte.
         db.with(|c| c.execute("DELETE FROM settings", [])).unwrap();
         let (code, off) = call(addr, "POST", "/privacy/apply", Some("{}")).await;
         println!("--- apply, everything off\n{}", serde_json::to_string_pretty(&off).unwrap());

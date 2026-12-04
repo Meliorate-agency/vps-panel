@@ -13,14 +13,9 @@ export default function LogTailer({
 }) {
   const [unit, setUnit] = useState<string>(initial || units[0] || "");
   const [lines, setLines] = useState<string[]>([]);
-  // The stream closed (agent restarted, unit refused): said so instead of
-  // the box sitting on its last line as if it were still live.
   const [ended, setEnded] = useState(false);
-  // Bumped by Reconnect to open the stream again.
   const [attempt, setAttempt] = useState(0);
   const boxRef = useRef<HTMLPreElement>(null);
-  // Follow new lines only while the box is scrolled to its end, so reading
-  // back through a busy unit is not yanked down by every new line.
   const atBottom = useRef(true);
 
   useEffect(() => {

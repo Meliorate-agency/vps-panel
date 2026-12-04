@@ -5,16 +5,6 @@ import { createPortal } from "react-dom";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import styles from "@/components/page.module.css";
 
-/**
- * Removes one site's nginx vhost (Delete, Remove from agent, Remove HTTP
- * routing) after a confirm dialog that says what goes and what stays. The
- * dialog is portaled to <body>: inside the Domains table card, whose
- * backdrop-filter is the containing block of its fixed backdrop, it would be
- * placed and clipped by the card instead of the viewport.
- *
- * The action returns `{ ok: false, error }` when the agent refuses; the reason
- * is shown in the dialog, which stays open.
- */
 export default function SiteDeleteButton({
   domain,
   action,
@@ -27,7 +17,6 @@ export default function SiteDeleteButton({
   action: (domain: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   label?: string;
   pendingLabel?: string;
-  /** Dialog heading; "Delete <domain>?" by default. */
   title?: string;
   className?: string;
 }) {

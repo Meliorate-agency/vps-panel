@@ -11,7 +11,6 @@ type LogIp = "full" | "masked";
 type LogQuery = "keep" | "strip";
 type Action = (logIp: string, logQuery: string) => Promise<PrivacySaveResult>;
 
-/** The parts of the agent's report that belong to the retention card. */
 export const RETENTION_PART_IDS = ["journal", "nginx_log_files"];
 
 type Outcome =
@@ -61,11 +60,6 @@ const QUERY_OPTIONS: { value: LogQuery; title: string; text: React.ReactNode }[]
   },
 ];
 
-/**
- * Settings > Privacy > Website logs: whether the web server's access logs
- * hold whole visitor addresses and query strings. One Save for both; under
- * it, what the agent says the server really does.
- */
 export default function PrivacyLogsForm({
   logIp,
   logQuery,
@@ -80,11 +74,8 @@ export default function PrivacyLogsForm({
   const [query, setQuery] = useState<LogQuery>(logQuery);
   const [pending, start] = useTransition();
   const [outcome, setOutcome] = useState<Outcome | null>(null);
-  // Only the newest request may set the outcome.
   const seq = useRef(0);
 
-  // A save re-renders the page with the stored values but keeps this
-  // instance: follow them when they change.
   const seen = useRef(`${logIp}|${logQuery}`);
   useEffect(() => {
     const now = `${logIp}|${logQuery}`;
@@ -108,7 +99,6 @@ export default function PrivacyLogsForm({
         r = { ok: false, error: errorText(e) };
       }
       if (id !== seq.current) return;
-      // In the transition too, so the message and the re-rendered page show together.
       start(() => {
         if (r.ok) {
           const mine = pickParts(r.status, { not: RETENTION_PART_IDS });
@@ -122,7 +112,6 @@ export default function PrivacyLogsForm({
 
   const changed = <T,>(set: (v: T) => void, v: T) => {
     set(v);
-    // A message about the earlier choice no longer applies.
     seq.current++;
     setOutcome(null);
   };
@@ -177,8 +166,6 @@ export default function PrivacyLogsForm({
       </fieldset>
 
       <div className={mail.row}>
-        {/* Enabled with unchanged choices too: saving again is how a part
-            that is not in effect is applied once more. */}
         <button type="submit" className={styles.btn} disabled={pending || unavailable}>
           {pending ? "Saving..." : unchanged ? "Save again" : "Save"}
         </button>

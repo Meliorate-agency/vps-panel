@@ -5,12 +5,6 @@ import styles from "@/components/page.module.css";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * Inline editor for an app's systemd ExecStart (stored as `apps.entrypoint`).
- * Saving rewrites the unit's ExecStart line and restarts the app, so the
- * button is greyed out until the value actually changes - same UX as the
- * repo-URL editor next to it.
- */
 export default function EntrypointForm({
   initialValue,
   action,
@@ -24,8 +18,6 @@ export default function EntrypointForm({
   );
   const [value, setValue] = useState(initialValue);
 
-  // Re-sync when the server value changes (revalidatePath after save makes the
-  // new value the clean baseline).
   useEffect(() => {
     setValue(initialValue);
   }, [initialValue]);

@@ -18,12 +18,7 @@ type Props = {
     prev: UpdateN8nSettingsResult | null,
     fd: FormData,
   ) => Promise<UpdateN8nSettingsResult>;
-  /** Whether the page-load Docker Hub probe for a newer n8n image is on.
-   *  Panel-side preference (not container env), so it renders immediately
-   *  without waiting for getAction. Optional - strips without the /apps
-   *  context omit it and the toggle row simply doesn't render. */
   autoCheck?: boolean;
-  /** Persist the auto-check preference (admin-gated server action). */
   setAutoCheck?: (enabled: boolean) => Promise<void>;
 };
 
@@ -50,14 +45,6 @@ function Spinner() {
   );
 }
 
-/**
- * Optimistic on/off switch for n8n's page-load update probe: flip
- * immediately, persist via the server action, revert on error. No
- * router.refresh() - the action's revalidatePath("/apps") already
- * re-renders the page (card note included) in the action response, and a
- * second refresh would run the Docker Hub probe + git fetches twice.
- * Prop-synced so an external refresh (another tab, failed persist) wins.
- */
 function AutoCheckRow({
   autoCheck,
   setAutoCheck,
@@ -80,7 +67,7 @@ function AutoCheckRow({
       try {
         await setAutoCheck(next);
       } catch {
-        setOn(!next); // revert on failure
+        setOn(!next);
       }
     });
   };
@@ -128,20 +115,6 @@ function AutoCheckRow({
   );
 }
 
-/**
- * Settings button + modal for the n8n quick-install card. Reads the
- * running container's current public-URL env (N8N_HOST / N8N_PROTOCOL /
- * WEBHOOK_URL) and any /domains routing slots pointing at port 5678,
- * then lets the operator pick or paste a public URL. Apply recreates the
- * container with the new env — workflows in n8n_data are preserved.
- * Also hosts the per-app "auto-check for updates" switch (a panel-side
- * preference, rendered above the container settings so it works even when
- * the container env can't be read).
- *
- * UX detail: editing the Public URL field auto-derives Host + Protocol,
- * so the operator only has to fill in one place. The derived values stay
- * visible (read-only) underneath as a sanity check.
- */
 export default function N8nSettings({
   getAction,
   updateAction,
@@ -159,10 +132,6 @@ export default function N8nSettings({
 
   const [publicUrl, setPublicUrl] = useState("");
 
-  // Load once per open. The getAction prop gets a new identity whenever the
-  // page refreshes (another action, a finished task, the n8n auto-check
-  // toggle), and depending on it reloaded the settings and wiped what the
-  // operator had typed.
   useEffect(() => {
     if (!open) return;
     setLoaded(null);
@@ -170,8 +139,6 @@ export default function N8nSettings({
       const r = await getAction();
       setLoaded(r);
       if (r.ok) {
-        // Prefer the explicit WEBHOOK_URL — that's what n8n actually
-        // hands to webhook URLs. Fall back to deriving from host+protocol.
         const initial =
           r.data.webhook_url ||
           (r.data.host && r.data.protocol
@@ -183,10 +150,6 @@ export default function N8nSettings({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // Derive host + protocol from the public URL the operator typed/pasted.
-  // We surface these so the operator sees exactly what's about to land in
-  // the docker run. URL constructor handles "https://x.example.com/foo"
-  // vs "https://x.example.com" vs "x.example.com" (with fallback).
   const derived = useMemo(() => {
     const raw = publicUrl.trim();
     if (!raw) return { host: "", protocol: "", normalizedUrl: "" };
@@ -196,9 +159,6 @@ export default function N8nSettings({
       );
       const proto = u.protocol.replace(":", "");
       const host = u.host;
-      // Always submit a URL with a trailing slash. n8n's webhook generator
-      // appends "/webhook/<id>" without leading slash, so a missing
-      // trailing slash here ends up as "https://hostwebhook/<id>".
       let normalizedUrl = `${proto}://${host}${u.pathname || "/"}`;
       if (!normalizedUrl.endsWith("/")) normalizedUrl += "/";
       return { host, protocol: proto, normalizedUrl };

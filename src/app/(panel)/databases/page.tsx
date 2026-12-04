@@ -63,8 +63,6 @@ const DB_GUI_SLUGS = [
 ] as const;
 
 export default async function DatabasesPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const [users, dbs, recipes, addr] = await Promise.all([
     agent.databases.listUsers().catch(() => []),
@@ -79,16 +77,9 @@ export default async function DatabasesPage() {
   const dbRecipes = recipes.filter(
     (r) =>
       (DB_GUI_SLUGS as readonly string[]).includes(r.slug) &&
-      // pgvector is a Postgres add-on — only surface its card once Postgres
-      // itself is installed; before that the install would just fail.
       (r.slug !== "pgvector" || (postgres?.installed ?? false)),
   );
 
-  // Only fetch Postgres state when the engine is actually installed.
-  // Otherwise the agent's psql shell-out would 500 every page render and
-  // pollute the audit log with spurious errors. Both endpoints fall back
-  // to [] on failure so a transient psql hiccup degrades gracefully
-  // instead of breaking the whole page.
   const [pgRoles, pgDbs, pgvector] = postgres?.installed
     ? await Promise.all([
         agent.postgres.listUsers().catch(() => []),
@@ -133,15 +124,6 @@ export default async function DatabasesPage() {
         </div>
       )}
 
-      {/*
-        MariaDB engine group. Every action below (create database, create
-        user, grant) runs against the MariaDB socket via
-        agent.databases.*. The agent's error mapper even parses MariaDB
-        error codes (1007/1008/1396). The visible engine header is what
-        prevents the "is this Mariadb or Postgres?" confusion the page
-        previously had — sections used to read just "Create database"
-        with no engine cue beyond the page title.
-      */}
       <EngineHeader
         slug="mariadb"
         name="MariaDB"
@@ -149,8 +131,6 @@ export default async function DatabasesPage() {
         description="User and database management on the local MariaDB instance. All actions run as root@localhost via the mysql socket."
       />
 
-      {/* Create + import side by side; auto-fit drops to one column when the
-          content area is too narrow for two ~360px cards (phones, split view). */}
       <div
         style={{
           display: "grid",
@@ -165,13 +145,6 @@ export default async function DatabasesPage() {
           <CreateDbForm action={createDatabaseAction} />
         </div>
 
-        {/*
-          SQL dump import. The whole restore path in one form: the dump
-          streams into Drive's sql-dumps/ via the existing /api/files/upload
-          route (reusing the one nginx location with the multi-GB body
-          carve-out), then the agent pipes it through the mariadb CLI as a
-          background task — see agent/src/handlers/databases.rs::import_sql.
-        */}
         <div className={styles.section} style={{ marginBottom: 0 }}>
           <h2 className={styles.sectionTitle}>Import SQL dump</h2>
           <ImportSqlForm
@@ -189,9 +162,6 @@ export default async function DatabasesPage() {
           { key: "users", label: "Granted users" },
           { key: "actions", label: "", width: "100px" },
         ]}
-        // Rows keyed by name, not position, in all four tables: a drop shifts
-        // the rows below, and an index key moved one row's open dialog or
-        // inline error (Revoke, Password, pgvector) onto the next one.
         rowKey={(_row, i) => dbs[i].name}
         rows={dbs.map((d) => ({
           name: <span className={styles.code}>{d.name}</span>,
@@ -269,19 +239,6 @@ export default async function DatabasesPage() {
         <GrantForm action={grantAction} users={users} databases={dbs} />
       </div>
 
-      {/*
-        PostgreSQL engine group. Mirrors the MariaDB structure: create
-        database, list databases with drop, create role, list roles with
-        drop, grant privileges. All actions shell out to `sudo -u
-        postgres psql` on the agent via peer auth — no connection
-        credentials are needed here.
-
-        Layered grant model: the agent's grant handler doesn't only
-        GRANT on the database (which by itself doesn't actually let the
-        role create or query tables, a common Postgres trap). It also
-        cascades into the public schema and existing tables/sequences
-        for ALL PRIVILEGES — see agent/src/handlers/postgres.rs::grant.
-      */}
       <EngineHeader
         slug="postgresql"
         name="PostgreSQL"
@@ -296,8 +253,6 @@ export default async function DatabasesPage() {
             <CreatePgDbForm action={createPgDatabaseAction} roles={pgRoles} />
           </div>
 
-          {/* scrollX: four columns with two button groups do not fit a phone;
-              the card scrolls sideways instead of running off the page. */}
           <Table
             scrollX
             columns={[
@@ -412,16 +367,6 @@ export default async function DatabasesPage() {
       )}
 
       {pgadmin?.installed && (
-        // The quick-install recipe gives the dpage/pgadmin4 container its
-        // first login (PGADMIN_DEFAULT_EMAIL / PGADMIN_DEFAULT_PASSWORD env
-        // vars in agent/src/handlers/quick_install.rs::PGADMIN). The
-        // password is generated at install and kept in the container's
-        // environment only, so this notice says where to read it. Installs
-        // from before that all got "changeme", which is why the tone is
-        // `warn`: left in place, anyone who can reach the port owns the
-        // Postgres GUI. Rendered as a top-level alert (not wrapped in a
-        // .section card) so it doesn't visually duplicate the engine
-        // group above.
         <div className={styles.section}>
           <div
             style={{
@@ -459,17 +404,6 @@ export default async function DatabasesPage() {
   );
 }
 
-/**
- * Big visual divider that labels the engine each sub-section operates
- * on. Placed at the top of the MariaDB group and again at the top of
- * the PostgreSQL group so the page reads as "two stacked engine apps"
- * rather than a flat list where MariaDB-specific forms could be
- * mistaken for Postgres ones (the actual bug the operator hit).
- *
- * Layout: engine icon + name + installed/not-installed pill, with the
- * description below. Uses an h2 so the screen-reader / outline still
- * surfaces these as primary page landmarks.
- */
 function EngineHeader({
   slug,
   name,

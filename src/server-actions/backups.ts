@@ -8,8 +8,6 @@ import { agentErrorMessage } from "@/lib/redirects";
 
 export type RunBackupResult = { ok: true; taskId: string } | { ok: false; error: string };
 
-/** Returns the refusal (e.g. a backup already running) instead of throwing it
- *  into the page's error screen. */
 export async function runBackupAction(): Promise<RunBackupResult> {
   const s = await requireAdmin();
   try {
@@ -23,7 +21,6 @@ export async function runBackupAction(): Promise<RunBackupResult> {
   }
 }
 
-/** Like runBackupAction, returns the refusal instead of throwing it. */
 export async function restoreBackupAction(snapshot: string, target: string): Promise<RunBackupResult> {
   const s = await requireAdmin();
   try {

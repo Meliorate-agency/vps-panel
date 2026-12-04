@@ -21,7 +21,6 @@ import {
 
 const USER_AGENT = "vps-panel-network/1";
 
-/** A request to another server failed. status 0: it was never answered. */
 export class PeerError extends Error {
   constructor(
     message: string,
@@ -32,13 +31,9 @@ export class PeerError extends Error {
   }
 }
 
-// ------------------------------------------------------------------ outbound
-
-/** POST a signed request to another server and check its signed answer. */
 export async function peerRequest<T extends Record<string, unknown> = Record<string, unknown>>(opts: {
   url: string;
   path: string;
-  /** The recipient's public key: only that server can answer. */
   to: string;
   body: unknown;
   timeoutMs: number;
@@ -92,7 +87,6 @@ export async function peerRequest<T extends Record<string, unknown> = Record<str
   return { data: json as T, rttMs };
 }
 
-/** Ask the server at `url` for its key, signed over a fresh challenge. */
 export async function fetchIdentity(url: string, timeoutMs = 8_000): Promise<{ key: string }> {
   const challenge = randomToken(24);
   const signal = AbortSignal.timeout(timeoutMs);
@@ -119,18 +113,12 @@ export async function fetchIdentity(url: string, timeoutMs = 8_000): Promise<{ k
   return { key: json.key };
 }
 
-/**
- * Look the server's name up through the shared resolver (dns.ts) before
- * fetch does: a name whose DNS hangs then costs one lookup in all, instead
- * of one more stuck lookup per ping. fetch resolves the name again, which
- * is quick for a name that has just answered (systemd-resolved caches it).
- */
 async function resolvesFirst(url: string, signal: AbortSignal): Promise<void> {
   let host: string;
   try {
     host = new URL(url).hostname;
   } catch {
-    return; // fetch reports the bad address
+    return;
   }
   await peerHosts().resolve(host, signal);
 }
@@ -202,20 +190,12 @@ function describeFetchError(e: unknown): string {
   return err?.cause?.message ?? err?.message ?? String(e);
 }
 
-// ------------------------------------------------------------------- inbound
-
 export type SignedRequest = { key: string; nonce: string; body: Record<string, unknown> };
 
-/** nginx sets X-Real-IP; the panel only listens on 127.0.0.1. */
 export function clientIp(req: NextRequest): string {
   return req.headers.get("x-real-ip") || req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
 }
 
-/**
- * Read and check a request from another server: size, rate, signature (made
- * for this server's key, over this method, path and body), clock and nonce.
- * Returns the sender's key and the parsed body, or the error response.
- */
 export async function readSignedRequest(req: NextRequest, perMinute: number): Promise<SignedRequest | Response> {
   const ip = clientIp(req);
   if (blocked(ip)) return peerError(429, "too many bad requests from this address; try again in a few minutes");
@@ -256,7 +236,6 @@ export async function readSignedRequest(req: NextRequest, perMinute: number): Pr
   return { key, nonce, body: body as Record<string, unknown> };
 }
 
-/** A 200 answer signed for the request with `requestNonce`. */
 export function signedJson(data: Record<string, unknown>, requestNonce: string): Response {
   const id = nodeIdentity();
   const text = JSON.stringify(data);
@@ -276,8 +255,6 @@ export function peerError(status: number, error: string, extra: Record<string, u
   return Response.json({ error, ...extra }, { status, headers: { "cache-control": "no-store" } });
 }
 
-// Rate limits and seen nonces, per panel process. On globalThis: the route
-// handlers can be separate module instances.
 type Window = { start: number; count: number };
 type Guard = { windows: Map<string, Window>; nonces: Map<string, number> };
 
@@ -309,7 +286,6 @@ export function overLimit(bucket: string, ip: string, max: number, windowMs: num
   return count(`${bucket}|${ip}`, windowMs, true) > max;
 }
 
-/** A bad signature or join code. Enough of them lock the address out. */
 export function noteFailure(ip: string): void {
   count(`fail|${ip}`, FAILURE_WINDOW_MS, true);
 }
@@ -323,7 +299,6 @@ function replayed(id: string, now: number): boolean {
   if (nonces.has(id)) return true;
   nonces.set(id, now);
   if (nonces.size > 5_000) {
-    // A request is only accepted within MAX_SKEW_MS of its timestamp.
     for (const [k, t] of nonces) if (now - t > 3 * MAX_SKEW_MS) nonces.delete(k);
   }
   return false;

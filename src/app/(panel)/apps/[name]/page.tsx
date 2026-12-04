@@ -42,8 +42,6 @@ export default async function AppDetailPage({
 }: {
   params: Promise<{ name: string }>;
 }) {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const { name } = await params;
   let app;
@@ -58,9 +56,6 @@ export default async function AppDetailPage({
   const stop = stopAppAction.bind(null, name);
   const restart = restartAppAction.bind(null, name);
   const updateRepoUrl = updateAppRepoUrlAction.bind(null, name);
-  // Secrets are for admins only (who are also the only ones the forms let
-  // save): the project env files, and a token in the repository URL
-  // (https://user:token@host/...), which is left out for everyone else.
   const isAdmin = (await getSession())?.role === "admin";
   const savedRepoUrl = (await getAppRepoUrl(name)) ?? "";
   const initialRepoUrl = isAdmin
@@ -74,9 +69,6 @@ export default async function AppDetailPage({
   const isDocker = app.runtime === "docker";
   const setDomain = setAppDomainAction.bind(null, name);
 
-  // Routing slots for the Domain picker (panel apps) and the recovery form
-  // (external apps). Slots bound to another app or sitting on a quick-install
-  // service port are left out entirely, not shown greyed.
   const allSlots = listRoutingSlots();
   const freeSlots = freeSlotsFor(name, allSlots);
   const unavailableSlots = allSlots.flatMap((s) => {
@@ -86,30 +78,18 @@ export default async function AppDetailPage({
   const currentSlot = app.subdomain
     ? { domain: app.subdomain, port: app.port }
     : null;
-  // subdomain '' + port 0 is the marker applyAppRouting writes on unassign.
   const unassigned = !isExternal && !app.subdomain;
 
-  // Project `.env*` files live inside the source dir. Skip the fetch when the
-  // folder doesn't exist (the agent would just 404); the component falls back
-  // to a client-side load + inline error if this comes back null.
-  // External apps get the deploy form's own editor, which loads by itself.
   const initialEnvFiles =
     app.source_dir_state === "missing" || isDocker || isExternal || !isAdmin
       ? null
       : await agent.apps.listEnvFiles(name).catch(() => null);
 
-  // Snapshot the git state for the Updates section. Skip for external apps
-  // (no panel-managed repo URL stored) and skip when there's no code on
-  // disk — git would just error.
   let gitStatus: GitStatusResp | undefined;
-  // A Docker app built from Git has a checkout like a Node app.
   if (!isExternal && (!isDocker || app.docker_build) && !sourceMissing) {
     gitStatus = await agent.apps.gitStatus(name).catch(() => undefined);
   }
 
-  // Recovery form needs port-mode sites (routing slots) + root deploy keys —
-  // same data shape /apps/new uses. Only fetch when actually rendering
-  // the form to keep panel-managed page loads cheap.
   let portSites: PortSiteRow[] = [];
   let rootKeypairs: string[] = [];
   if (isExternal) {
@@ -126,9 +106,6 @@ export default async function AppDetailPage({
   }
 
   if (isExternal) {
-    // The panel writes the app row only on Deploy, so an app pulled /
-    // installed / built from the deploy form but not deployed yet lands here
-    // too. Without a unit of its own it is that, not someone else's app.
     const notDeployed = !app.active;
     return (
       <div>
@@ -193,9 +170,6 @@ export default async function AppDetailPage({
           </div>
         </div>
 
-        {/* The deploy form carries the Project env files editor itself
-            once the folder has code; a second one here showed every file
-            twice. */}
         <div className={styles.section}>
           <h2 className={styles.sectionTitle}>
             {notDeployed ? "Finish deploying" : "Set up panel management"}
@@ -229,8 +203,6 @@ export default async function AppDetailPage({
       getSession(),
       agent.docker.status().catch(() => ({ installed: false, running: false, version: null })),
     ]);
-    // The env file holds secrets: read it for admins only, who are also the
-    // only ones the settings form would let save.
     const canManage = session?.role === "admin";
     const env = canManage ? await agent.apps.getEnv(name).then((r) => r.env).catch(() => []) : [];
     const spec = info?.spec;
@@ -400,7 +372,6 @@ export default async function AppDetailPage({
         <div
           style={{
             display: "grid",
-            // Side by side while both fit, one above the other on a phone.
             gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))",
             gap: 16,
             alignItems: "stretch",
@@ -565,7 +536,6 @@ export default async function AppDetailPage({
       <div
         style={{
           display: "grid",
-          // Side by side while both fit, one above the other on a phone.
           gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))",
           gap: 16,
           alignItems: "stretch",

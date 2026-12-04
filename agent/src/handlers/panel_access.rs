@@ -1,11 +1,3 @@
-//! Panel access allowlist (Settings > Panel access): which client addresses
-//! nginx lets through to the panel, the MCP endpoint included. Every server
-//! block of the panel vhost includes ACCESS_CONF; with no entries the file
-//! only holds a comment and nothing is restricted. The setting used to be
-//! stored and never applied.
-//!
-//! Locked out (a new home IP)? On the server: `vps-panel-agent access-reset`.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
@@ -25,7 +17,6 @@ pub struct AccessReq {
     pub entries: Vec<String>,
 }
 
-/// `1.2.3.4`, `10.0.0.0/8` or `2001:db8::/32`, normalized.
 pub fn parse_entry(s: &str) -> Option<String> {
     let s = s.trim();
     let (addr, prefix) = match s.split_once('/') {
@@ -53,14 +44,10 @@ pub fn render(entries: &[String]) -> String {
     for e in entries {
         out.push_str(&format!("allow {e};\n"));
     }
-    // The box itself (health checks, curl on the server) always gets in.
     out.push_str("allow 127.0.0.1;\nallow ::1;\ndeny all;\n");
     out
 }
 
-/// Add the include after every `server_name` line of a vhost that has none.
-/// On the HTTP-to-HTTPS redirect block it is harmless: `return 301` runs
-/// before nginx checks access, and the ACME location says `allow all`.
 pub fn with_include(body: &str) -> Option<String> {
     if body.contains("vps-panel-access.conf") {
         return None;
@@ -77,7 +64,6 @@ pub fn with_include(body: &str) -> Option<String> {
     Some(out)
 }
 
-/// Vhosts that include the file fail `nginx -t` without it.
 pub async fn ensure_file() -> AgentResult<()> {
     if !Path::new(ACCESS_CONF).exists() {
         fs_atomic::write(Path::new(ACCESS_CONF), EMPTY_BODY.as_bytes(), 0o644).await?;
@@ -85,8 +71,6 @@ pub async fn ensure_file() -> AgentResult<()> {
     Ok(())
 }
 
-/// Files in sites-available whose first line is the `# vps-panel-host:`
-/// marker every panel vhost writer puts there.
 async fn panel_vhosts() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(mut rd) = tokio::fs::read_dir(SITES_AVAILABLE).await else {
@@ -107,7 +91,6 @@ async fn panel_vhosts() -> Vec<PathBuf> {
     out
 }
 
-/// PUT /system/panel-access
 pub async fn set(Json(req): Json<AccessReq>) -> AgentResult<Json<OkResponse>> {
     let mut entries: Vec<String> = Vec::new();
     for raw in req.entries.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {

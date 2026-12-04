@@ -7,10 +7,6 @@ import type { ActionResult, InvitePreview } from "@/server-actions/networks";
 
 type Preview = { ok: true; invite: InvitePreview } | { ok: false; error: string };
 
-/**
- * Paste a join code, see where it leads (the network, its owner's address
- * and key fingerprint), then join. Nothing leaves this server before Join.
- */
 export default function JoinNetworkForm({
   preview,
   join,
@@ -20,7 +16,6 @@ export default function JoinNetworkForm({
   preview: (code: string) => Promise<Preview>;
   join: (code: string) => Promise<ActionResult>;
   disabled: boolean;
-  /** Called after joining (the network shows up below). */
   onDone?: () => void;
 }) {
   const [code, setCode] = useState("");

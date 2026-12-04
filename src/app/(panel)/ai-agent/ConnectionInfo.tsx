@@ -7,26 +7,12 @@ import pageStyles from "@/components/page.module.css";
 import local from "./page.module.css";
 
 type Props = {
-  /** Whether a token is set (DB or env). When false, the endpoint
-   *  returns 503 to clients and we explain how to enable it. */
   enabled: boolean;
-  /** Fully-qualified URL of the MCP endpoint, e.g.
-   *  https://panel.example.com/api/mcp. */
   endpoint: string;
-  /** Bearer-token to embed in the Claude Desktop config snippet. The
-   *  DB-stored plaintext when source==="db"; the literal string
-   *  `<YOUR_MCP_TOKEN>` when source==="env" (we don't surface
-   *  process.env); null when MCP is disabled. */
   token: string | null;
-  /** Where the active token came from, for the source pill. */
   tokenSource: "db" | "env" | null;
 };
 
-/**
- * Top card on /ai-agent. Shows whether MCP is enabled, the endpoint URL,
- * the active bearer token (when DB-managed), and one-click copy buttons
- * for the raw URL + a ready-to-paste Claude Desktop config snippet.
- */
 export default function ConnectionInfo({ enabled, endpoint, token, tokenSource }: Props) {
   const [copied, setCopied] = useState<"url" | "snippet" | null>(null);
 
@@ -43,7 +29,6 @@ export default function ConnectionInfo({ enabled, endpoint, token, tokenSource }
 
   function copy(kind: "url" | "snippet", text: string) {
     void copyText(text).then((ok) => {
-      // Not copied: the text is on-screen for manual copy.
       if (!ok) return;
       setCopied(kind);
       window.setTimeout(() => setCopied(null), 1500);

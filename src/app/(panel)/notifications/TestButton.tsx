@@ -5,10 +5,6 @@ import styles from "@/components/page.module.css";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/** Sends a test message through one channel and shows whether it went out.
- *  `sentLabel` replaces "Sent" (email only reaches the local Postfix here).
- *  `children` (the row's other buttons) sit beside it, and the result goes
- *  on its own line below so a long answer does not squeeze them. */
 export default function TestButton({
   action,
   sentLabel = "Sent",

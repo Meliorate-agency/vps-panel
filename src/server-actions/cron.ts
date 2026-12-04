@@ -23,13 +23,10 @@ export async function createCronAction(
     revalidatePath("/cron");
     return { ok: true };
   } catch (e: unknown) {
-    // The agent's sentence, not `agent 400: {json}`.
     return { ok: false, error: agentErrorMessage(e).replace(/^(conflict|invalid input): /, "") };
   }
 }
 
-// Returns the agent's refusal: thrown, its message is replaced by Next in a
-// production build and the operator gets the page's error screen.
 export async function deleteCronAction(id: string): Promise<ActionResult> {
   const s = await requireAdmin();
   try {

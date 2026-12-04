@@ -26,10 +26,6 @@
   box-shadow: 0 0 0 1px var(--accent);
 }
 
-/* A miniature of the panel rather than a plain colour block: the accent
-   gradient sitting on that theme's own card surface, over that theme's own
-   border. The chrome is most of what a preset changes, so a bare accent
-   swatch would hide the difference between the loud and the calm variants. */
 .chip {
   position: relative;
   height: 34px;
@@ -76,8 +72,6 @@
   gap: 8px;
 }
 
-/* The native picker is styled down to a plain square: browsers render the
-   default control at wildly different sizes and with a chrome border. */
 .picker {
   width: 42px;
   height: 34px;
@@ -358,8 +352,6 @@
   margin: 4px 0 6px;
 }
 
-/* Saved themes share the built-in chip so the two grids read as one control;
-   the left rail is the only thing marking them as yours. */
 .swatchSaved {
   border-left: 2px solid var(--border-strong);
 }

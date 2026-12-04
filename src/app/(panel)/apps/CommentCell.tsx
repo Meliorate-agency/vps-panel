@@ -8,12 +8,6 @@ type Result = { ok: true } | { ok: false; error: string };
 
 const MAX_LEN = 200;
 
-/**
- * The editable Comment cell on /apps. Click (or Enter on the focused cell) to
- * edit; Enter or leaving the field saves, Escape cancels. The new text shows
- * at once and goes back to the old one if the save fails (the error is the
- * cell's tooltip). An empty comment clears it.
- */
 export default function CommentCell({
   appName,
   comment,
@@ -25,13 +19,11 @@ export default function CommentCell({
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(comment);
-  // What the cell shows: the saved comment, or the one being saved.
   const [shown, setShown] = useState(comment);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // A refresh brings the stored comment (another tab, another user).
   const [lastServer, setLastServer] = useState(comment);
   if (comment !== lastServer && !pending) {
     setLastServer(comment);

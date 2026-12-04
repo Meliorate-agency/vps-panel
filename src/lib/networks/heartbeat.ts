@@ -20,11 +20,6 @@ import {
 } from "./store";
 import { membersExcept, pushRoster, takeDissolved, takeRoster } from "./sync";
 
-/**
- * Every 10 s: ping every member of every network this server is in, then
- * send the offline / back online alerts (Notifications). Started once per
- * panel process, from src/instrumentation.ts.
- */
 export function startHeartbeat(): void {
   const g = globalThis as { __vpsnetHeartbeat?: ReturnType<typeof setInterval> };
   if (g.__vpsnetHeartbeat) return;
@@ -32,7 +27,6 @@ export function startHeartbeat(): void {
   let busy = false;
   let beats = 0;
   g.__vpsnetHeartbeat = setInterval(() => {
-    // A slow round (every ping waits up to 5 s) skips a beat, never stacks.
     if (busy) return;
     busy = true;
     tick(startedAt, beats++ % 6 === 0)
@@ -76,10 +70,7 @@ async function ping(net: NetworkRow, m: MemberRow, name: string, stats: PeerStat
       name: nameOrNull(data.name),
       stats: cleanStats(data.stats),
     });
-    // It holds a newer member list than this server.
     if (data.roster !== undefined) takeRoster(data.roster, data.sig, `heartbeat to ${m.url}`);
-    // It missed a change (it could not reach the owner): the owner hands
-    // the list over.
     if (
       net.owner_key === nodeIdentity().publicKey &&
       typeof data.rosterVersion === "number" &&
@@ -90,7 +81,6 @@ async function ping(net: NetworkRow, m: MemberRow, name: string, stats: PeerStat
   } catch (e) {
     recordOutbound(net.id, m.public_key, { ok: false, error: e instanceof Error ? e.message : String(e) });
     if (!(e instanceof PeerError) || m.public_key !== net.owner_key) return;
-    // The owner removed this server while it could not be told.
     if (e.status === 403 && applyRemoval(net.id, e.body?.removed)) {
       writeAudit({
         actorId: null,
@@ -100,22 +90,12 @@ async function ping(net: NetworkRow, m: MemberRow, name: string, stats: PeerStat
         message: `the network's owner removed this server (via=heartbeat to ${m.url})`,
       });
     }
-    // The owner deleted the network while this server could not be told:
-    // its 404 carries the last member list. Without it this server kept the
-    // network, showed every member offline and sent the alerts.
     if (e.status === 404 && e.body?.roster !== undefined) {
       takeDissolved(net.id, e.body.roster, e.body.sig, `heartbeat to ${m.url}`);
     }
   }
 }
 
-/**
- * The panel's host name changed since this server joined (Settings > Panel
- * hostname): the others still ping the old address. Once it answers at the
- * new one with this server's key, the owner updates its own entry; a member
- * asks the owner to (a join with its key and no code, which the owner
- * checks the same way).
- */
 async function readdress(net: NetworkRow, me: string, name: string): Promise<void> {
   const self = getMember(net.id, me);
   const own = ownUrl();
@@ -154,15 +134,10 @@ function checkAlerts(startedAt: number, me: string, self: string): void {
   const now = Date.now();
   for (const net of listNetworks()) {
     const members = listMembers(net.id);
-    // When this server joined: the roster gives each member the time IT
-    // joined, days ago for the old ones, so a server that had just joined
-    // reported them offline before its first ping had a chance.
     const myJoin = members.find((x) => x.public_key === me)?.joined_at ?? 0;
     for (const m of members) {
       if (m.public_key === me) continue;
       const seen = lastSeen(m);
-      // Nobody had a chance to ping in the first minute after a restart
-      // or after joining.
       const down = now - Math.max(seen ?? 0, m.joined_at, myJoin, startedAt) >= OFFLINE_MS;
       const name = m.live_name || m.name;
       if (down && m.alerted_at === null) {

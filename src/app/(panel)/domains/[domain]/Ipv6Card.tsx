@@ -21,13 +21,6 @@ type Details =
 
 type SwitchOutcome = { ok: true; enabled: boolean } | { ok: false; error: string };
 
-/**
- * The IPv6 card on a domain's page: the switch, what on means for the zone
- * (its records, present or missing), whether IPv6 will work (the checks) and
- * the agent's notes. The read does DNS lookups and takes seconds, so the page
- * renders without it and this card asks for it once it is up; the zone list's
- * flag (`initialEnabled`) shows the state until then.
- */
 export default function Ipv6Card({
   domain,
   initialEnabled,
@@ -35,7 +28,6 @@ export default function Ipv6Card({
   setAction,
 }: {
   domain: string;
-  /** From the zone list; undefined from an agent older than the switch. */
   initialEnabled: boolean | undefined;
   readAction: ReadAction;
   setAction: SetAction;
@@ -47,11 +39,8 @@ export default function Ipv6Card({
   const [outcome, setOutcome] = useState<SwitchOutcome | null>(null);
   const [confirm, setConfirm] = useState<"on" | "off" | null>(null);
   const switchSeq = useRef(0);
-  // Counts switches that succeeded: a read that started before one holds
-  // the old state and must not replace the switch's result.
   const switched = useRef(0);
 
-  // Not a transition: the switch must not wait for a slow read.
   const read = async () => {
     const id = ++readSeq.current;
     const before = switched.current;
@@ -72,7 +61,6 @@ export default function Ipv6Card({
 
   useEffect(() => {
     void read();
-    // Once per domain; "Check again" reads again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [domain]);
 
@@ -93,8 +81,6 @@ export default function Ipv6Card({
         r = { ok: false, error: errorText(e) };
       }
       if (id !== switchSeq.current) return;
-      // In the transition too, so the message, the new state and the
-      // re-rendered records table show together.
       startSwitch(() => {
         setConfirm(null);
         if (r.ok) {
@@ -114,7 +100,6 @@ export default function Ipv6Card({
       setConfirm("off");
       return;
     }
-    // Every check ok: no question to ask.
     if (data && problems.length === 0) run(true);
     else setConfirm("on");
   };
@@ -274,7 +259,6 @@ export default function Ipv6Card({
         onConfirm={() => run(true)}
         onCancel={() => setConfirm(null)}
       >
-        {/* The checks came back while the question was open, all ok. */}
         {data && problems.length === 0 ? (
           <p className={local.dialogText}>Every check passed.</p>
         ) : data ? (
@@ -320,7 +304,6 @@ function RecordList({ records, enabled }: { records: DomainIpv6Record[]; enabled
         <li key={`${r.type}-${r.name}-${i}`} className={local.record}>
           <span className={local.recordBadge}>
             {r.present ? (
-              // Present while off: a leftover the operator should know about.
               <StatusBadge text="present" tone={enabled ? "ok" : "warn"} />
             ) : enabled ? (
               <StatusBadge text="missing" tone="warn" />
@@ -339,7 +322,6 @@ function RecordList({ records, enabled }: { records: DomainIpv6Record[]; enabled
   );
 }
 
-/** The switch-off confirmation: which records go. */
 function RemovedRecords({ data, domain }: { data: DomainIpv6 | null; domain: string }) {
   if (!data) {
     return (

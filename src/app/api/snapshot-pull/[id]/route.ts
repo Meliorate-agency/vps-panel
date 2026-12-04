@@ -19,25 +19,9 @@ import { relaySnapshotFile } from "@/lib/serverSnapshots/relay";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-/**
- * A server snapshot, pulled by another server with a one-time link
- * (Backups > Server snapshot > Link). Public: nginx lets this exact path
- * through from any address, past Settings > Panel access, so a freshly
- * installed panel elsewhere can fetch the file directly. Every request
- * carries the link's secret (Authorization: Bearer) and the pulling
- * server's client id (X-Snapshot-Client); the first one binds the link.
- *
- *   HEAD    size, sha256, format and panel commit, before any byte moves
- *   GET     the file, with Range so a broken transfer resumes
- *   DELETE  "done": the link closes
- */
-
 const CLIENT_ID = /^[A-Za-z0-9_-]{16,64}$/;
-/** Requests per minute from one address (a resuming client retries). */
 const PER_MINUTE = 60;
-/** How much one link may serve, in multiples of the file. */
 const MAX_SERVED_FACTOR = 3;
-/** bytes_served is written in steps of this, and at the end. */
 const COUNT_STEP = 64 * 1024 * 1024;
 
 function plain(status: number, message: string): Response {
@@ -50,7 +34,6 @@ async function authorize(req: NextRequest, id: string): Promise<Authorized | Res
   const ip = clientIp(req);
   if (blocked(ip)) return plain(429, "too many bad requests from this address; try again in a few minutes");
   if (overLimit("snapshot-pull", ip, PER_MINUTE, 60_000)) return plain(429, "too many requests");
-  // Unknown link and wrong secret look the same from outside.
   const notFound = () => plain(404, "no such link");
   if (!LINK_ID.test(id)) return notFound();
   const auth = req.headers.get("authorization") ?? "";

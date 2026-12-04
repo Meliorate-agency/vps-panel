@@ -25,9 +25,6 @@ const SECTIONS: { group: string; items: NavItem[] }[] = [
     ],
   },
   {
-    // Drive deep-links into the Files browser's `drive` root. Same machinery,
-    // separate entry: "my files" and "the server's guts" are different jobs
-    // and shouldn't share a starting point.
     group: "Storage",
     items: [
       { href: "/files/drive", label: "Drive", icon: "drive" },
@@ -79,9 +76,6 @@ export default function Sidebar({ mcpOn }: { mcpOn: boolean }) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
 
-  // Longest match wins. A plain per-item prefix test would light up BOTH
-  // "Drive" (/files/drive) and "Files" (/files) while browsing the drive,
-  // since /files/drive is prefixed by /files.
   const activeHref = useMemo(() => {
     let best = "";
     for (const section of SECTIONS) {
@@ -177,7 +171,6 @@ function SidebarLinkLabel({
 }: {
   icon: NavIconName;
   label: string;
-  /** A feature switched on or off, shown as a badge after the label. */
   status?: "on" | "off";
 }) {
   const { pending } = useLinkStatus();
@@ -194,7 +187,6 @@ function SidebarLinkLabel({
   );
 }
 
-/** A green check (on) or a red dash (off) in a filled circle. */
 function StatusBadge({ on }: { on: boolean }) {
   const text = on ? "Enabled" : "Disabled";
   return (

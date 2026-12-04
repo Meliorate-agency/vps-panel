@@ -9,11 +9,6 @@ type Result =
   | { ok: true; data?: { added: number } }
   | { ok: false; error: string };
 
-/**
- * Add a forwarder: an address (or the domain's catch-all) and where its mail
- * goes. Only domains that receive mail here are offered: Postfix ignores a
- * forwarder on any other domain.
- */
 export default function ForwarderForm({
   action,
   domains,
@@ -21,18 +16,12 @@ export default function ForwarderForm({
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
   domains: string[];
 }) {
-  // A refused forwarder keeps the fields, the catch-all box included (React
-  // reset unchecked it while the form still sent a catch-all).
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
   const [localpart, setLocalpart] = useState("");
   const [picked, setDomain] = useState(domains[0] ?? "");
-  // The list can change under the mounted form: the first mailbox brings the
-  // first domain (while `picked` is still ""). A picked domain that is gone
-  // falls back to the first one, as the <select> shows it.
   const domain = domains.includes(picked) ? picked : (domains[0] ?? "");
   const [catchAll, setCatchAll] = useState(false);
   const [destinations, setDestinations] = useState("");
-  // A forwarder that went in clears the form for the next one.
   useEffect(() => {
     if (state?.ok) {
       setLocalpart("");

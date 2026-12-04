@@ -11,15 +11,8 @@ export async function GET(
   { params }: { params: Promise<{ unit: string }> },
 ) {
   const session = await getSession();
-  // Reject both unauthenticated and pre-TOTP (needsTotp) sessions: pages and
-  // server actions redirect needsTotp sessions to /totp, but these API routes
-  // are a separate surface — without this check a password-only session could
-  // stream live logs / read tasks before completing 2FA, defeating the second
-  // factor for the read/stream API.
   if (!session || session.needsTotp)
     return new Response("unauthorized", { status: 401 });
-  // Logs can carry mailbox usernames, client IPs, env values and build
-  // secrets: admins only, like everything else that exposes the server.
   if (session.role !== "admin") return new Response("admins only", { status: 403 });
   const { unit } = await params;
   if (!/^[a-zA-Z0-9_.@:\-]{1,200}$/.test(unit)) {
@@ -28,9 +21,6 @@ export async function GET(
   const lines = req.nextUrl.searchParams.get("lines") || "200";
   const path = `/logs/${encodeURIComponent(unit)}/stream?lines=${encodeURIComponent(lines)}`;
 
-  // The upstream agent request, so a closed browser tab can end it. Without
-  // cancel() every log view left an agent connection and a journalctl -f
-  // running on the server.
   let upstream: http.ClientRequest | null = null;
   const stream = new ReadableStream<Uint8Array>({
     cancel() {
@@ -53,7 +43,6 @@ export async function GET(
               new TextEncoder().encode(`event: error\ndata: agent ${res.statusCode}\n\n`),
             );
             controller.close();
-            // Discard the error body, or the agent connection stays open.
             res.resume();
             return;
           }
@@ -61,19 +50,18 @@ export async function GET(
             try {
               controller.enqueue(new Uint8Array(chunk));
             } catch {
-              // closed
             }
           });
           res.on("end", () => {
-            try { controller.close(); } catch { /* */ }
+            try { controller.close(); } catch {}
           });
           res.on("error", (e) => {
-            try { controller.error(e); } catch { /* */ }
+            try { controller.error(e); } catch {}
           });
         },
       );
       r.on("error", (e) => {
-        try { controller.error(e); } catch { /* */ }
+        try { controller.error(e); } catch {}
       });
       upstream = r;
       req.signal.addEventListener("abort", () => r.destroy(), { once: true });

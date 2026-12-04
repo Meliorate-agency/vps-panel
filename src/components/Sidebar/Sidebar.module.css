@@ -2,8 +2,6 @@
   width: 232px;
   background: var(--bg-elev-solid);
   border-right: 1px solid var(--border);
-  /* Extra room below the last link so it never sits on the bottom edge when
-   * the list scrolls. */
   padding: 16px 12px 50px;
   display: flex;
   flex-direction: column;
@@ -102,9 +100,6 @@
   gap: 9px;
 }
 
-/* Icons inherit colour from the row, so hover/active recolour them for free.
- * They sit one step dimmer than the label at rest: the label is what you read,
- * the icon is what you aim at. */
 .linkIcon {
   flex-shrink: 0;
   width: 16px;
@@ -145,9 +140,6 @@
   }
 }
 
-/* On / off badge after a label (MCP): a filled circle with a white check
-   or dash. Its own colours, not the row's: it must read the same at rest,
-   on hover and on the active row. */
 .statusBadge {
   flex-shrink: 0;
   width: 14px;

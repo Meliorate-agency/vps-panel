@@ -16,8 +16,6 @@ export const dynamic = "force-dynamic";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function formatLongDate(day: string, tz: string): string {
-  // Day is "YYYY-MM-DD" in the configured tz. Render at noon UTC of that
-  // calendar day so the extracted weekday is unambiguous around DST.
   const d = new Date(`${day}T12:00:00Z`);
   if (Number.isNaN(d.getTime())) return day;
   return d.toLocaleDateString(undefined, {
@@ -34,24 +32,19 @@ export default async function TasksPage({
 }: {
   searchParams: Promise<{ day?: string }>;
 }) {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const sp = await searchParams;
   const tz = getPanelTimezone();
   const today = todayForTasks();
   const requestedDay = sp.day && DATE_RE.test(sp.day) ? sp.day : null;
 
-  const days = listTaskDays(); // newest -> oldest
+  const days = listTaskDays();
   const newestWithTasks = days[0] ?? null;
   const oldestWithTasks = days[days.length - 1] ?? null;
 
-  // Default to the newest day that has tasks; fall back to today on a fresh
-  // install with no tasks yet. Clamp pasted future URLs to today.
   let currentDay = requestedDay ?? newestWithTasks ?? today;
   if (currentDay > today) currentDay = today;
 
-  // Prev = older day with tasks.
   let prevDay: string | null = null;
   for (const d of days) {
     if (d < currentDay) {
@@ -60,7 +53,6 @@ export default async function TasksPage({
     }
   }
 
-  // Next = newer day with tasks, capped at today.
   let nextDay: string | null = null;
   for (let i = days.length - 1; i >= 0; i--) {
     if (days[i] > currentDay) {

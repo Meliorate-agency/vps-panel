@@ -19,10 +19,6 @@ export default function AdminEmailForm({
 
   useEffect(() => {
     if (state?.ok === true) {
-      // The action revoked our session — the cookies are gone, so any client
-      // navigation will land on /login anyway. Push there explicitly so the
-      // user gets the "log in with your new email" affordance immediately
-      // instead of trying to click around the stale UI.
       router.push("/login");
     }
   }, [state, router]);

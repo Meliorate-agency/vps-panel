@@ -1,5 +1,3 @@
-/* Domain names never wrap: a long subdomain widens its column and the table
-   scrolls inside its card (Table scrollX="content"). */
 .apexCell {
   display: inline-flex;
   align-items: center;

@@ -71,8 +71,6 @@ import Ipv6Section, { loadIpv6Status } from "./Ipv6Section";
 export const dynamic = "force-dynamic";
 
 export default async function SettingsPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const session = await getSession();
   const ipAllowlist = await getSetting("panel.ip_allowlist", "");
@@ -83,17 +81,13 @@ export default async function SettingsPage() {
   const acmeEmail = await getSetting("panel.acme_email", "");
   const nsPair = await getSetting("dns.ns_pair", "");
   const panelTimezone = await getSetting("panel.timezone", "UTC");
-  // ThemeForm parses this itself and tolerates anything, including the bare
-  // hex the setting held before the dials and per-shade pins existed.
   const theme =
     (await getSetting(THEME_SETTING_KEY, "")) ||
     (await getSetting(ACCENT_SETTING_KEY, ""));
   const savedThemes = getThemeLibrary();
   const tabTitle = await getSetting(TAB_TITLE_KEY, "");
-  // Metadata only: the token itself is stored as a hash.
   const mcpInfo = getMcpTokenInfo();
   const mcpEnvFallback = config.mcpToken !== null;
-  // No made-up defaults on failure: a form showing guesses would save them.
   const sshConfig = await agent.ssh
     .getConfig()
     .catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }));
@@ -103,15 +97,11 @@ export default async function SettingsPage() {
   const hostname = await agent.system
     .hostname()
     .catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }));
-  // Offered as the server hostname in one click; not in IP-only mode.
   const panelHostName = config.panelHost && !isIP(config.panelHost) ? config.panelHost : null;
   const mailIp = await loadMailIpSettings();
   const privacy = await loadPrivacy();
   const ipv6 = await loadIpv6Status();
   const pdnsZones = await agent.dns.listZones().catch(() => []);
-  // Cert status for the panel host so PanelHostForm can show "SSL · Nd"
-  // instead of just an "Issue cert" button when a cert already exists.
-  // Skip the lookup in IP-only mode (no FQDN to query).
   const panelHostCertStatus = config.panelHost
     ? await agent.sites
         .status(config.panelHost)
@@ -432,7 +422,6 @@ export default async function SettingsPage() {
           id: "privacy",
           label: "Privacy",
           anchors: ["privacy-logs", "privacy-retention", "privacy-lookups", "privacy-request"],
-          // The personal data request is for admins: not rendered for anyone else.
           content: <PrivacySection data={privacy} isAdmin={session?.role === "admin"} />,
         },
         {

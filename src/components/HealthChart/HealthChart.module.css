@@ -46,7 +46,6 @@
   filter: drop-shadow(0 0 4px rgba(var(--accent-rgb), 0.4));
 }
 
-/* Half of the chart's range, so the line's height reads as a level. */
 .grid {
   stroke: var(--border);
   stroke-width: 1;

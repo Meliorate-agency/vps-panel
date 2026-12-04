@@ -4,16 +4,9 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import styles from "@/components/page.module.css";
 
-/**
- * "Deploy app" entrypoint on /apps. Click opens a centered modal with two
- * source-method cards: GitHub Pull (/apps/new?method=github, a Node app) and
- * Docker (/apps/new?method=docker, an image from a registry).
- */
 export default function DeployMethodButton() {
   const [open, setOpen] = useState(false);
 
-  // Body scroll lock + ESC handling, matching the rest of the panel's
-  // dialogs. Backdrop click closes; X button closes; ESC closes.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -245,10 +238,6 @@ function MethodCard({
   );
 }
 
-// Official GitHub Octocat mark, simplified. Public-domain shape used widely
-// in service-picker UIs (the GitHub logo is a registered trademark; this
-// rendering matches their published brand guidelines for a monochrome
-// "mark" usage at this size).
 function GitHubLogo() {
   return (
     <svg
@@ -268,9 +257,6 @@ function GitHubLogo() {
   );
 }
 
-// Docker moby whale silhouette, simplified outline. Same brand-guidelines
-// argument as above; this is the standard monochrome mark Docker publishes
-// for app integrators.
 function DockerLogo() {
   return (
     <svg

@@ -1,23 +1,4 @@
-/* Sidebar nav glyphs.
- *
- * Hand-drawn rather than pulled from an icon package: the panel ships no icon
- * dependency and this set is twenty marks, not two thousand.
- *
- * House rules for anything added here:
- *   - 24x24 viewBox, artwork inside 2.5..21.5, whole/half-pixel coordinates.
- *   - Outline geometry only. stroke, width, caps and joins come from <NavIcon>
- *     below, so the glyphs themselves carry no stroke attributes. The one
- *     exception is a solid indicator dot, which sets fill="currentColor".
- *   - currentColor throughout, never a literal colour: Sidebar.module.css
- *     recolours the icon on hover and for the active row, and the whole panel
- *     is re-themed from a single operator-chosen accent.
- *   - Silhouettes must stay distinct. These render 16px tall, stacked ~6px
- *     apart in one column, so "a rounded rect with something in it" is a
- *     shape the set can afford maybe twice.
- */
-
 const GLYPHS = {
-  // Bento panels, deliberately uneven - an even 2x2 grid reads as "apps".
   dashboard: (
     <>
       <rect x="3.5" y="3.5" width="6.5" height="8.5" rx="1.5" />
@@ -26,7 +7,6 @@ const GLYPHS = {
       <rect x="3.5" y="15.5" width="6.5" height="5" rx="1.5" />
     </>
   ),
-  // Isometric crate: a deployed app is a thing you ship.
   apps: (
     <>
       <path d="M12 3L20.5 8V16L12 21L3.5 16V8Z" />
@@ -34,7 +14,6 @@ const GLYPHS = {
       <path d="M12 13V21" />
     </>
   ),
-  // Clock face on an open arc with an arrowhead: time, but recurring.
   cron: (
     <>
       <path d="M20 12A8 8 0 1 1 18.4 7.2" />
@@ -42,9 +21,6 @@ const GLYPHS = {
       <path d="M12 7.5V12L15.5 13.5" />
     </>
   ),
-  // Cog. The only gear in the set - Settings uses sliders precisely so this
-  // one stays unambiguous. Teeth are radial stubs off a ring rather than a
-  // toothed outline; a true toothed profile turns to mush at 16px.
   services: (
     <>
       <circle cx="12" cy="12" r="6.5" />
@@ -52,9 +28,6 @@ const GLYPHS = {
       <path d="M12 5.5V3M12 18.5V21M5.5 12H3M18.5 12H21M7.4 7.4L5.6 5.6M16.6 16.6L18.4 18.4M16.6 7.4L18.4 5.6M7.4 16.6L5.6 18.4" />
     </>
   ),
-  // Drive enclosure: platter seam across the middle, two activity LEDs on the
-  // lower band. Resist adding a long slot line under the seam - a rounded rect
-  // with one full-width rule and one short one below it reads as a bank card.
   drive: (
     <>
       <rect x="3" y="5" width="18" height="14" rx="2" />
@@ -71,17 +44,12 @@ const GLYPHS = {
       <line x1="3.5" y1="12" x2="20.5" y2="12" />
     </>
   ),
-  // Bent arrow: a request comes in along the top and is sent on somewhere
-  // else. The only arrow in the set, so it cannot be confused with the
-  // globe above it.
   redirects: (
     <>
       <path d="M3.5 7H13.5a4 4 0 0 1 4 4v7" />
       <path d="M14 14.5L17.5 18L21 14.5" />
     </>
   ),
-  // Two servers with a pulse running between them: they check on each
-  // other. The only zigzag in the set; MCP's hub has no line between peers.
   networks: (
     <>
       <circle cx="5" cy="12" r="2.5" />
@@ -102,8 +70,6 @@ const GLYPHS = {
       <path d="M4 12a8 3 0 0 0 16 0" />
     </>
   ),
-  // Archive crate, kept deliberately flat so it never reads as the database
-  // drum sitting two rows above it.
   backups: (
     <>
       <rect x="3" y="3.5" width="18" height="4.5" rx="1.5" />
@@ -111,7 +77,6 @@ const GLYPHS = {
       <path d="M9.5 14h5" />
     </>
   ),
-  // A two-unit server with an arrow leaving it: the whole server, moved.
   serverSnapshots: (
     <>
       <rect x="2.5" y="4" width="11.5" height="7" rx="1.5" />
@@ -128,8 +93,6 @@ const GLYPHS = {
       <path d="M12.5 15h5" />
     </>
   ),
-  // Frameless log stream: timestamp stubs paired with ragged output. A page
-  // outline here would collide with Audit, which is a page plus a magnifier.
   logs: (
     <>
       <path d="M3 4.5h3M3 9.5h3M3 14.5h3M3 19.5h3" />
@@ -144,8 +107,6 @@ const GLYPHS = {
       <path d="M3 19H21" />
     </>
   ),
-  // The record, plus a lens over it. The lens tucks over the page's corner
-  // rather than crossing its body - overlapping outlines go to mush at 16px.
   audit: (
     <>
       <rect x="3.5" y="3" width="11" height="12" rx="2" />
@@ -155,8 +116,6 @@ const GLYPHS = {
       <path d="M19 19L20.5 20.5" />
     </>
   ),
-  // Brick courses with staggered joints. Not a shield: a shield says "we are
-  // protected", a wall says "here is the barrier you are editing".
   firewall: (
     <>
       <rect x="3" y="3.5" width="18" height="16.5" rx="2" />
@@ -185,7 +144,6 @@ const GLYPHS = {
       <path d="M9.5 19a3 3 0 0 0 5 0" />
     </>
   ),
-  // Sliders, not a cog - the cog belongs to System services.
   settings: (
     <>
       <path d="M3.5 6H6M10 6H20.5M3.5 12H13.5M17.5 12H20.5M3.5 18H9M13 18H20.5" />
@@ -194,7 +152,6 @@ const GLYPHS = {
       <circle cx="11" cy="18" r="2" />
     </>
   ),
-  // Hub and spokes: an agent endpoint with tools hanging off it.
   mcp: (
     <>
       <circle cx="12" cy="12" r="2.5" />

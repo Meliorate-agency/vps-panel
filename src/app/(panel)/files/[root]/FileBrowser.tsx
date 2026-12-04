@@ -17,13 +17,8 @@ import {
 
 type DialogKind = "newFolder" | "newFile" | "rename" | "delete";
 
-/** An error to show: a sentence, or a summary with one line per item that a
- *  move or a move to Trash refused. */
 type ErrorState = string | { summary: string; items: string[] };
 
-/** The agent's sentence out of an action's error. A refusal of the whole
- *  request reaches us as `agent <status>: <JSON body>`; per-item errors keep
- *  the agent's "conflict: " / "invalid input: " prefixes. */
 function agentSentence(msg: string): string {
   let s = msg;
   const m = /^agent \d+: ([\s\S]*)$/.exec(s);
@@ -33,15 +28,11 @@ function agentSentence(msg: string): string {
       const body = JSON.parse(s) as { error?: unknown };
       if (typeof body.error === "string") s = body.error;
     } catch {
-      // not JSON: keep the body as it is
     }
   }
   return s.replace(/(^|: |; )(?:conflict|invalid input): /g, "$1");
 }
 
-/** A failed move or move to Trash of `count` items, from moveAction's /
- *  trashAction's "Moved N[ to Trash], failed M: <item>: <why>; ..." text:
- *  what did go, then each refused item with the agent's reason. */
 function itemErrors(error: string, count: number, toTrash: boolean): ErrorState {
   const s = agentSentence(error);
   if (count < 2) return s;
@@ -71,7 +62,6 @@ function ErrorBody({ error }: { error: ErrorState }) {
   );
 }
 
-/** Join a directory path and a name, both relative to the root. */
 function joinPath(dir: string, name: string): string {
   return dir ? `${dir}/${name}` : name;
 }
@@ -93,8 +83,6 @@ function formatBytes(n: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[u]}`;
 }
 
-/** "2026-08-15T14:03:07Z" -> "2026-08-15 14:03". Sliced rather than
- *  locale-formatted so the server and client render identical markup. */
 function formatTs(iso: string | null): string {
   if (!iso) return "-";
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
@@ -115,10 +103,6 @@ const TEXT_EXT = new Set([
   "sh", "rs", "ts", "tsx", "js", "jsx", "css", "sql", "json", "env",
 ]);
 
-/** What the preview modal can render. SVG and HTML are excluded on purpose —
- *  the agent refuses to serve them inline (they can carry script, and the
- *  panel's own origin is what would run it), so they'd render as a broken
- *  frame anyway. Download them instead. */
 function previewKind(name: string): "image" | "pdf" | "text" | null {
   const ext = extOf(name);
   if (IMAGE_EXT.has(ext)) return "image";
@@ -133,19 +117,10 @@ function downloadUrl(root: string, path: string, inline = false): string {
   return `/api/files/download?${q.toString()}`;
 }
 
-/** Cap on what the text preview pulls down — a 200 MB log shouldn't be
- *  streamed into a <pre> just because it ends in `.log`. */
 const TEXT_PREVIEW_LIMIT = 512 * 1024;
 
 type UploadResult = { ok: boolean; status: number; body: string };
 
-/**
- * POST one file, reporting progress as it goes.
- *
- * XHR rather than `fetch` purely for `upload.onprogress` — fetch still can't
- * report request-body progress in any shipping browser, and an upload with no
- * feedback is indistinguishable from a hung one.
- */
 function putFile(
   url: string,
   file: File,
@@ -169,8 +144,6 @@ function putFile(
   });
 }
 
-/** Pull the agent's error text out of a JSON body, falling back to the raw
- *  body — which for a proxy-level rejection is HTML, not JSON. */
 function errorText(res: UploadResult): string {
   try {
     return (JSON.parse(res.body) as { error?: string }).error ?? res.body;
@@ -182,17 +155,6 @@ function errorText(res: UploadResult): string {
   }
 }
 
-/**
- * The file manager itself.
- *
- * Navigation updates the URL with `history.pushState` and swaps the listing in
- * place, so clicking through a deep tree doesn't cost a full route render.
- * Back/forward still work: those go through the router, which re-renders the
- * server component and remounts this one via its `key`.
- *
- * `maxUploadMb` is the upload limit from Settings; the route enforces it too,
- * this only saves sending a file that would be refused.
- */
 export default function FileBrowser({
   initial,
   maxUploadMb,
@@ -208,29 +170,21 @@ export default function FileBrowser({
   const [dialog, setDialog] = useState<DialogKind | null>(null);
   const [nameInput, setNameInput] = useState("");
   const [pending, startTransition] = useTransition();
-  // Which drop target is lit: a directory name, "..", or `crumb:<path>`.
   const [dropTarget, setDropTarget] = useState<string | null>(null);
-  // dataTransfer can't be read during dragover, so the payload lives here too.
   const dragPaths = useRef<string[]>([]);
   const nameRef = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const uploadAbort = useRef<AbortController | null>(null);
-  // Upload progress: which file, how far through the batch, and how far
-  // through this file.
   const [uploading, setUploading] = useState<{
     name: string;
     done: number;
     total: number;
     pct: number;
   } | null>(null);
-  // True while a drag carrying OS files is over the list.
   const [fileDrag, setFileDrag] = useState(false);
   const [preview, setPreview] = useState<FileEntry | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
 
-  // ConfirmDialog focuses its Confirm button on open, which lands AFTER the
-  // input's autoFocus and steals it. Claim focus back once, on open, so a
-  // "New folder" dialog is immediately typeable.
   useEffect(() => {
     if (dialog === "newFolder" || dialog === "newFile" || dialog === "rename") {
       const input = nameRef.current;
@@ -240,19 +194,14 @@ export default function FileBrowser({
     }
   }, [dialog]);
 
-  // A refused drop happens down in a long list; the banner is above it.
   useEffect(() => {
     if (error && !dialog) errorRef.current?.scrollIntoView({ block: "nearest" });
   }, [error, dialog]);
 
   const root = listing.root;
   const path = listing.path;
-  // The folder on screen now, for work that finishes after the operator may
-  // have moved on (an upload keeps running while they browse).
   const pathRef = useRef(path);
   pathRef.current = path;
-  // Bumped per preview opened or closed, so a slow text fetch for an earlier
-  // preview cannot fill in a later one.
   const previewSeq = useRef(0);
 
   const load = useCallback(
@@ -292,11 +241,7 @@ export default function FileBrowser({
       return next;
     });
 
-  // --- drag and drop --------------------------------------------------------
-
   const onDragStart = (e: React.DragEvent, entry: FileEntry) => {
-    // Dragging an unselected row drags just that row; dragging a selected one
-    // takes the whole selection with it.
     const names = selected.has(entry.name) ? [...selected] : [entry.name];
     dragPaths.current = names.map((n) => joinPath(path, n));
     e.dataTransfer.effectAllowed = "move";
@@ -308,8 +253,6 @@ export default function FileBrowser({
     const paths = dragPaths.current;
     dragPaths.current = [];
     if (paths.length === 0) return;
-    // Dropping onto the folder something already lives in is a no-op, not an
-    // error worth a banner.
     if (paths.every((p) => parentOf(p) === dest)) return;
     startTransition(async () => {
       const res = await moveAction(root.id, paths, dest);
@@ -323,9 +266,6 @@ export default function FileBrowser({
       }
       const fresh = await listDirAction(root.id, path);
       if (fresh.ok) setListing(fresh.listing);
-      // Keep the selection when the action failed so a retry acts on the
-      // same items; clearing it made a retried Rename do nothing and a
-      // retried Delete trash zero items.
       if (res.ok) setSelected(new Set());
     });
   };
@@ -337,31 +277,15 @@ export default function FileBrowser({
     setDropTarget((t) => (t === key ? t : key));
   };
 
-  /**
-   * `dragleave` fires every time the pointer crosses into a CHILD element, so
-   * clearing unconditionally makes the highlight strobe as you move across a
-   * row. Only clear when the pointer has genuinely left the row's subtree.
-   */
   const leaveDrop = (e: React.DragEvent, key: string) => {
     const next = e.relatedTarget as Node | null;
     if (next && e.currentTarget.contains(next)) return;
     setDropTarget((t) => (t === key ? null : t));
   };
 
-  // --- upload / download / preview ------------------------------------------
-
-  /**
-   * Uploads run sequentially, not in parallel: the agent aborts an upload that
-   * would push the filesystem under its free-space floor, and three concurrent
-   * 2 GB streams would each pass that check on the way in and collectively
-   * blow through it.
-   */
   const uploadFiles = useCallback(
     async (files: File[]) => {
       if (files.length === 0) return;
-      // One batch at a time (the button is disabled meanwhile; a drop is
-      // not): a second one ran next to the first, took over the Cancel
-      // button, and left the first one with no way to stop it.
       if (uploadAbort.current) {
         setNotice("An upload is running: drop these files again when it is done.");
         return;
@@ -401,7 +325,7 @@ export default function FileBrowser({
         } catch (e: unknown) {
           if (e instanceof DOMException && e.name === "AbortError") {
             failures.push(`${file.name}: cancelled`);
-            break; // don't start the remaining files
+            break;
           }
           failures.push(`${file.name}: ${e instanceof Error ? e.message : String(e)}`);
         }
@@ -411,9 +335,6 @@ export default function FileBrowser({
       setUploading(null);
       if (failures.length > 0) setError(failures.join("; "));
       if (done > 0) setNotice(`Uploaded ${done} file${done === 1 ? "" : "s"}.`);
-      // Re-read the folder being shown, which is not the upload's folder if
-      // the operator browsed on meanwhile: showing that listing again put
-      // them back in it under the other folder's URL.
       const fresh = await listDirAction(root.id, pathRef.current);
       if (fresh.ok) setListing(fresh.listing);
     },
@@ -444,8 +365,6 @@ export default function FileBrowser({
     [root.id, path],
   );
 
-  // --- mutations ------------------------------------------------------------
-
   const runDialog = () => {
     const name = nameInput.trim();
     startTransition(async () => {
@@ -466,8 +385,6 @@ export default function FileBrowser({
       else return;
 
       if (!res.ok) {
-        // Shown in the dialog, which stays open: on the page behind it the
-        // refusal went unseen and the click looked like it did nothing.
         setError(
           dialog === "delete" ? itemErrors(res.error, count, true) : agentSentence(res.error),
         );
@@ -485,9 +402,6 @@ export default function FileBrowser({
       }
       const fresh = await listDirAction(root.id, path);
       if (fresh.ok) setListing(fresh.listing);
-      // Keep the selection when the action failed so a retry acts on the
-      // same items; clearing it made a retried Rename do nothing and a
-      // retried Delete trash zero items.
       if (res.ok) setSelected(new Set());
     });
   };
@@ -498,8 +412,6 @@ export default function FileBrowser({
     setNameInput(kind === "rename" ? selectedEntries[0]?.name ?? "" : "");
     setDialog(kind);
   };
-
-  // --- render ---------------------------------------------------------------
 
   const segments = path ? path.split("/") : [];
 
@@ -513,8 +425,6 @@ export default function FileBrowser({
         <div>
           <h1 className={pageStyles.title}>{root.label}</h1>
           <div className={pageStyles.subtitle}>
-            {/* The path is the breadcrumb: click a part to go there, drop
-                onto one to move the dragged items into it. */}
             <span className={`${pageStyles.code} ${styles.pathCrumbs}`}>
               <button
                 type="button"
@@ -567,7 +477,6 @@ export default function FileBrowser({
         </div>
       </div>
 
-      {/* While a dialog is open its own copy is the one in view. */}
       {error && !dialog && (
         <div ref={errorRef} className={pageStyles.error} role="alert">
           <ErrorBody error={error} />
@@ -610,7 +519,6 @@ export default function FileBrowser({
                 hidden
                 onChange={(ev) => {
                   const files = Array.from(ev.target.files ?? []);
-                  // Reset first so re-picking the same file still fires change.
                   ev.target.value = "";
                   void uploadFiles(files);
                 }}
@@ -696,9 +604,6 @@ export default function FileBrowser({
         ]
           .join(" ")
           .trim()}
-        // An OS-file drag advertises the "Files" type; an internal row drag
-        // doesn't. Checking that is what keeps "move this row" and "upload
-        // from my desktop" from fighting over the same drop.
         onDragOver={(e) => {
           if (!listing.writable || !e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
@@ -783,7 +688,6 @@ export default function FileBrowser({
                 setDropTarget(null);
               }}
               onDragOver={(ev) => {
-                // Only folders accept a drop, and never the folder being dragged.
                 if (!dir || dragPaths.current.includes(joinPath(path, e.name))) return;
                 allowDrop(ev, e.name);
               }}
@@ -865,8 +769,6 @@ export default function FileBrowser({
       <div className={styles.footer}>
         <span>
           {listing.entries.length} item{listing.entries.length === 1 ? "" : "s"}
-          {/* Counted from the listing: a selection kept after a partly failed
-              delete still names the items that did go. */}
           {selectedEntries.length > 0 && ` · ${selectedEntries.length} selected`}
         </span>
         {listing.truncated && (
@@ -904,7 +806,6 @@ export default function FileBrowser({
             value={nameInput}
             onChange={(ev) => setNameInput(ev.target.value)}
             onKeyDown={(ev) => {
-              // Not while a submit is running: a second Enter sent it twice.
               if (ev.key === "Enter" && nameInput.trim() && !pending) runDialog();
             }}
           />
@@ -964,8 +865,7 @@ export default function FileBrowser({
         {preview && (
           <div className={styles.preview}>
             {previewKind(preview.name) === "image" && (
-              // eslint-disable-next-line @next/next/no-img-element -- served
-              // through the agent proxy, not an optimisable static asset
+              // eslint-disable-next-line @next/next/no-img-element
               <img
                 className={styles.previewImage}
                 src={downloadUrl(root.id, joinPath(path, preview.name), true)}

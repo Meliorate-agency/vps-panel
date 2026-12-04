@@ -25,9 +25,6 @@ export const dynamic = "force-dynamic";
 
 type UserKeys = { user: SystemUserRow; keys: KeyRow[] };
 
-// Always give the operator at least root if the agent's /system/users probe
-// fails (socket down, /etc/passwd unreadable) so the page still renders a
-// usable surface instead of an empty one.
 const ROOT_FALLBACK: SystemUserRow = {
   name: "root",
   uid: 0,
@@ -39,27 +36,15 @@ const ROOT_FALLBACK: SystemUserRow = {
 };
 
 export default async function SshKeysPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
-  // Every Linux account the agent surfaces (root + UID >= 33, minus the
-  // service blocklist), so a key can be assigned to any of them — not just
-  // the old hardcoded apps/root pair.
   const users = await agent.system
     .users()
     .then((list) => (list.length > 0 ? list : [ROOT_FALLBACK]))
     .catch((e) => {
-      // Don't fail the page — degrade to a root-only view. Log so the failure
-      // is diagnosable in the panel's journal (journalctl -u vps-panel)
-      // instead of silently looking like "this host only has root".
       console.error("ssh-keys: agent.system.users() failed:", e);
       return [ROOT_FALLBACK];
     });
 
-  // Pull each user's authorized_keys in parallel. A per-user failure degrades
-  // to an empty list for that user rather than failing the whole page — but
-  // we log it so an empty section caused by a socket/permission error is
-  // distinguishable (in the journal) from a user that genuinely has no keys.
   const lists: UserKeys[] = await Promise.all(
     users.map(async (user) => ({
       user,
@@ -70,15 +55,6 @@ export default async function SshKeysPage() {
     })),
   );
 
-  // Form dropdowns (Generate keypair, Add existing public key) only list
-  // accounts that can actually log in over SSH — putting a key in a
-  // `/usr/sbin/nologin` user's authorized_keys is a footgun: it appears
-  // to "work" but sshd refuses the session because the login shell
-  // rejects it. The full `users` list is still used below to render
-  // existing key tables for any account, including service users that
-  // already have rows in authorized_keys (so we don't silently hide
-  // pre-existing assignments). If filtering empties the list, fall back
-  // to the unfiltered set so the operator still has something to pick.
   const loginShellUsers = users.filter(
     (u) => !u.shell.endsWith("nologin") && !u.shell.endsWith("false"),
   );
@@ -91,11 +67,6 @@ export default async function SshKeysPage() {
     sudo: u.sudo,
   }));
 
-  // Expanded by default: anything the operator is likely to manage — root,
-  // the apps runner, real human accounts, and any account that already has
-  // keys. Everything else (idle service accounts with no keys) is tucked
-  // into a collapsed section so the page doesn't become a wall of empty
-  // tables, while still being reachable for assignment.
   const isPrimary = (uk: UserKeys) =>
     uk.user.is_human || uk.user.name === "apps" || uk.keys.length > 0;
   const primary = lists.filter(isPrimary);
@@ -155,13 +126,6 @@ export default async function SshKeysPage() {
   );
 }
 
-/**
- * One user's authorized_keys block: header (with home + sudo badge + the
- * raw-file editor buttons) and a table of keys with per-row actions.
- *
- * `bare` drops the outer `.section` card so this can be nested inside the
- * collapsed "Other accounts" details without a card-in-card look.
- */
 function UserKeysSection({
   entry,
   bare = false,
@@ -222,8 +186,6 @@ function UserKeysSection({
           comment: k.authorized ? (
             <span className={styles.muted}>{k.comment}</span>
           ) : (
-            // A keypair in ~/.ssh that is not in authorized_keys: a deploy
-            // key, say. Nothing here makes it a login key.
             <span
               style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
               title={`In ~/.ssh but not in authorized_keys: this server can use it to reach other hosts (a deploy key, for example), but it can't be used to log in as ${user.name}.`}

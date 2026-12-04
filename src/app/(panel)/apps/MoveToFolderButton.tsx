@@ -9,22 +9,11 @@ type Props = {
   appName: string;
   currentFolderId: number | null;
   folders: { id: number; name: string }[];
-  /** Bound action that takes (folderId | null) and updates apps.folder_id. */
   moveAction: (
     folderId: number | null,
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
 };
 
-/**
- * Compact per-row "move to folder" picker. Renders as a tiny folder-icon
- * button; clicking opens a popover with a radio-style list of every
- * folder (plus a "No folder" item). Picking an item calls the bound
- * server action and refreshes the route so the row jumps into its new
- * bucket.
- *
- * Intentionally small so it fits alongside the existing Open link in the
- * actions cell without bloating the row height.
- */
 export default function MoveToFolderButton({
   appName,
   currentFolderId,
@@ -37,10 +26,6 @@ export default function MoveToFolderButton({
   const [error, setError] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
-  // See GitStatusBadge for the rationale on portal + position:fixed —
-  // Table.wrap's backdrop-filter creates a containing block that traps
-  // even fixed-positioned descendants, and clipping via overflow:auto
-  // hides the popover when scrolling inside the card.
   const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
 
   useLayoutEffect(() => {
@@ -57,7 +42,6 @@ export default function MoveToFolderButton({
     return () => window.removeEventListener("resize", place);
   }, [open]);
 
-  // Close on outside click (trigger or portaled body) + on any scroll.
   useEffect(() => {
     if (!open) return;
     function onClick(e: MouseEvent) {
@@ -83,8 +67,6 @@ export default function MoveToFolderButton({
       try {
         const res = await moveAction(folderId);
         if (!res.ok) {
-          // The popover stays open with the reason, so the operator can
-          // try a different bucket.
           setError(res.error);
           return;
         }

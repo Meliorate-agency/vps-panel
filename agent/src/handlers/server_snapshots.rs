@@ -1,7 +1,3 @@
-//! Server snapshots over HTTP (Backups > Server snapshot): list, size
-//! estimate, export, delete and the file itself. The work is in
-//! crate::snapshot.
-
 use crate::error::{AgentError, AgentResult};
 use crate::ipc::{OkResponse, TaskAccepted};
 use crate::snapshot::export::{self, Estimate, ExportReq};
@@ -20,10 +16,7 @@ use std::path::PathBuf;
 pub struct Item {
     #[serde(flatten)]
     pub sidecar: Sidecar,
-    /// "local" (made here) or "incoming" (pulled from another server).
     pub location: &'static str,
-    /// An import of it stopped part way: it can be continued or discarded
-    /// (shown even when the panel no longer looks freshly installed).
     pub import_unfinished: bool,
 }
 
@@ -66,7 +59,6 @@ async fn read_sidecar(dir: &str, stem: &str) -> Option<Sidecar> {
     (s.name == stem).then_some(s)
 }
 
-/// The snapshot file named by `stem`, wherever it is, and its folder.
 async fn locate(stem: &str) -> AgentResult<(PathBuf, &'static str)> {
     if !format::is_valid_stem(stem) {
         return Err(AgentError::Invalid("not a snapshot name".into()));
@@ -95,7 +87,6 @@ pub async fn create(State(state): State<AppState>, Json(req): Json<ExportReq>) -
     Ok(Json(TaskAccepted { task_id }))
 }
 
-/// Fetch a snapshot from another server's one-time link into incoming/.
 pub async fn pull(State(state): State<AppState>, Json(req): Json<PullReq>) -> AgentResult<Json<TaskAccepted>> {
     let task_id = crate::snapshot::pull::start(state, req).await?;
     Ok(Json(TaskAccepted { task_id }))

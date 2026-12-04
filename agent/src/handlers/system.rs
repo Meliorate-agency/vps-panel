@@ -105,9 +105,6 @@ async fn dpkg_installed(pkg: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// dpkg's `${Status}` is "<want> <error> <state>". Only the state says
-/// whether the package is there: one on hold (`apt-mark hold`) reads
-/// "hold ok installed" and was shown as not installed.
 fn dpkg_status_installed(status: &str) -> bool {
     status.split_whitespace().nth(2) == Some("installed")
 }
@@ -161,22 +158,9 @@ const NGINX_VHOST: &str = "/etc/nginx/sites-available/vps-panel.conf";
 
 #[derive(Deserialize)]
 pub struct PanelHostReq {
-    /// Empty string switches the panel back to IP-only mode (nginx becomes a
-    /// default_server, cookies become non-Secure). Any non-empty value must
-    /// be a real FQDN — Postfix refuses numeric myhostname and the panel's
-    /// Origin checks expect a real name.
     pub host: String,
-    /// When `host` is a subdomain (3+ labels) whose apex isn't yet managed in
-    /// PowerDNS, also create a fresh top-level zone for the apex with the
-    /// standard SOA/NS/A/AAAA/CAA seed records, then add an A record for the
-    /// label inside it. Default true. Ignored in IP-only mode.
     #[serde(default = "default_true")]
     pub create_parent_zone: bool,
-    /// After DNS is in place, run an ACME pre-flight against 1.1.1.1 and (if
-    /// it passes) issue a Let's Encrypt cert for `host`. Only on success do
-    /// we flip `COOKIE_SECURE=1` and re-render the nginx vhost with the 443
-    /// server block — otherwise the panel stays HTTP-only so the operator
-    /// can still log in. Default true. Ignored in IP-only mode.
     #[serde(default = "default_true")]
     pub issue_ssl: bool,
 }
@@ -185,31 +169,14 @@ fn default_true() -> bool {
     true
 }
 
-/// Re-points the panel at a new hostname (or back to IP-only mode) as a
-/// `TaskTracker` job so the UI can stream live progress. Returns a task id
-/// immediately; the work runs in a `tokio::spawn` background task that
-/// orchestrates env / postfix / dovecot / nginx rewrites, PowerDNS zone +
-/// record creation (with optional parent-zone bootstrap), Let's Encrypt
-/// issuance, and a deferred `systemctl restart vps-panel.service`.
-///
-/// `COOKIE_SECURE` is written as `0` up front and only flipped to `1` if a
-/// cert lands — this is the entire point of the rewrite, and the reason the
-/// old synchronous handler kept locking operators out over plain HTTP after
-/// rename.
 pub async fn set_panel_host(
     State(state): State<AppState>,
     Json(req): Json<PanelHostReq>,
 ) -> AgentResult<Json<TaskAccepted>> {
-    // "panel.example.com." is the same name; with the dot it reached nginx,
-    // Postfix and .env as typed and no managed zone matched it.
     let host = req.host.trim().to_lowercase();
     let host = host.strip_suffix('.').unwrap_or(&host).to_string();
     if !host.is_empty() {
-        // Fail fast on bad input — invalid FQDNs should be a 400 from the
-        // handler, not a "task failed" the UI has to discover via SSE.
         validate_fqdn(&host)?;
-        // An app's domain cannot become the panel's: taking it over would
-        // take the app offline. (A plain site is taken over in the task.)
         let app: Option<String> = state
             .panel_db
             .with(|conn| {
@@ -296,24 +263,8 @@ async fn run_panel_host_task(
         )
     };
 
-    // Steps 1-4 rewrite files that only take effect together, at the reload
-    // and the panel restart. When one of them fails, or nginx refuses the
-    // new vhost, everything goes back as it was. They used to stay: the next
-    // nginx reload (any site change) then switched the panel to the HTTP-only
-    // vhost while the running panel still set Secure cookies, and nobody
-    // could log in.
     let before = PanelHostBefore::read().await;
     let http_body = render_panel_vhost(&server_name, default_server, None)?;
-    // The panel already serves HTTPS under this name and the certificate on
-    // disk is one nginx can go on serving (a re-save, the Renew button): the
-    // vhost keeps its 443 block from the start. Every run used to go through
-    // the HTTP-only vhost until the new certificate was there, and for that
-    // long a browser that had seen the panel's HSTS header refused to open
-    // the panel. Not for a name the panel is only now moving to: until its
-    // DNS is known to point here (step 7), the HTTP-only vhost is what keeps
-    // the panel reachable by IP. .env still starts with COOKIE_SECURE=0: the
-    // panel reads it at the restart in step 9, and by then step 8 has set it
-    // for the vhost that is in place.
     let cert_path = format!("/etc/vps-panel/certs/{host}/fullchain.pem");
     let key_path = format!("/etc/vps-panel/certs/{host}/privkey.pem");
     let on_https_now = before
@@ -329,19 +280,14 @@ async fn run_panel_host_task(
     } else {
         None
     };
-    // Ok(true): the vhost with the certificate is the one in place.
     let written: AgentResult<bool> = async {
-        // 1. .env: write COOKIE_SECURE=0 up front. We only flip it back to 1 if
-        //    SSL succeeds below — that's the whole footgun-fix.
         task.log("rewriting /etc/vps-panel/.env (COOKIE_SECURE=0)".to_string());
         let env_after = rewrite_env(&env_host, "0").await?;
         fs_atomic::write(std::path::Path::new(ENV_PATH), env_after.as_bytes(), 0o640).await?;
 
-        // 2. Postfix myhostname.
         task.log(format!("setting Postfix myhostname={mail_host}"));
         exec::run("postconf", ["-e", &format!("myhostname = {mail_host}")]).await?;
 
-        // 3. Dovecot postmaster_address.
         task.log(format!(
             "setting Dovecot postmaster_address=postmaster@{mail_host}"
         ));
@@ -356,8 +302,6 @@ async fn run_panel_host_task(
             .await?;
         }
 
-        // 4. nginx vhost: HTTP-only for now (re-rendered with SSL after
-        //    issuance), or with the certificate that is already there.
         task.log(if https_body.is_some() {
             "rewriting /etc/nginx/sites-available/vps-panel.conf (HTTPS stays on: the certificate on disk is valid)"
                 .to_string()
@@ -368,13 +312,9 @@ async fn run_panel_host_task(
         let first_body = https_body.as_deref().unwrap_or(&http_body);
         fs_atomic::write(std::path::Path::new(NGINX_VHOST), first_body.as_bytes(), 0o644).await?;
 
-        // 5. nginx -t before anything is reloaded or restarted.
         task.log("nginx -t && systemctl reload nginx".to_string());
         match exec::run("nginx", ["-t"]).await {
             Ok(_) => Ok(https_body.is_some()),
-            // It may be the certificate on disk that nginx refuses (a key
-            // that is not its key), and the order in step 7 replaces the
-            // pair: through the HTTP-only vhost then, as every run used to.
             Err(e) if https_body.is_some() => {
                 task.log(format!(
                     "nginx -t refused the vhost with the certificate on disk ({e}); trying the HTTP-only vhost"
@@ -396,13 +336,10 @@ async fn run_panel_host_task(
             return Err(e);
         }
     };
-    // The vhost nginx has tested and is about to load.
     let nginx_body: &str = match &https_body {
         Some(body) if https_from_start => body,
         _ => &http_body,
     };
-    // Only now that the new vhost is in: a site with this name is removed
-    // for good (its panel.db rows too), so not before the test passed.
     if !ip_only {
         if let Err(e) = take_over_site(panel_db, &host, task).await {
             task.log(format!(
@@ -416,13 +353,6 @@ async fn run_panel_host_task(
     let _ = exec::run("systemctl", ["restart", "postfix"]).await;
     let _ = exec::run("systemctl", ["restart", "dovecot"]).await;
 
-    // 6. DNS — skipped for IP-only mode. The name must end up answering with
-    //    this server and nothing else (dns::point_name_here), whether it is
-    //    the zone's apex or a label in it. From here on nothing may end the
-    //    task before the panel restart in step 9: nginx already serves the
-    //    new vhost (HTTP-only unless a certificate was there from the start),
-    //    and the running panel still sets Secure cookies.
-    //    An error here (PowerDNS down) used to leave it like that.
     if !ip_only {
         task.log("checking managed PowerDNS zones".to_string());
         let zone_names = crate::handlers::dns::list_zone_names(state)
@@ -434,9 +364,6 @@ async fn run_panel_host_task(
         } else if let Some(parent) = find_parent_managed(&host, &zone_names) {
             Some(parent)
         } else if labels.len() >= 3 && create_parent_zone {
-            // Subdomain, apex unmanaged → create the apex zone first, then
-            // add the label inside it. This is the "treat it like creating
-            // the main domain" path the user asked for.
             let parent_name = labels[1..].join(".");
             task.log(format!("creating parent zone {parent_name}"));
             match crate::handlers::dns::create_zone_inner(
@@ -489,11 +416,6 @@ async fn run_panel_host_task(
             }
         };
         if let Some(zone) = zone {
-            // A public address on an interface is this server's for sure. A
-            // private one is not what the world reaches behind 1:1 NAT (AWS,
-            // GCP, Oracle): the usual rule (server_ip) keeps the public
-            // address the hostname resolves to then, where the interface
-            // address went into the public A record.
             let ipv4 = match crate::server_ip::ipv4_on_interfaces()
                 .await
                 .filter(|ip| crate::server_ip::is_public_v4(ip))
@@ -517,17 +439,9 @@ async fn run_panel_host_task(
         }
     }
 
-    // 7. SSL — best-effort. Failure leaves COOKIE_SECURE=0 so the operator
-    //    can still log in over HTTP at the new hostname.
     let mut ssl_ok = false;
     if !ip_only && issue_ssl_opt {
         task.log(format!("verifying public DNS for {host}"));
-        // The preflight every other certificate order runs, not the bare
-        // check: it also warns in the log when the name has an AAAA record
-        // that is not this server's. Let's Encrypt validates over IPv6
-        // first, so with such a record the order below fails although the A
-        // record is right, and nothing here said why. Its record step finds
-        // the name as step 6 left it.
         match crate::handlers::dns::preflight_acme_dns(state, &host, task).await {
             Ok(()) => {
                 task.log("public DNS check passed".to_string());
@@ -548,12 +462,6 @@ async fn run_panel_host_task(
                         task.log("certificate issued".to_string());
                         ssl_ok = true;
                     }
-                    // No new certificate, but the name reaches this server
-                    // and the one on disk is still good: keep HTTPS. A failed
-                    // order on a re-save (the Renew button; a rate limit for
-                    // one) used to leave the panel on plain HTTP next to a
-                    // valid certificate, and a browser that had seen the
-                    // panel's HSTS header then refused to open it.
                     Err(e) if panel_cert_usable(&host).await => {
                         task.log(format!(
                             "SSL issuance failed: {e} — keeping the certificate already on disk, it is still valid"
@@ -575,9 +483,6 @@ async fn run_panel_host_task(
         }
     }
 
-    // 8. SSL post-processing. If a cert landed, re-render the vhost so nginx
-    //    actually serves 443, point postfix/dovecot at the new cert, and flip
-    //    COOKIE_SECURE=1.
     if ssl_ok {
         task.log("re-rendering nginx vhost with SSL enabled".to_string());
         let secured: AgentResult<()> = async {
@@ -620,8 +525,6 @@ async fn run_panel_host_task(
                     task.log(format!("warning: COOKIE_SECURE stays 0: {e}"));
                 }
             }
-            // Back to the HTTP-only vhost, so nginx can still reload and the
-            // panel stays reachable.
             Err(e) => {
                 task.log(format!(
                     "the vhost with SSL was refused, so the panel stays on HTTP: {e}"
@@ -630,29 +533,14 @@ async fn run_panel_host_task(
             }
         }
     } else if https_from_start {
-        // Step 7 did not find the name on this server. The vhost from step 4
-        // sends every visit, one by IP too, on to https://<name>: with it the
-        // panel could not be reached at all. The HTTP-only vhost answers by
-        // IP, and it is what this case always ended on.
         task.log(
             "putting the panel vhost back on HTTP only, so the panel can be reached by IP".to_string(),
         );
         panel_vhost_to_http(&http_body, nginx_body, task).await;
     }
 
-    // Outgoing mail may use IPv6 only from the address the panel hostname
-    // publishes, and that name has just changed. The pin was looked at only
-    // when the agent started, so until then Postfix kept sending from the
-    // old name's address (or kept off IPv6). Not earlier in this task: it
-    // rewrites main.cf and puts the file back from a snapshot when Postfix
-    // refuses the result, which would undo a postconf made here in between
-    // (myhostname in step 2, the certificate in steps 7 and 8).
     tokio::spawn(crate::handlers::mail_ip::ensure_at_startup(state.clone()));
 
-    // 9. Schedule the panel restart. 5s instead of 3s so the SSE `Done` event
-    //    flushes through the panel's proxy before the panel goes down.
-    //    --collect: without it a restart unit that once failed stays loaded
-    //    and every later systemd-run under this name is refused.
     task.log("scheduling panel restart in 5s".to_string());
     if let Err(e) = exec::run(
         "systemd-run",
@@ -668,8 +556,6 @@ async fn run_panel_host_task(
     )
     .await
     {
-        // The new settings only apply once the panel restarts; saying
-        // "done" here left the operator on a panel that never did.
         return Err(AgentError::Other(anyhow::anyhow!(
             "the panel restart could not be scheduled ({e}). Run `systemctl restart vps-panel` on the server to finish"
         )));
@@ -679,7 +565,6 @@ async fn run_panel_host_task(
     Ok(())
 }
 
-/// What steps 1-4 of the panel-host task overwrite, as it was before them.
 struct PanelHostBefore {
     env: Option<Vec<u8>>,
     vhost: Option<Vec<u8>>,
@@ -701,7 +586,6 @@ impl PanelHostBefore {
         }
     }
 
-    /// Best effort. Only what the task got to change is written again.
     async fn restore(&self) {
         for (path, before, mode) in [
             (ENV_PATH, &self.env, 0o640),
@@ -724,7 +608,6 @@ impl PanelHostBefore {
     }
 }
 
-/// Does this panel vhost have a 443 block for `host`?
 fn panel_vhost_serves_https(vhost: &str, host: &str) -> bool {
     let server_name = format!("server_name {host};");
     let mut lines = vhost.lines().map(str::trim);
@@ -735,9 +618,6 @@ fn panel_vhost_serves_https(vhost: &str, host: &str) -> bool {
         })
 }
 
-/// Put the HTTP-only panel vhost in place and load it. When nginx refuses
-/// even that, `loaded` goes back: the vhost nginx runs now, which passed its
-/// test in step 5.
 async fn panel_vhost_to_http(http_body: &str, loaded: &str, task: &TaskHandle) {
     let path = std::path::Path::new(NGINX_VHOST);
     let _ = fs_atomic::write(path, http_body.as_bytes(), 0o644).await;
@@ -758,8 +638,6 @@ fn dns_step_warning(host: &str, e: &AgentError) -> String {
     format!("warning: DNS for {host} was not set up ({e}); add the record yourself")
 }
 
-/// Whether the panel's certificate directory holds a pair nginx can serve
-/// for `host`: both files there, the name listed, at least a day left.
 async fn panel_cert_usable(host: &str) -> bool {
     let dir = std::path::PathBuf::from(format!("/etc/vps-panel/certs/{host}"));
     let cert = dir.join("fullchain.pem");
@@ -772,9 +650,6 @@ async fn panel_cert_usable(host: &str) -> bool {
             .is_some_and(|(_, days)| days >= 1)
 }
 
-/// Right-to-left label walk: return the first ancestor of `host` that's in
-/// `zone_names`, or None. Same semantics as `_dns_ensure.ts::findParentManagedZone`
-/// on the panel side.
 fn find_parent_managed(host: &str, zone_names: &[String]) -> Option<String> {
     let labels: Vec<&str> = host.split('.').collect();
     for i in 1..labels.len() {
@@ -786,11 +661,6 @@ fn find_parent_managed(host: &str, zone_names: &[String]) -> Option<String> {
     None
 }
 
-/// The name was a site under Domains: remove that site so the panel serves
-/// it. nginx loads `site-*` before vps-panel.conf, so the site kept
-/// answering for the name (an empty folder site gave 403). The operator chose
-/// this name for the panel, so it takes over; DNS records and certificates
-/// are left alone (the handler already refused an app's domain).
 async fn take_over_site(
     panel_db: &crate::db::PanelDb,
     host: &str,
@@ -820,8 +690,6 @@ async fn take_over_site(
     Ok(())
 }
 
-/// This server's global IPv6 addresses (an AAAA on the panel's name may
-/// point at these and nothing else).
 async fn server_ipv6s() -> Vec<String> {
     let Ok(out) = exec::run("ip", ["-6", "-o", "addr", "show", "scope", "global"]).await else {
         return Vec::new();
@@ -851,7 +719,6 @@ fn validate_fqdn(s: &str) -> AgentResult<()> {
             "hostname must not be an IP literal — Postfix rejects numeric myhostname".into(),
         ));
     }
-    // Conservative label charset: a-z 0-9 - . (also allow uppercase).
     let ok = s
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
@@ -860,9 +727,6 @@ fn validate_fqdn(s: &str) -> AgentResult<()> {
             "hostname contains invalid characters".into(),
         ));
     }
-    // "a..b.com" and "-x.example.com" passed the checks above. Postfix does
-    // not start with such a myhostname, and the task failed at the DNS step
-    // after .env and the nginx vhost had been rewritten.
     let label_ok =
         |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-');
     if !s.split('.').all(label_ok) {
@@ -893,9 +757,6 @@ async fn system_mail_host() -> String {
     "vps-panel.local".to_string()
 }
 
-/// PANEL_HOST as it is in .env now. The agent's own config is read once at
-/// start, so it still has the old value after a hostname change until the
-/// agent restarts.
 pub(crate) async fn current_panel_host() -> String {
     tokio::fs::read_to_string(ENV_PATH)
         .await
@@ -951,17 +812,6 @@ fn replace_postmaster(content: &str, host: &str) -> String {
     out
 }
 
-/// The panel vhost, always from templates/panel_vhost.conf: HTTP only, or
-/// with the 443 block when `cert` (fullchain, privkey) is given. A
-/// hand-written HTTP-only copy used to be written on every hostname change
-/// and left out the upload limits, so until a cert was issued nginx refused
-/// any upload over its 1 MB default.
-///
-/// `default_server` makes the panel answer requests by IP too, so it stays
-/// reachable while DNS for a new hostname has not reached this server yet.
-/// Without it, saving a hostname before DNS pointed here sent the IP to
-/// another vhost's 404 and the domain to nowhere: the operator was locked
-/// out.
 fn render_panel_vhost(
     server_name: &str,
     default_server: bool,
@@ -981,8 +831,6 @@ fn render_panel_vhost(
     .map_err(|e| AgentError::Other(anyhow::anyhow!("panel vhost render: {e}")))
 }
 
-/// Whether an enabled vhost other than the panel's already claims
-/// `default_server` on port 80: a second one fails `nginx -t`.
 async fn other_default_server() -> bool {
     let panel = std::path::Path::new(NGINX_VHOST);
     let Ok(mut rd) = tokio::fs::read_dir("/etc/nginx/sites-enabled").await else {
@@ -1006,11 +854,6 @@ async fn other_default_server() -> bool {
     false
 }
 
-/// Where the source clone lives on disk. Operator passes their checkout path
-/// to install.sh; install.sh writes it into /etc/vps-panel/.env as REPO_DIR;
-/// the agent reads it at request time. Default fallback matches the documented
-/// convention (`/root/vps-panel-src`) for older installs that didn't have the
-/// var written by install.sh.
 pub(crate) fn repo_dir() -> String {
     std::env::var("REPO_DIR").unwrap_or_else(|_| "/root/vps-panel-src".to_string())
 }
@@ -1018,27 +861,17 @@ pub(crate) fn repo_dir() -> String {
 #[derive(Serialize)]
 pub struct UpdateCheck {
     pub up_to_date: bool,
-    /// How many commits the local clone is behind origin/HEAD.
     pub behind: u32,
-    /// How many commits the local clone is AHEAD of origin/HEAD. Non-zero
-    /// here usually means the operator made local edits on the VPS — the
-    /// update button will still run `git pull --ff-only` which will fail
-    /// cleanly in that case instead of silently rewriting their work.
     pub ahead: u32,
     pub current_commit: String,
     pub target_commit: String,
     pub repo_dir: String,
-    /// If we couldn't reach the remote (no network, no SSH key, etc.) the
-    /// fetch failed and we report it instead of pretending we're up to date.
     pub fetch_error: Option<String>,
 }
 
 pub async fn update_check() -> AgentResult<Json<UpdateCheck>> {
     let dir = repo_dir();
 
-    // `git fetch` updates the remote tracking refs without touching the
-    // working tree. If the remote is unreachable we still want to report the
-    // local HEAD so the UI can show "couldn't check, last known X".
     let fetch_err = fetch_error(&dir).await;
 
     let current = git_rev_parse(&dir, "HEAD").await.unwrap_or_default();
@@ -1071,8 +904,6 @@ async fn git_rev_parse(dir: &str, rev: &str) -> Option<String> {
 }
 
 async fn git_count_diverged(dir: &str) -> Option<(u32, u32)> {
-    // `--left-right --count HEAD...@{u}` returns "<ahead>\t<behind>" — ahead
-    // = commits local has that remote doesn't, behind = vice versa.
     let out = Command::new("git")
         .args([
             "-C", dir, "rev-list", "--left-right", "--count", "HEAD...@{u}",
@@ -1259,15 +1090,9 @@ fn host_blocks(ssh_config: &str) -> Vec<HostBlock> {
     blocks
 }
 
-/// update.sh runs as this transient systemd unit, outside the agent's cgroup:
-/// it restarts the agent near the end, which would otherwise kill the script
-/// (and everything it printed) along with the agent.
 const SELF_UPDATE_UNIT: &str = "vps-panel-self-update";
-/// Full update.sh output, truncated at the start of each run.
 const SELF_UPDATE_LOG: &str = "/var/log/vps-panel/self-update.log";
-/// update.sh's exit code, written by the wrapper once the script ends.
 const SELF_UPDATE_EXIT: &str = "/var/lib/vps-panel/self-update.exit";
-/// Tail of the update log copied into the task when the next agent settles it.
 const SELF_UPDATE_LOG_TAIL_BYTES: usize = 200_000;
 
 async fn self_update_exit_code() -> Option<i32> {
@@ -1286,8 +1111,6 @@ async fn self_update_unit_active() -> bool {
     .is_ok()
 }
 
-/// Stream lines appended to the update log since `offset` into the task.
-/// Returns the new offset; an unterminated last line waits in `partial`.
 async fn pump_update_log(offset: u64, partial: &mut String, task: &TaskHandle) -> u64 {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let Ok(mut file) = tokio::fs::File::open(SELF_UPDATE_LOG).await else {
@@ -1308,10 +1131,6 @@ async fn pump_update_log(offset: u64, partial: &mut String, task: &TaskHandle) -
     offset + n as u64
 }
 
-/// Settle self-update tasks the previous agent left running. Spawned at every
-/// agent start. update.sh restarts the agent before it restarts the panel, so
-/// wait for the script to exit, then record its real outcome and full output.
-/// Before this every such task was marked succeeded, whatever update.sh did.
 pub async fn finalize_self_update(state: AppState) {
     let ids = state.tasks.unfinished_self_updates();
     if ids.is_empty() {
@@ -1323,7 +1142,6 @@ pub async fn finalize_self_update(state: AppState) {
             break Some(code);
         }
         if !self_update_unit_active().await {
-            // The wrapper writes the exit file right after the script ends.
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             break self_update_exit_code().await;
         }
@@ -1336,8 +1154,6 @@ pub async fn finalize_self_update(state: AppState) {
     let (success, verdict) = match (code, &log) {
         (Some(0), _) => (true, "update.sh finished successfully (exit 0)".to_string()),
         (Some(c), _) => (false, format!("update.sh failed with exit code {c}")),
-        // Started by an agent older than this mechanism: update.sh ran as its
-        // child and never wrote a log file or an exit code.
         (None, None) => (true, "completed via agent restart (no update log from this run)".to_string()),
         (None, Some(_)) => (
             false,
@@ -1358,8 +1174,6 @@ pub async fn finalize_self_update(state: AppState) {
         appended.push_str(&format!("\n--- update.sh output ({SELF_UPDATE_LOG}) ---\n{tail}"));
     }
     appended.push_str(&format!("\n{verdict}"));
-    // The task is settled here, not through TaskHandle::finish, so nothing
-    // else tells the notification channels about a failed update.
     if !success {
         if let Some(id) = ids.first() {
             crate::notify::self_update_failed(&state.panel_db, id, &appended);
@@ -1372,8 +1186,6 @@ pub async fn finalize_self_update(state: AppState) {
 }
 
 pub async fn self_update(State(state): State<AppState>) -> AgentResult<Json<TaskAccepted>> {
-    // update.sh restarts the agent, which kills every task it is running (an
-    // app build included) and loses their work. Wait for them instead.
     let running = state.tasks.live_kinds();
     if !running.is_empty() {
         return Err(AgentError::Conflict(format!(
@@ -1392,8 +1204,6 @@ pub async fn self_update(State(state): State<AppState>) -> AgentResult<Json<Task
         task.start();
         task.log(format!("source: {dir}"));
 
-        // 1. Pull latest. --ff-only refuses if local has diverged — better to
-        //    fail loud than silently rewrite the operator's manual edits.
         let mut output = String::new();
         let mut log_line = |line: &str| {
             task.log(line.to_string());
@@ -1424,11 +1234,6 @@ pub async fn self_update(State(state): State<AppState>) -> AgentResult<Json<Task
             return;
         }
 
-        // 2. Run update.sh in its own transient unit, so the agent restart it
-        //    performs near the end cannot kill it. Its output goes to
-        //    SELF_UPDATE_LOG and its exit code to SELF_UPDATE_EXIT; this task
-        //    tails the log until the agent is restarted, and the next agent
-        //    settles the task from the exit code (finalize_self_update).
         let script = format!("{dir}/scripts/update.sh");
         let _ = tokio::fs::remove_file(SELF_UPDATE_EXIT).await;
         let _ = fs_atomic::ensure_dir(std::path::Path::new("/var/log/vps-panel"), 0o755).await;
@@ -1454,10 +1259,6 @@ pub async fn self_update(State(state): State<AppState>) -> AgentResult<Json<Task
                 unit_arg.as_str(),
                 "--collect",
                 "--property=EnvironmentFile=/etc/vps-panel/.env",
-                // The default (stop) ends the whole unit when the kernel
-                // kills one process in it for memory, the panel build on a
-                // small server: update.sh never got to its failure path and
-                // the wrapper wrote no exit code.
                 "--property=OOMPolicy=continue",
                 "--setenv=HOME=/root",
                 out_arg.as_str(),
@@ -1536,11 +1337,6 @@ pub struct OkResp {
     pub ok: bool,
 }
 
-/// Reset the Linux `root` account password by piping `root:<pw>` into
-/// `chpasswd`. Lets the operator recover web-console access (Hetzner / OVH
-/// console-login auth) without leaving the panel UI. SSH still won't accept
-/// passwords because install.sh sets `PasswordAuthentication no` — that's
-/// out of scope for this endpoint and noted on the panel side.
 pub async fn set_root_password(
     Json(req): Json<SetRootPasswordReq>,
 ) -> AgentResult<Json<OkResp>> {
@@ -1624,35 +1420,11 @@ pub struct SystemUser {
     pub uid: u32,
     pub home: String,
     pub shell: String,
-    /// True for real operator accounts (UID >= 1000) and `root`. Lets the
-    /// panel render two tables: "human" accounts in the manageable section,
-    /// service users (www-data, redis, …) elsewhere.
     pub is_human: bool,
-    /// True when this user is in the `sudo` group on Debian/Ubuntu. Surfaced
-    /// so the /users page can flag administrative accounts at a glance.
     pub sudo: bool,
-    /// In RESERVED_SYSTEM_USERS: password reset and delete are refused, so
-    /// the page hides them (e.g. `ubuntu`, which has a human-range UID).
     pub reserved: bool,
 }
 
-/// List Linux users that are sensible candidates for running a cron job
-/// (or, in the future, owning an app folder, an SSH keypair, etc.). Reads
-/// /etc/passwd directly rather than running `getent` so it works in any
-/// environment.
-///
-/// Filter:
-/// - root (UID 0) — always included
-/// - UID >= 33 — covers `www-data` (UID 33 on Debian/Ubuntu), `apps`,
-///   `redis`, real human accounts (UID >= 1000), etc. Excludes the
-///   classical low-UID pseudo-users (`bin`=2, `daemon`=1, `sys`=3, `mail`=8,
-///   …) that no operator ever runs cron jobs as.
-/// - Explicit name blocklist for noisy / dangerous service accounts
-///   (`nobody`, `systemd-*`, `messagebus`, `sshd`, `_apt`) so they don't
-///   clutter the dropdown.
-///
-/// Sorted with `root` pinned first so it's the obvious default in the UI;
-/// the rest alphabetical.
 pub async fn list_system_users() -> AgentResult<Json<Vec<SystemUser>>> {
     const BLOCK_NAMES: &[&str] = &[
         "nobody",
@@ -1667,7 +1439,6 @@ pub async fn list_system_users() -> AgentResult<Json<Vec<SystemUser>>> {
     let mut users: Vec<SystemUser> = body
         .lines()
         .filter_map(|line| {
-            // /etc/passwd: name:passwd:uid:gid:gecos:home:shell
             let parts: Vec<&str> = line.split(':').collect();
             if parts.len() < 7 {
                 return None;
@@ -1703,7 +1474,6 @@ pub async fn list_system_users() -> AgentResult<Json<Vec<SystemUser>>> {
         .collect();
 
     users.sort_by(|a, b| {
-        // root first, then alphabetical by name.
         if a.name == "root" && b.name != "root" {
             std::cmp::Ordering::Less
         } else if b.name == "root" && a.name != "root" {
@@ -1717,16 +1487,12 @@ pub async fn list_system_users() -> AgentResult<Json<Vec<SystemUser>>> {
     Ok(Json(users))
 }
 
-/// Parse `/etc/group` and return the members of `group_name`. Empty vec on
-/// I/O error or if the group is absent — callers treat that as "no one is in
-/// the group", which is the safe default for the sudo flag in the UI.
 async fn read_group_members(group_name: &str) -> Vec<String> {
     let body = match tokio::fs::read_to_string("/etc/group").await {
         Ok(b) => b,
         Err(_) => return Vec::new(),
     };
     for line in body.lines() {
-        // /etc/group: name:passwd:gid:members,comma,separated
         let parts: Vec<&str> = line.split(':').collect();
         if parts.len() < 4 {
             continue;
@@ -1747,14 +1513,8 @@ async fn read_group_members(group_name: &str) -> Vec<String> {
 pub struct CreateSystemUserReq {
     pub name: String,
     pub password: String,
-    /// When true, add the new user to the `sudo` group so they can run
-    /// privileged commands. Default false. Off-by-default keeps "regular"
-    /// developer accounts safe; the operator can flip it on explicitly.
     #[serde(default)]
     pub sudo: bool,
-    /// Login shell. Defaults to `/bin/bash` when empty so SSH lands in a
-    /// usable shell. Restricted to the known-safe whitelist below to avoid
-    /// the operator typo'ing themselves into a broken account.
     #[serde(default)]
     pub shell: Option<String>,
 }
@@ -1766,9 +1526,6 @@ pub struct CreateSystemUserResp {
     pub home: String,
 }
 
-/// Reserved Linux account names the panel refuses to (re)create. The shape
-/// of `useradd` would refuse most of these anyway with "user already exists",
-/// but we want a clearer 400 with a friendly message before we shell out.
 pub(crate) const RESERVED_SYSTEM_USERS: &[&str] = &[
     "root",
     "daemon",
@@ -1813,9 +1570,6 @@ pub(crate) const RESERVED_SYSTEM_USERS: &[&str] = &[
     "postfix",
     "_rspamd",
     "vps-panel",
-    // Made by install.sh. vmail (uid 5000, in the human range) owns every
-    // mailbox under /var/vmail, and apps every app under /srv/apps: deleting
-    // either one with its home wiped them all.
     "vmail",
     "apps",
 ];
@@ -1832,7 +1586,6 @@ pub(crate) const ALLOWED_SHELLS: &[&str] = &[
 ];
 
 pub(crate) fn is_safe_unix_name(name: &str) -> bool {
-    // useradd's NAME_REGEX on Debian: ^[a-z_][a-z0-9_-]*[$]?$, max 32 chars.
     if name.is_empty() || name.len() > 32 {
         return false;
     }
@@ -1845,16 +1598,6 @@ pub(crate) fn is_safe_unix_name(name: &str) -> bool {
     rest_ok
 }
 
-/// Create a Linux account via `useradd -m`, then pipe `<name>:<pw>\n` into
-/// `chpasswd`. If `sudo=true`, add the user to the `sudo` group with
-/// `usermod -aG sudo <name>`. The account is created with a home directory
-/// in `/home/<name>` and the requested login shell (default `/bin/bash`) so
-/// the operator can immediately SSH in as that user once a key is added (or
-/// password auth is enabled).
-///
-/// Idempotency: returns 409 if the user already exists. We do NOT silently
-/// reset the password of an existing account — that would mask typos and
-/// hide a security event behind a "create" call.
 pub async fn create_system_user(
     Json(req): Json<CreateSystemUserReq>,
 ) -> AgentResult<Json<CreateSystemUserResp>> {
@@ -1880,8 +1623,6 @@ pub async fn create_system_user(
         ));
     }
     if req.password.contains(':') {
-        // chpasswd uses ':' as the field separator. Letting it through would
-        // shift the rest of the password into chpasswd's "newpw" slot.
         return Err(AgentError::Invalid(
             "password must not contain a colon".into(),
         ));
@@ -1895,8 +1636,6 @@ pub async fn create_system_user(
         )));
     }
 
-    // Refuse to clobber an existing account. `getent passwd <name>` exits 0
-    // when the user exists, 2 when it doesn't.
     let exists = Command::new("getent")
         .args(["passwd", &name])
         .stdin(Stdio::null())
@@ -1912,14 +1651,6 @@ pub async fn create_system_user(
         )));
     }
 
-    // Pre-flight: confirm the agent can actually write under /home (it is
-    // read-only or full, or the agent still runs under an old unit file
-    // with ProtectHome=). Otherwise useradd would crash at step 2 with
-    // exit 12 ("cannot create directory") AFTER it has already inserted the
-    // /etc/passwd entry — leaving a zombie user behind. The message must
-    // not suggest adding ReadWritePaths= or any other sandbox option to
-    // the unit: those put the agent in a private mount namespace, and
-    // mounts made from the panel terminal then never reach the host.
     let probe = std::path::Path::new("/home").join(format!(".vps-panel-probe-{}", std::process::id()));
     match tokio::fs::write(&probe, b"ok").await {
         Ok(()) => {
@@ -1937,36 +1668,23 @@ pub async fn create_system_user(
         }
     }
 
-    // 1. Create the account with a home directory + chosen shell.
-    //    On ANY useradd failure, run `userdel -f` to wipe the partial entry
-    //    so the operator can retry without hitting the "user already exists"
-    //    guard. Exit code 12 ("cannot create home directory") and 13 ("cannot
-    //    create mail spool") both leave a half-built account behind that
-    //    nothing else will clean up.
     if let Err(e) = exec::run("useradd", ["-m", "-s", shell, name.as_str()]).await {
         let _ = exec::run("userdel", ["-f", name.as_str()]).await;
         return Err(e);
     }
 
-    // 2. Set the password via chpasswd. Best-effort cleanup on failure:
-    //    if chpasswd fails the account exists but has a locked password,
-    //    which is worse than no account at all — userdel it and report.
     let chpasswd_input = format!("{}:{}\n", name, req.password);
     if let Err(e) = exec::run_with_input("chpasswd", Vec::<&str>::new(), &chpasswd_input).await {
         let _ = exec::run("userdel", ["-r", "-f", name.as_str()]).await;
         return Err(e);
     }
 
-    // 3. Optional sudo group.
     if req.sudo {
         if let Err(e) = exec::run("usermod", ["-aG", "sudo", name.as_str()]).await {
-            // Don't tear down the account on sudo failure — the user still
-            // has a working login. Bubble the error so the panel surfaces it.
             return Err(e);
         }
     }
 
-    // 4. Re-read /etc/passwd to confirm and grab uid/home for the response.
     let body = tokio::fs::read_to_string("/etc/passwd").await.map_err(AgentError::Io)?;
     let (uid, home) = body
         .lines()
@@ -1999,11 +1717,6 @@ pub struct SetSystemUserPasswordReq {
     pub password: String,
 }
 
-/// Reset an existing Linux user's password. Same pipeline as
-/// `set_root_password` — pipes `<name>:<pw>\n` into `chpasswd`. Refuses to
-/// touch `root` (operators must use the dedicated /system/root-password
-/// endpoint, which is what the existing UI calls) and the reserved system
-/// accounts so a fat-fingered request can't, say, lock the postgres service.
 pub async fn set_system_user_password(
     Path(name): Path<String>,
     Json(req): Json<SetSystemUserPasswordReq>,
@@ -2056,18 +1769,10 @@ pub async fn set_system_user_password(
 
 #[derive(Deserialize, Default)]
 pub struct DeleteSystemUserQuery {
-    /// When true, pass `-r` to userdel so the user's home directory and mail
-    /// spool are deleted as well. Default false — the cautious choice; the
-    /// panel UI confirms before flipping it on.
     #[serde(default)]
     pub remove_home: bool,
 }
 
-/// Delete a Linux user via `userdel`. Refuses to touch `root` or the
-/// reserved system accounts (those are the OS's responsibility). When
-/// `remove_home=true`, `-r` is passed so /home/<name> and the mail spool
-/// are wiped; otherwise the account is removed but the home dir stays as a
-/// salvage option.
 pub async fn delete_system_user(
     Path(name): Path<String>,
     Query(q): Query<DeleteSystemUserQuery>,
@@ -2098,14 +1803,8 @@ pub async fn delete_system_user(
         return Err(AgentError::NotFound);
     }
 
-    // userdel refuses with exit 8 if the user is currently logged in. Try
-    // to terminate their processes first (best effort — pkill returns 1 when
-    // nothing matched, which is fine).
     let _ = exec::run("pkill", ["-KILL", "-u", name.as_str()]).await;
 
-    // `-f` tolerates a missing home dir / mail spool when `-r` is set, and
-    // also lets us clean up half-built accounts left by a previous failed
-    // `useradd -m` (entry exists in /etc/passwd, no /home/<name>).
     if q.remove_home {
         exec::run("userdel", ["-r", "-f", name.as_str()]).await?;
     } else {
@@ -2152,10 +1851,6 @@ mod tests {
         }
     }
 
-    /// Every server block that proxies to the panel lets the servers of a
-    /// network through to /api/peer/ (past the access list) and carries the
-    /// upload limits: without them nginx refuses any body over 1 MB. The
-    /// HTTPS redirect block proxies nothing.
     #[test]
     fn panel_vhosts_carry_the_peer_location_and_upload_limits() {
         for cert in [None, Some(("/c", "/k"))] {
@@ -2165,14 +1860,10 @@ mod tests {
             assert_eq!(body.matches("location ^~ /api/peer/").count(), 1, "ssl={ssl}");
             assert!(body.contains(SNAPSHOT_PULL_LOCATION), "ssl={ssl}");
             assert_eq!(body.matches("location ^~ /api/snapshot-pull/").count(), 1, "ssl={ssl}");
-            // The peer and snapshot-pull locations, uploads and /, in the
-            // one block that proxies.
             assert_eq!(body.matches("proxy_pass http://127.0.0.1:10000;").count(), 4, "ssl={ssl}");
             assert_eq!(body.matches("location = /api/files/upload {").count(), 1, "ssl={ssl}");
             assert_eq!(body.matches("client_max_body_size 5g;").count(), 1, "ssl={ssl}");
             assert_eq!(body.matches("proxy_request_buffering off;").count(), 1, "ssl={ssl}");
-            // Server level, in every block: the redirect block too, so a POST
-            // to it gets its redirect rather than a 413.
             assert_eq!(body.matches("client_max_body_size 25m;").count(), if ssl { 2 } else { 1 }, "ssl={ssl}");
             assert_eq!(body.matches("listen 80 default_server;").count(), 1, "ssl={ssl}");
             assert!(body.starts_with("# vps-panel-host:p.example.com\n"), "ssl={ssl}");
@@ -2181,13 +1872,10 @@ mod tests {
         assert!(not_default.contains("listen 80;") && !not_default.contains("default_server"));
     }
 
-    /// The hostname task keeps HTTPS on from its first step only for the
-    /// name the panel already serves over HTTPS.
     #[test]
     fn recognises_the_panel_vhost_that_is_on_https_for_a_name() {
         let https = render_panel_vhost("p.example.com", true, Some(("/c", "/k"))).unwrap();
         assert!(panel_vhost_serves_https(&https, "p.example.com"));
-        // The panel is moving to this name: not the one it is on.
         assert!(!panel_vhost_serves_https(&https, "new.example.com"));
         assert!(!panel_vhost_serves_https(&https, "example.com"));
         let http = render_panel_vhost("p.example.com", true, None).unwrap();
@@ -2197,9 +1885,6 @@ mod tests {
         assert!(!panel_vhost_serves_https("", "p.example.com"));
     }
 
-    /// The hostname task starts on this vhost when a valid certificate is
-    /// already there, and then orders the new one with it in place: port 80
-    /// has to go on answering the HTTP-01 challenge next to the redirect.
     #[test]
     fn the_https_panel_vhost_answers_acme_challenges_on_port_80() {
         let body = render_panel_vhost("p.example.com", true, Some(("/c", "/k"))).unwrap();

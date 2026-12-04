@@ -1,14 +1,3 @@
-//! git for panel apps, without running anything from an app's checkout as
-//! root.
-//!
-//! Root only runs git in a bare mirror it owns (`MIRROR_ROOT/<app>.git`),
-//! fetching with its own credentials (the deploy keys in /root/.ssh).
-//! Everything inside a checkout (fetch from the mirror, pull, clone, status)
-//! runs as the checkout's owner. Root used to run git in apps-owned
-//! checkouts with `-c safe.directory=*`, so a hook or `core.fsmonitor` an app
-//! (or a compromised dependency) wrote into its own .git ran as root on the
-//! next pull or update check.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
@@ -23,7 +12,6 @@ pub fn mirror_path(app: &str) -> String {
     format!("{MIRROR_ROOT}/{app}.git")
 }
 
-/// The user a checkout belongs to. None: root owns it, git runs as root.
 #[derive(Clone, Debug)]
 pub struct Owner {
     pub name: String,
@@ -68,12 +56,8 @@ pub fn owner_for_uid(uid: u32) -> AgentResult<Option<Owner>> {
     }
 }
 
-/// The PATH an owner's git gets (see owner_git_argv).
 const OWNER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// `git <args>` (in `dir`) as `owner`. `mirror` goes into safe.directory:
-/// it is root's repository, which git otherwise refuses to read for another
-/// user.
 pub fn owner_git_argv(
     owner: Option<&Owner>,
     dir: Option<&str>,
@@ -93,9 +77,6 @@ pub fn owner_git_argv(
     match owner {
         None => ("git".into(), git),
         Some(o) => {
-            // `env -i`: runuser keeps the caller's environment, and git runs
-            // what the checkout says (hooks, core.fsmonitor) as its owner.
-            // Whatever /etc/vps-panel/.env gave the agent was theirs to read.
             let mut argv: Vec<String> = vec![
                 "-u".into(),
                 o.name.clone(),
@@ -123,7 +104,6 @@ pub async fn owner_git(
     exec::run(&cmd, &argv).await
 }
 
-/// Like owner_git, with the output in the task log.
 pub async fn owner_git_logged(
     owner: Option<&Owner>,
     dir: Option<&str>,
@@ -147,17 +127,12 @@ async fn logged(cmd: &str, argv: &[String], task: &TaskHandle) -> AgentResult<()
     Ok(())
 }
 
-/// One mirror operation per app at a time (a deploy and an update check can
-/// overlap).
 fn mirror_lock(app: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let mut map = LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
     map.entry(app.to_string()).or_default().clone()
 }
 
-/// Fetch `url` into the app's mirror as root, creating it on first use,
-/// readable by `group` (the checkout owner's group) and nobody else.
-/// Returns the mirror path.
 pub async fn update_mirror(
     app: &str,
     url: &str,
@@ -167,7 +142,6 @@ pub async fn update_mirror(
     let lock = mirror_lock(app);
     let _guard = lock.lock().await;
     let mirror = mirror_path(app);
-    // Traversable, not listable: an owner reaches its own mirror by name.
     fs_atomic::ensure_dir(Path::new(MIRROR_ROOT), 0o711).await?;
     remove_leftovers(app).await;
 
@@ -178,8 +152,6 @@ pub async fn update_mirror(
             t.log(format!("mirroring {url}"));
         }
         let made = async {
-            // 0640 files / group-readable directories (git adds g+s), so the
-            // owner's group can read what root fetches later too.
             root_git(&["clone", "--bare", "--config", "core.sharedRepository=0640", url, &tmp], task)
                 .await?;
             exec::run(
@@ -199,7 +171,6 @@ pub async fn update_mirror(
             return Err(access_hint(e));
         }
     } else {
-        // The Repository URL may have changed on the app page.
         let current = exec::run("git", ["--git-dir", &mirror, "remote", "get-url", "origin"])
             .await
             .map(|o| o.stdout.trim().to_string())
@@ -210,8 +181,6 @@ pub async fn update_mirror(
         root_git(&["--git-dir", &mirror, "fetch", "--prune", "origin"], task)
             .await
             .map_err(access_hint)?;
-        // Mirrors made before share_with_group covered every directory are
-        // repaired here, the first time they are used.
         if let Some(gid) = group {
             if !shared_with(&mirror, gid).await {
                 if let Some(t) = task {
@@ -224,10 +193,6 @@ pub async fn update_mirror(
     Ok(mirror)
 }
 
-/// Say what a refusing remote usually means. GitHub answers "Repository not
-/// found" for a private repository it will not admit exists to whoever is
-/// asking, so the URL looks wrong when the missing piece is this server's
-/// access to it.
 fn access_hint(e: AgentError) -> AgentError {
     let text = e.to_string();
     let low = text.to_lowercase();
@@ -252,11 +217,6 @@ fn access_hint(e: AgentError) -> AgentError {
                  server can reach DNS."
             )
         } else {
-            // A name with no dot in `git@<name>:owner/repo` is an SSH Host
-            // alias, and ssh found no block for it. Generate keypair writes
-            // that block into the chosen account's ~/.ssh/config, while app
-            // repositories are always fetched as root - an alias made for
-            // another account (apps, a deploy user) is invisible here.
             format!(
                 "'{host}' is not a host name, so it is an SSH Host alias - and ssh found no block for it. \
                  App repositories are fetched as root, so the alias has to be in /root/.ssh/config: on the \
@@ -271,11 +231,8 @@ fn access_hint(e: AgentError) -> AgentError {
     AgentError::Invalid(format!("{text}\n\nWhat this usually means: {hint}"))
 }
 
-/// The name ssh could not resolve, out of `ssh: Could not resolve hostname
-/// <name>: Temporary failure in name resolution`.
 fn unresolved_host(text: &str) -> Option<&str> {
     const MARK: &str = "could not resolve hostname ";
-    // to_ascii_lowercase keeps every byte offset, so the match indexes `text`.
     let at = text.to_ascii_lowercase().find(MARK)? + MARK.len();
     let rest = &text[at..];
     let end = rest
@@ -285,24 +242,13 @@ fn unresolved_host(text: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// Make everything in the mirror readable by `gid` (the checkout owner's
-/// group), and keep what root's later fetches write that way: group on every
-/// entry, g+r (g+x on directories), nothing for others, and the setgid bit on
-/// every directory, so new refs, objects and packs inherit the group.
-/// `git clone --bare` creates refs/ and objects/ before core.sharedRepository
-/// applies, and only the mirror's top directory used to get setgid: each ref
-/// root fetched later (every push) was root's group, and the owner's fetch
-/// failed with "upload-pack: not our ref 0000000...".
 async fn share_with_group(path: &str, gid: u32) -> AgentResult<()> {
-    // -h: a symlink itself, never what it points to (root alone writes here).
     exec::run("chgrp", ["-hR", &gid.to_string(), path]).await?;
     exec::run("chmod", ["-R", "g+rX,o-rwx", path]).await?;
     exec::run("find", [path, "-type", "d", "-exec", "chmod", "g+s", "{}", "+"]).await?;
     Ok(())
 }
 
-/// Whether every entry is already shared with `gid` as share_with_group
-/// leaves it. Stops at the first one that is not.
 async fn shared_with(path: &str, gid: u32) -> bool {
     let gid = gid.to_string();
     let out = exec::run(
@@ -322,7 +268,6 @@ pub(crate) async fn owned_by(path: &str, uid: u32) -> bool {
     !matches!(out, Ok(o) if !o.stdout.trim().is_empty())
 }
 
-/// A clone killed half-way (the update check's timeout) leaves its temp dir.
 async fn remove_leftovers(app: &str) {
     let prefix = format!("{app}.git.tmp-");
     let Ok(mut rd) = tokio::fs::read_dir(MIRROR_ROOT).await else {
@@ -345,8 +290,6 @@ async fn root_git(args: &[&str], task: Option<&TaskHandle>) -> AgentResult<()> {
     }
 }
 
-/// The URL the mirror was made from, if it exists (root-owned, so it is the
-/// URL root chose, not one an app wrote).
 pub async fn mirror_url(app: &str) -> Option<String> {
     let mirror = mirror_path(app);
     if !Path::new(&mirror).join("HEAD").exists() {
@@ -359,14 +302,9 @@ pub async fn mirror_url(app: &str) -> Option<String> {
         .filter(|u| !u.is_empty())
 }
 
-/// Let the owner read root's mirror. git refuses a repository another user
-/// owns ("dubious ownership") unless safe.directory lists it, and a fetch
-/// from a local path runs upload-pack in a child process that drops `-c`
-/// options, so the entry has to be in the owner's own git config. Without
-/// it every update check and pull failed with "ownership blocked".
 pub async fn trust_mirror(owner: Option<&Owner>, mirror: &str) -> AgentResult<()> {
     if owner.is_none() {
-        return Ok(()); // root owns the mirror
+        return Ok(());
     }
     let listed = owner_git(owner, None, None, &["config", "--global", "--get-all", "safe.directory"])
         .await
@@ -379,7 +317,6 @@ pub async fn trust_mirror(owner: Option<&Owner>, mirror: &str) -> AgentResult<()
     Ok(())
 }
 
-/// Point the checkout's origin at the mirror, as the checkout's owner.
 pub async fn point_origin_at_mirror(owner: Option<&Owner>, dir: &str, mirror: &str) -> AgentResult<()> {
     trust_mirror(owner, mirror).await?;
     let current = owner_git(owner, Some(dir), None, &["remote", "get-url", "origin"])
@@ -405,10 +342,6 @@ mod tests {
     use super::{access_hint, owner_git_argv, unresolved_host, Owner};
     use crate::error::AgentError;
 
-    /// The panel's Generate keypair writes `Host <name>` into the chosen
-    /// account's ~/.ssh/config. Pick any account but root and the mirror
-    /// clone, which runs as root, never sees it: ssh looks the alias up in
-    /// DNS instead. Say so, rather than leaving a name resolution error.
     #[test]
     fn an_unknown_host_alias_points_at_roots_ssh_config() {
         let err = AgentError::Other(anyhow::anyhow!(
@@ -419,7 +352,6 @@ mod tests {
         assert!(said.contains("github_example_web"), "{said}");
         assert!(said.contains("deploy key"), "{said}");
 
-        // A real host name that does not resolve is a different problem.
         let dns = AgentError::Other(anyhow::anyhow!(
             "ssh: Could not resolve hostname githbu.com: Name or service not known"
         ));
@@ -458,7 +390,6 @@ mod tests {
                 "-C", "/srv/apps/web", "pull", "--ff-only",
             ]
         );
-        // The agent's own environment (its .env) does not reach the owner.
         assert_eq!(argv.iter().position(|a| a == "-i"), Some(4));
         let (cmd, argv) = owner_git_argv(None, Some("/root/x"), None, &["status"]);
         assert_eq!(cmd, "git");
@@ -466,8 +397,6 @@ mod tests {
         assert!(!argv.iter().any(|a| a.contains("safe.directory=*")));
     }
 
-    /// A group the test may hand files to: any gid as root, else one of the
-    /// user's supplementary groups. None skips the test.
     #[cfg(unix)]
     fn spare_group() -> Option<u32> {
         if nix::unistd::getuid().is_root() {
@@ -477,10 +406,6 @@ mod tests {
         nix::unistd::getgroups().ok()?.into_iter().find(|g| *g != primary).map(|g| g.as_raw())
     }
 
-    /// The live failure: a mirror shared the old way (setgid on its top
-    /// directory only) got every ref root fetched later in root's group, so
-    /// the owner's fetch died with "not our ref 0000...". The check spots it,
-    /// the repair fixes it, and later fetches stay in the owner's group.
     #[cfg(unix)]
     #[tokio::test]
     async fn refs_fetched_later_stay_readable_by_the_owner_group() {

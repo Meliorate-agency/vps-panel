@@ -5,21 +5,8 @@ import { config } from "@/lib/config";
 import { ownUrl } from "@/lib/networks/identity";
 import { randomToken } from "@/lib/networks/protocol";
 
-/**
- * One-time links another server pulls a server snapshot with
- * (`/api/snapshot-pull/<id>#<secret>`). The secret travels in the fragment,
- * which a browser or curl never sends: the pulling agent sends it in an
- * Authorization header, so it is in no log. Only its hash is kept here.
- *
- * "One-time but resumable": the first server that uses the link with the
- * right secret is bound to it (its client id) and may ask for ranges until
- * the link expires, it says it is done, or three times the file has been
- * served. Any other server is refused.
- */
-
 export const LINK_ID = /^[A-Za-z0-9_-]{22}$/;
 export const LINK_TTLS_HOURS = [1, 24, 72, 168] as const;
-/** Wrong secrets on one link before it is revoked. */
 const MAX_LINK_FAILURES = 10;
 
 export type LinkRow = {
@@ -51,9 +38,6 @@ export function linkState(r: LinkRow, now = Date.now()): LinkView["state"] {
   return r.client_id ? "in use" : "open";
 }
 
-/** The address another server reaches this panel at, and a caveat when it
- *  is plain http (the file stays encrypted, but the link's secret then
- *  travels in clear). */
 export function linkBase(): { base: string; warning: string | null } {
   const own = ownUrl();
   if (own.url) return { base: own.url, warning: null };
@@ -83,14 +67,12 @@ export function getLink(id: string): LinkRow | undefined {
   return db().prepare(`SELECT * FROM snapshot_links WHERE id = ?`).get(id) as LinkRow | undefined;
 }
 
-/** True when `secret` is this link's, compared in constant time. */
 export function secretMatches(row: LinkRow, secret: string): boolean {
   const a = Buffer.from(hash(secret), "hex");
   const b = Buffer.from(row.secret_hash, "hex");
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-/** A wrong secret for an existing link; true when that revoked it. */
 export function noteWrongSecret(id: string): boolean {
   const r = db()
     .prepare(`UPDATE snapshot_links SET failures = failures + 1 WHERE id = ? RETURNING failures, revoked_at`)
@@ -102,10 +84,6 @@ export function noteWrongSecret(id: string): boolean {
   return false;
 }
 
-/**
- * Binds the link to `clientId` if nobody has it yet. Returns "claimed" the
- * first time, "same" for the server that holds it, "other" for anyone else.
- */
 export function bindClient(id: string, clientId: string, ip: string): "claimed" | "same" | "other" {
   const claimed = db()
     .prepare(
@@ -131,15 +109,12 @@ export function revokeLink(id: string) {
   db().prepare(`UPDATE snapshot_links SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).run(Date.now(), id);
 }
 
-/** Every link of a snapshot, when the snapshot is deleted. */
 export function revokeLinksFor(snapshot: string) {
   db()
     .prepare(`UPDATE snapshot_links SET revoked_at = ? WHERE snapshot = ? AND revoked_at IS NULL`)
     .run(Date.now(), snapshot);
 }
 
-/** Links for the Backups page: open and in-use ones, and those that ended
- *  in the last 7 days. Never the secret (it is not stored). */
 export function listLinks(): LinkView[] {
   const weekAgo = Date.now() - 7 * 24 * 3600_000;
   const rows = db()

@@ -18,9 +18,7 @@ import local from "./privacy.module.css";
 const PRIVACY_DOC = "https://github.com/Meliorate-agency/vps-panel/blob/main/docs/PRIVACY.md";
 
 export type PrivacyData = {
-  /** As stored in panel.db: the panel reads these itself. */
   settings: PrivacySettings;
-  /** What the agent says holds on the server, or why it could not be read. */
   status: StatusOrError;
 };
 
@@ -28,12 +26,6 @@ export async function loadPrivacy(): Promise<PrivacyData> {
   return { settings: privacySettings(), status: await loadPrivacyStatus() };
 }
 
-/**
- * Settings > Privacy: what the web server logs, how long logs are kept, the
- * lookups that send addresses to outside services, and the search-and-erase
- * tool for a request about one person. That last card holds personal data
- * and is for admins: nothing of it is rendered for anyone else.
- */
 export default function PrivacySection({ data, isAdmin }: { data: PrivacyData; isAdmin: boolean }) {
   const { settings, status } = data;
   return (

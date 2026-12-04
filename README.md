@@ -74,6 +74,8 @@ The script installs everything, generates secrets, creates system users, brings 
 
 ## Develop
 
+How the panel and the agent fit together, and the rules the code relies on: [docs/INTERNALS.md](docs/INTERNALS.md).
+
 For local development on a workstation (no system mutations, no privileged paths):
 
 - `npm install`

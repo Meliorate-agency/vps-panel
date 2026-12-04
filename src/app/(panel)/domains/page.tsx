@@ -46,17 +46,10 @@ export default async function DomainsPage({
 }: {
   searchParams: Promise<{ prefill?: string; port?: string; error?: string }>;
 }) {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const sp = await searchParams;
   const prefillRaw = (sp.prefill ?? "").trim().toLowerCase();
   const prefillDomain = FQDN_RE_PREFILL.test(prefillRaw) ? prefillRaw : undefined;
-  // ?port=<n> lets cards on /databases and /apps deep-link operators here
-  // with mode=port pre-selected, so a one-click "Route subdomain" flow on
-  // the QuickInstallStrip lands them on a half-completed form (just type
-  // the subdomain and submit). Strictly validated as 1..65535 — anything
-  // else is dropped so a malformed URL doesn't break the form.
   const prefillPortRaw = sp.port ?? "";
   const prefillPortNum = Number(prefillPortRaw);
   const prefillUpstreamPort =
@@ -86,8 +79,6 @@ export default async function DomainsPage({
     .all() as DomainRow[];
 
   const httpDomains = rows.filter((r) => r.mode !== null);
-  // Port slots that currently serve a panel app, so the Target cell can say
-  // which one (and why a delete / port change on that row is refused).
   const appBySite = new Map(
     (
       db()
@@ -95,11 +86,8 @@ export default async function DomainsPage({
         .all() as { name: string; subdomain: string }[]
     ).map((a) => [a.subdomain, a.name]),
   );
-  // Started now, awaited with the form below: it reads the interfaces.
   const ipv6StatusP = agent.ipv6.status().catch(() => null);
   const agentList = await agent.sites.list().catch(() => []);
-  // Mail tenants: their `mail.<d>` ACME-helper vhosts surface as agent-only
-  // rows, and those get an "Issue SSL" control when nothing covers the name.
   const mailTenants = new Set(
     (await agent.mail.listDomains().catch(() => [])).map((d) => d.name),
   );
@@ -110,20 +98,12 @@ export default async function DomainsPage({
 
   const knownDomains = new Set(rows.map((r) => r.domain));
   const pdnsZones = await agent.dns.listZones().catch(() => []);
-  // Zones with IPv6 on, from the zone list itself: no call per row.
   const ipv6Zones = new Set(pdnsZones.filter((z) => z.ipv6 === true).map((z) => z.name));
   const untrackedZones = pdnsZones
     .filter((z) => !knownDomains.has(z.name) && !httpDomainSet.has(z.name))
     .map((z) => z.name)
     .sort();
 
-  // Surface subdomain A/AAAA/CNAME records that live inside a managed
-  // PowerDNS zone but don't have their own site/vhost/zone entry, so adding
-  // `mail` or `members` under `example.com` from the zone detail page makes
-  // `mail.example.com` / `members.example.com` appear here too instead of
-  // being invisible at the apex level. CNAMEs need this just as much as
-  // A/AAAA — a subdomain pointing at Vercel/Netlify is still "a domain you
-  // own" that deserves a row.
   const recordsByZone = await Promise.all(
     pdnsZones.map(async (z) => ({
       zone: z.name,
@@ -178,22 +158,19 @@ export default async function DomainsPage({
   );
   const statusByDomain = new Map(statuses.map((s) => [s.domain, s.status]));
 
-  // Per-zone count of tracked sub-sites (anything in `sites` that's a
-  // subdomain of a managed zone). Powers the "deleting will also wipe N
-  // sub-sites" line in the cascade-delete dialog.
   const managedZoneNames = new Set(
     rows.filter((r) => r.has_dns === 1).map((r) => r.domain),
   );
   const subSiteCountByZone = new Map<string, number>();
   for (const r of rows) {
-    if (r.mode === null) continue; // DNS-only row, not a "site"
+    if (r.mode === null) continue;
     const apex = r.domain.split(".").slice(-2).join(".");
     for (const z of managedZoneNames) {
       if (r.domain !== z && r.domain.endsWith(`.${z}`)) {
         subSiteCountByZone.set(z, (subSiteCountByZone.get(z) ?? 0) + 1);
       }
     }
-    void apex; // suppress unused
+    void apex;
   }
   const ipv6Status = await ipv6StatusP;
 
@@ -208,8 +185,6 @@ export default async function DomainsPage({
         </div>
       </div>
 
-      {/* Delete actions redirect here with the refusal reason (a bound app
-          keeps its slot until the app page releases it). */}
       {sp.error && (
         <div className={styles.error} style={{ marginBottom: 16 }}>
           Refused: {sp.error.slice(0, 300)}
@@ -233,12 +208,8 @@ export default async function DomainsPage({
       </div>
 
       <DomainsGroupedTable
-        // Domain names stay on one line; a row wider than the card scrolls
-        // inside it instead of running past the card and the page.
         scrollX="content"
         columns={[
-          // Width hints: the table shrinks wrappable cells (Target) first,
-          // then scrolls; the SSL cell and the names never wrap.
           { key: "domain", label: "Domain", width: "260px" },
           { key: "mode", label: "Mode", width: "110px" },
           { key: "target", label: "Target", width: "240px" },
@@ -265,9 +236,6 @@ export default async function DomainsPage({
 }
 
 function getApex(domain: string): string {
-  // Naive registered-domain heuristic: last 2 labels. Sufficient for .com,
-  // .management, .education etc. Does not handle public-suffix cases like
-  // .co.uk - acceptable trade-off; revisit if those become real.
   const labels = domain.split(".");
   if (labels.length <= 2) return domain;
   return labels.slice(-2).join(".");
@@ -288,14 +256,9 @@ type BuildArgs = {
   untrackedZones: string[];
   dnsSubdomains: DnsSubdomainItem[];
   statusByDomain: Map<string, SiteStatus>;
-  /** Count of tracked sites whose name is `*.<zone>` (excluding the apex itself), per zone. */
   subSiteCountByZone: Map<string, number>;
-  /** Panel app bound to each port-mode site (site domain -> app name). */
   appBySite: Map<string, string>;
-  /** Mail tenants (apex names). Their `mail.<d>` helper vhosts get an
-   *  "Issue SSL" control when no cert covers the name. */
   mailTenants: Set<string>;
-  /** Zones with IPv6 on: their DNS cell carries an IPv6 badge. */
   ipv6Zones: Set<string>;
 };
 
@@ -318,16 +281,10 @@ function buildGroupedRows({
     | { kind: "dnsSubdomain"; domain: string; data: DnsSubdomainItem }
     | { kind: "syntheticApex"; domain: string };
 
-  // A DNS-only zone whose name the agent also serves (the panel host on the
-  // apex, say) is listed once, as the agent's row with the zone's DNS badge
-  // and delete. Listed twice it had a duplicate key, and the zone's row
-  // offered Install SSL, which the existing vhost refuses.
   const agentOnlySet = new Set(agentOnly);
   const zoneOnAgent = new Set(
     rows.filter((r) => r.mode === null && agentOnlySet.has(r.domain)).map((r) => r.domain),
   );
-  // The same for a PowerDNS zone the panel does not track yet: one row, the
-  // agent's, with the untracked badge and Adopt.
   const untrackedOnAgent = new Set(untrackedZones.filter((d) => agentOnlySet.has(d)));
 
   const items: Item[] = [
@@ -417,10 +374,6 @@ function buildGroupedRows({
                 Edit
               </Link>
               {r.has_dns === 1 ? (
-                // Managed zone — cascade-delete wipes the PowerDNS zone (and
-                // every record under it), the apex nginx vhost, and every
-                // tracked sub-site under the zone. Mailboxes / DKIM / certs
-                // are preserved on disk.
                 <DomainDeleteButton
                   zone={r.domain}
                   action={deleteDomainAction}
@@ -465,12 +418,6 @@ function buildGroupedRows({
               />
             </span>
           );
-        // Destructive "Remove from agent" only makes sense for plain external
-        // vhosts. Removing the panel-host vhost would lock the user out;
-        // app vhosts are managed by the Apps page (not here). A live mail
-        // tenant's mail.<d> helper vhost answers the HTTP-01 challenge that
-        // renews its mail cert (and any site cert carrying mail.<d>), so it is
-        // not removable either.
         const isMailHelper =
           domain.startsWith("mail.") && mailTenants.has(domain.slice("mail.".length));
         const canRemove = (vhostKind === "external" || vhostKind === "site") && !isMailHelper;
@@ -528,8 +475,6 @@ function buildGroupedRows({
             </span>
           ),
           actions: hasZone ? (
-            // The zone's delete leaves panel-host and app vhosts in place
-            // (it only removes site and external ones).
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
               {agentAction}
               <DomainDeleteButton
@@ -693,7 +638,6 @@ function renderUntrackedDns(ipv6: boolean) {
   );
 }
 
-/** A zone with IPv6 on: an IPv6 badge under its DNS badge. */
 function withIpv6Badge(cell: React.ReactNode, ipv6: boolean) {
   if (!ipv6) return cell;
   return (
@@ -757,9 +701,6 @@ function formatCertDate(notAfter: string | null): string | null {
   });
 }
 
-/** Badge + date + the right control for a live cert: Renew when the name
- *  owns the cert, "via <parent>" when it is a SAN on the parent's cert
- *  (mail.<d>, www.<d>) - the parent's Renew covers it. */
 function renderValidCert(domain: string, s: SiteStatus, badge: string) {
   const dateLabel = formatCertDate(s.cert_not_after);
   return (
@@ -795,11 +736,6 @@ function renderAgentOnlySslCell(
     cert_not_after: null,
     days_remaining: null,
   };
-  // Panel-host without a cert: the operator cannot use the generic Install SSL
-  // flow (it would create a colliding `site-<host>` vhost and could lock them
-  // out). Send them to Settings -> Panel hostname which goes through the
-  // dedicated /system/panel-host endpoint — issues the cert + re-renders the
-  // panel vhost atomically and flips COOKIE_SECURE.
   if (vhostKind === "panel-host" && !s.cert_exists) {
     return (
       <Link
@@ -811,10 +747,6 @@ function renderAgentOnlySslCell(
       </Link>
     );
   }
-  // mail.<d> of a mail tenant with nothing covering it: this is the hostname
-  // mail clients connect to, so a dash here means "IMAP/SMTP show the wrong
-  // cert". One click asks the agent to re-issue <d>'s cert with the mail SAN
-  // (or a standalone mail.<d> cert) and rewire Postfix/Dovecot.
   if (mailHelper && !(s.cert_exists && (s.days_remaining ?? -1) >= 0)) {
     return (
       <SslTaskButton
@@ -837,9 +769,6 @@ function renderCertOnlyCell(domain: string, status: SiteStatus | undefined) {
   if (s.cert_exists && (s.days_remaining ?? -1) >= 0) {
     return renderValidCert(domain, s, `Valid · ${s.days_remaining}d`);
   }
-  // Expired: the cert is still on disk and the fix is a renewal, so Renew
-  // stays reachable. This used to fall through to "issuing..." / "off" and
-  // hide the button exactly when it was needed.
   if (s.cert_exists && (s.days_remaining ?? 0) < 0) {
     return (
       <div style={{ display: "flex", gap: 6, alignItems: "center", whiteSpace: "nowrap" }}>
@@ -857,10 +786,6 @@ function renderCertOnlyCell(domain: string, status: SiteStatus | undefined) {
 
 function renderSslCell(r: DomainRow, status: SiteStatus | undefined) {
   if (r.mode === null) {
-    // DNS-only zone (apex or otherwise): no nginx vhost yet. One-click action
-    // creates a default static-folder site at /var/www/<domain> with
-    // issue_ssl=true and lets pollSslTaskAndReconcile flip the badge once the
-    // cert lands.
     return (
       <ActionForm action={installSslAction.bind(null, r.domain)}>
         <PendingButton className={styles.btn} pendingLabel="Installing...">
@@ -877,9 +802,6 @@ function renderSslCell(r: DomainRow, status: SiteStatus | undefined) {
   if (s.cert_exists && (s.days_remaining ?? -1) >= 0) {
     return renderValidCert(r.domain, s, `SSL · ${s.days_remaining}d`);
   }
-  // Expired: the cert is still on disk and the fix is a renewal, so Renew
-  // stays reachable. This used to fall through to "issuing..." / "off" and
-  // hide the button exactly when it was needed.
   if (s.cert_exists && (s.days_remaining ?? 0) < 0) {
     return (
       <div style={{ display: "flex", gap: 6, alignItems: "center", whiteSpace: "nowrap" }}>
@@ -893,8 +815,6 @@ function renderSslCell(r: DomainRow, status: SiteStatus | undefined) {
     );
   }
   if (r.ssl_requested === 1 && r.last_ssl_error === null) {
-    // Client badge: re-renders the page every few seconds until the
-    // reconciler has flipped this row, so the operator never has to reload.
     return <SslIssuingBadge />;
   }
   if (r.ssl_requested === 1 && r.last_ssl_error !== null) {

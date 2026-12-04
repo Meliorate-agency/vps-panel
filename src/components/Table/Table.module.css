@@ -6,12 +6,6 @@
   -webkit-backdrop-filter: blur(20px) saturate(140%);
 }
 
-/* Mobile-only inner horizontal scroll. Opt-in via the Table `scrollX`
- * prop. Keeps the card's purple background pinned to the viewport width
- * while the table inside scrolls — vs the page-level scroll the table
- * would otherwise force. Backdrop-filter already makes this .wrap a
- * containing block for fixed descendants, so popovers in this table
- * MUST be portaled to document.body to escape. */
 @media (max-width: 768px) {
   .wrapScrollX {
     overflow-x: auto;
@@ -19,15 +13,10 @@
   }
 }
 
-/* `scrollX="always"`: tables whose columns need more room than the content
-   area at any width (open ports, the audit log's message) scroll inside
-   their card instead of squeezing every column. */
 .wrapScrollXAlways {
   overflow-x: auto;
 }
 
-/* Table `maxRows`: the card is the scroll port and the header stays put,
-   so a long list (open ports) does not run down the whole page. */
 .wrapScrollY {
   overflow-y: auto;
 }

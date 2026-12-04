@@ -9,15 +9,6 @@ type ActionResult = { ok: true } | { ok: false; error: string };
 
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 
-/**
- * Edit a Postgres database: rename and/or change owner, with Save/Cancel in
- * the centered ConfirmDialog. Only the fields that actually changed are sent
- * to the server action, so leaving the owner on `postgres` (a reserved role
- * the agent would otherwise refuse) is a no-op rather than an error.
- *
- * Owner change is database-level only (ALTER DATABASE … OWNER TO) — the hint
- * spells out that existing tables keep their owner, matching pgAdmin.
- */
 export default function PgDbEditButton({
   db,
   roles,
@@ -36,8 +27,6 @@ export default function PgDbEditButton({
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
 
-  // The current owner may be a reserved role (e.g. postgres) that isn't in
-  // the login-role list — include it so it shows as selected.
   const ownerOptions = Array.from(new Set([db.owner, ...roles]));
 
   const trimmed = name.trim();
@@ -53,7 +42,6 @@ export default function PgDbEditButton({
 
   const onSave = () => {
     if (pending) return;
-    // Nothing changed → treat Save as a plain dismiss.
     if (!dirty) {
       setOpen(false);
       return;

@@ -11,12 +11,6 @@ import { setSetting } from "@/lib/settings";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
 
-/**
- * Save the panel access allowlist. The agent writes it into nginx, so it
- * applies to every request, the MCP endpoint included. A list that leaves
- * out the address this request came from is refused: saving it would lock
- * the operator out on the next click.
- */
 export async function setPanelAccessAction(
   _prev: ActionResult | null,
   fd: FormData,

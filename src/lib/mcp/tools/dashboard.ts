@@ -2,10 +2,6 @@ import "server-only";
 import { agent } from "@/lib/agent";
 import type { Tool } from "../types";
 
-/**
- * Read-only system-health probes. Safe to call any time. Map roughly to
- * the cards on the /dashboard page.
- */
 export const TOOLS: Tool[] = [
   {
     page: "Dashboard",

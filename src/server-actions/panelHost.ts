@@ -33,11 +33,6 @@ export type SetPanelHostOptions = {
   issueSsl?: boolean;
 };
 
-/**
- * Start the panel-host setup task on the agent and return its task id. The
- * caller (PanelHostForm) streams progress via `/api/tasks/:id/stream` and
- * calls `completePanelHostSetupAction` after the task succeeds.
- */
 export async function setPanelHostAction(
   value: string,
   opts: SetPanelHostOptions = {},
@@ -78,18 +73,6 @@ export async function setPanelHostAction(
   }
 }
 
-/**
- * Called by `PanelHostForm` once the agent task fires `Done(succeeded)`.
- * The agent has already created the PowerDNS zone(s) and (optionally)
- * issued the cert; this action backfills the panel SQLite `domains` table
- * so the new hostname (and its parent, if one was created) show up under
- * `/domains` as managed zones.
- *
- * `host` is the panel hostname the user just saved. We re-query the agent
- * for the current zone list so we never insert a row for a zone that
- * doesn't actually exist (e.g. if SSL succeeded but DNS creation had a
- * race we couldn't see from the SSE stream).
- */
 export async function completePanelHostSetupAction(
   host: string,
 ): Promise<CompleteResult> {
@@ -107,9 +90,6 @@ export async function completePanelHostSetupAction(
       `INSERT OR IGNORE INTO domains (name) VALUES (?)`,
     );
 
-    // If the agent created/used a parent zone, register it. We walk
-    // labels right-to-left and pick the first ancestor that's now
-    // managed.
     let parentZone: string | null = null;
     for (let i = 1; i < labels.length; i++) {
       const candidate = labels.slice(i).join(".");
@@ -123,7 +103,6 @@ export async function completePanelHostSetupAction(
       if (info.changes > 0) inserted += 1;
     }
 
-    // If the host itself became its own zone (no managed parent), register it.
     if (!parentZone && zoneSet.has(trimmed)) {
       const info = stmt.run(trimmed);
       if (info.changes > 0) inserted += 1;

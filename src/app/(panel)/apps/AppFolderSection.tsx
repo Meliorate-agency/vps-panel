@@ -11,38 +11,16 @@ import { useFormActionState } from "@/lib/useFormActionState";
 type Result = { ok: true } | { ok: false; error: string };
 
 type Props = {
-  /** Null for the virtual "Ungrouped" / "External" buckets — those have
-   *  no folder row and no rename / delete / collapse-persist controls. */
   folder: { id: number; name: string; collapsed: number } | null;
-  /** Override the bucket label when folder is null (e.g. "Ungrouped",
-   *  "External apps"). Ignored when folder is non-null. */
   fallbackLabel?: string;
-  /** Pre-built row data for the Table component. The page server
-   *  component builds these to share the cell-rendering logic across
-   *  buckets. `_key` (the app name) is the row's React key. */
   rows: Record<string, React.ReactNode>[];
-  /** Table column metadata. */
   columns: { key: string; label: string; width?: string }[];
-  /** Shown when this section has no apps. */
   empty: string;
-  /** Bound action: rename this folder. Null when folder is null. */
   renameAction?: (prev: Result | null, fd: FormData) => Promise<Result>;
-  /** Bound action: delete this folder. Null when folder is null. */
   deleteAction?: () => Promise<void>;
-  /** Bound action: persist collapsed flag. Null when folder is null. */
   toggleCollapsedAction?: () => Promise<void>;
 };
 
-/**
- * Collapsible section for one bucket of apps (a named folder, or the
- * virtual "Ungrouped" / "External" buckets). For named folders the header
- * exposes inline rename + a styled delete confirmation dialog. Collapse
- * state is persisted via toggleCollapsedAction so it survives page
- * refresh.
- *
- * Virtual buckets (folder=null) only render a static header without the
- * mutation controls — collapse is local-only client state in that case.
- */
 export default function AppFolderSection({
   folder,
   fallbackLabel,
@@ -57,11 +35,8 @@ export default function AppFolderSection({
   const isVirtual = folder === null;
   const label = folder?.name ?? fallbackLabel ?? "Ungrouped";
 
-  // Persisted collapse for named folders; local-only for virtual buckets.
   const persistedCollapsed = folder ? folder.collapsed === 1 : false;
   const [localCollapsed, setLocalCollapsed] = useState(persistedCollapsed);
-  // Keep in sync if a server revalidate changes the persisted value (e.g.
-  // another tab toggled it).
   useEffect(() => {
     setLocalCollapsed(persistedCollapsed);
   }, [persistedCollapsed]);
@@ -69,16 +44,12 @@ export default function AppFolderSection({
   const onToggle = () => {
     setLocalCollapsed((v) => !v);
     if (toggleCollapsedAction) {
-      // Fire-and-forget. revalidatePath inside the action will eventually
-      // re-render with the authoritative value.
       toggleCollapsedAction().catch(() => {
-        // Roll back the optimistic flip if the server rejects.
         setLocalCollapsed(persistedCollapsed);
       });
     }
   };
 
-  // ─── Rename inline editor ─────────────────────────────────────────
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(label);
   useEffect(() => setName(label), [label]);
@@ -95,7 +66,6 @@ export default function AppFolderSection({
     }
   }, [renameState]);
 
-  // ─── Delete dialog ────────────────────────────────────────────────
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deletePending, startDelete] = useTransition();
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -234,9 +204,6 @@ export default function AppFolderSection({
 
       {!localCollapsed && (
         <div className={sectionStyles.body}>
-          {/* Keyed by app name, not position: moving or deleting an app
-              shifts the rows below, and index keys handed one app's checked
-              update status (or an open comment editor) to the next app. */}
           <Table
             scrollX
             columns={columns}

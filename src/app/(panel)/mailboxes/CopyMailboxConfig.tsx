@@ -7,10 +7,6 @@ import styles from "@/components/page.module.css";
 export default function CopyMailboxConfig({ email, server }: { email: string; server: string }) {
   const [copied, setCopied] = useState(false);
 
-  // Use mail.<domain> derived from the mailbox's email address. The MX/DKIM/SPF
-  // setup the panel publishes points every mail domain at its own mail.<domain>
-  // A record (which resolves to the same VPS IP). Falls back to the panel host
-  // if the email has no @-part for some reason.
   const domain = email.split("@")[1] ?? "";
   const mailHost = domain ? `mail.${domain}` : server;
 

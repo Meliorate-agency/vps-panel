@@ -7,14 +7,6 @@ import styles from "@/components/page.module.css";
 type FetchResult = { ok: true; content: string } | { ok: false; error: string };
 type SaveResult = { ok: true } | { ok: false; error: string };
 
-/**
- * Inline "view + edit raw file" button. Used on the SSH keys page to give
- * per-user access to `~/.ssh/authorized_keys` and `~/.ssh/config`. Opens a
- * centered editable dialog (lockDismiss so click-outside / ESC don't drop
- * in-progress edits) with Save + Close at the bottom. Save flips disabled
- * → active when the content differs from what was loaded; flips back to
- * disabled + shows "Saved" after a successful write.
- */
 export default function SshFileButton({
   user,
   filePath,
@@ -23,9 +15,7 @@ export default function SshFileButton({
   saveAction,
 }: {
   user: string;
-  /** Display-only path string, e.g. "~/.ssh/authorized_keys". */
   filePath: string;
-  /** Button label. */
   label: string;
   fetchAction: (user: string) => Promise<FetchResult>;
   saveAction: (user: string, content: string) => Promise<SaveResult>;

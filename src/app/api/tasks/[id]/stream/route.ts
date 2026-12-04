@@ -13,8 +13,6 @@ export async function GET(
   const session = await getSession();
   if (!session || session.needsTotp)
     return new Response("unauthorized", { status: 401 });
-  // Logs can carry mailbox usernames, client IPs, env values and build
-  // secrets: admins only, like everything else that exposes the server.
   if (session.role !== "admin") return new Response("admins only", { status: 403 });
   const { id } = await params;
   if (!/^[a-zA-Z0-9-]{1,64}$/.test(id)) {
@@ -24,8 +22,6 @@ export async function GET(
 }
 
 function proxySse(agentPath: string): Response {
-  // See the logs stream route: cancel() ends the upstream request when the
-  // browser goes away, instead of leaking an agent connection per view.
   let upstream: http.ClientRequest | null = null;
   const stream = new ReadableStream<Uint8Array>({
     cancel() {
@@ -48,7 +44,6 @@ function proxySse(agentPath: string): Response {
               new TextEncoder().encode(`event: error\ndata: agent ${res.statusCode}\n\n`),
             );
             controller.close();
-            // Discard the error body, or the agent connection stays open.
             res.resume();
             return;
           }
@@ -56,21 +51,18 @@ function proxySse(agentPath: string): Response {
             try {
               controller.enqueue(new Uint8Array(chunk));
             } catch {
-              // controller closed
             }
           });
           res.on("end", () => {
             try {
               controller.close();
             } catch {
-              // already closed
             }
           });
           res.on("error", (e) => {
             try {
               controller.error(e);
             } catch {
-              // already closed
             }
           });
         },
@@ -79,7 +71,6 @@ function proxySse(agentPath: string): Response {
         try {
           controller.error(e);
         } catch {
-          // already closed
         }
       });
       upstream = req;

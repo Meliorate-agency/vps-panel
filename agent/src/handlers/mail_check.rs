@@ -1,13 +1,3 @@
-//! Live checks for outgoing mail: is each IP protocol fit to send from
-//! (`GET /mail/ip-check`), and are one domain's DNS records right for both
-//! (`GET /mail/domains/{name}/dns-check`).
-//!
-//! Everything is looked up at public resolvers with `dig`, the way a receiving
-//! server sees it, never through this server's own resolver or /etc/hosts.
-//! Every lookup has a timeout. A lookup that cannot be made (no `dig`, no
-//! network) becomes a check item that says so, never an error response.
-//! Read-only: nothing here changes DNS or Postfix.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::handlers::dns::ZoneIpv6;
@@ -29,15 +19,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 const DKIM_SELECTOR: &str = "default";
-/// Tried in turn: the next one is asked when one does not answer, and once
-/// more when the first has nothing (it may still hold "no such record" from
-/// before the record was added).
 const RESOLVERS: [&str; 3] = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
-/// One `dig` run: it waits 2 seconds for an answer itself.
 const DIG_TIMEOUT: Duration = Duration::from_secs(4);
-/// SPF lookups for all mail domains together.
 const SPF_SWEEP_TIMEOUT: Duration = Duration::from_secs(12);
-/// A whole family or domain check.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -68,14 +52,12 @@ fn item(id: &str, label: &str, status: Status, detail: impl Into<String>) -> Mai
 #[derive(Debug, Clone, Serialize)]
 pub struct MailIpFamilyCheck {
     pub address: Option<String>,
-    /// The address is known and no check failed.
     pub ready: bool,
     pub checks: Vec<MailCheckItem>,
 }
 
 #[derive(Serialize)]
 pub struct MailIpCheck {
-    /// The name Postfix introduces itself with (myhostname).
     pub helo_host: String,
     pub ipv4: MailIpFamilyCheck,
     pub ipv6: MailIpFamilyCheck,
@@ -84,7 +66,6 @@ pub struct MailIpCheck {
 #[derive(Serialize)]
 pub struct MailDomainDnsCheck {
     pub domain: String,
-    /// The zone is served from this panel's PowerDNS, so Reconcile repairs it.
     pub managed: bool,
     pub checks: Vec<MailCheckItem>,
 }
@@ -93,7 +74,6 @@ fn is_ready(address: Option<&str>, checks: &[MailCheckItem]) -> bool {
     address.is_some() && !checks.iter().any(|c| c.status == Status::Fail)
 }
 
-/// What stops IPv6 from being chosen, for the 409 of the settings endpoints.
 pub(crate) fn not_ready_message(check: &MailIpFamilyCheck) -> String {
     let failed: Vec<&MailCheckItem> = check
         .checks
@@ -114,35 +94,19 @@ pub(crate) fn not_ready_message(check: &MailIpFamilyCheck) -> String {
     msg
 }
 
-// ---------------------------------------------------------------------------
-// DNS lookups
-// ---------------------------------------------------------------------------
-
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Lookup {
-    /// A and AAAA: addresses. MX: host names, best priority first. TXT: the
-    /// text with its quoting removed. PTR and NS: host names. SOA: the
-    /// primary name server, then the serial. Names are
-    /// lowercase without the trailing dot.
     Records(Vec<String>),
-    /// The resolvers answered: there is no such record.
     Empty,
-    /// No answer could be had; the reason, as a sentence fragment.
     Failed(String),
 }
 
-/// Public DNS as the checks see it. A trait so the checks run in tests
-/// against a table of answers.
 pub(crate) trait Resolver: Send + Sync {
-    /// `rtype` is A, AAAA, MX, TXT, NS, SOA or PTR; for PTR `name` is the address.
     fn lookup<'a>(&'a self, name: &'a str, rtype: &'a str) -> BoxFut<'a, Lookup>;
 }
 
-/// `dig` against the public resolvers. Answers are kept for the run, and once
-/// lookups turn out to be impossible the rest fail at once instead of each
-/// waiting for its own timeout.
 #[derive(Default)]
 pub(crate) struct Dig {
     cache: tokio::sync::Mutex<HashMap<(String, String), Lookup>>,
@@ -187,7 +151,6 @@ impl Dig {
                         "dig is not installed on this server (apt install bind9-dnsutils)",
                     );
                 }
-                // No reply from this resolver (dig exits with 9): ask the next.
                 Ok(Err(AgentError::Subprocess { code: 9, .. })) | Err(_) => no_reply += 1,
                 Ok(Err(_)) => {}
             }
@@ -195,8 +158,6 @@ impl Dig {
         if saw_empty {
             return Lookup::Empty;
         }
-        // No resolver answered at all: the rest of the run would only wait
-        // for the same timeouts. Anything else is about this one name.
         if no_reply == RESOLVERS.len() {
             return self.set_down("this server could not reach a public DNS resolver");
         }
@@ -260,8 +221,6 @@ fn host_name(s: &str) -> String {
     s.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The records in `dig +short` output. A lookup that goes through a CNAME
-/// prints the CNAME target first; only lines of the asked type are kept.
 fn parse_dig_short(stdout: &str, rtype: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut mx: Vec<(u16, String)> = Vec::new();
@@ -297,7 +256,6 @@ fn parse_dig_short(stdout: &str, rtype: &str) -> Vec<String> {
                     (it.next().and_then(|p| p.parse::<u16>().ok()), it.next())
                 {
                     let host = host_name(host);
-                    // "0 ." is a null MX: the domain takes no mail.
                     if !host.is_empty() {
                         mx.push((prio, host));
                     }
@@ -336,8 +294,6 @@ pub(crate) fn parse_soa_short(line: &str) -> Option<(String, u64)> {
     Some((mname, serial))
 }
 
-/// `"v=DKIM1; k=rsa; p=MIIB..." "...rest"` -> the text. A TXT record longer
-/// than 255 bytes comes as several quoted strings that belong together.
 fn unquote_txt(line: &str) -> String {
     let mut out = String::new();
     let mut quoted = false;
@@ -373,31 +329,21 @@ fn unquote_txt(line: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// SPF
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Spf {
     Pass,
     Fail,
     SoftFail,
     Neutral,
-    /// The domain has no SPF record.
     NoRecord,
-    /// More than one SPF record: receivers then use none of them.
     Multiple,
-    /// The record is there but receivers cannot use it (syntax, more than
-    /// ten lookups, an include without a record).
     Broken(String),
-    /// A lookup failed, so the answer is not known.
     Unknown(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SpfOutcome {
     pub result: Spf,
-    /// The domain's SPF record, when it has exactly one.
     pub record: Option<String>,
 }
 
@@ -412,16 +358,13 @@ enum Term {
         qualifier: char,
         name: String,
         arg: Option<String>,
-        /// The prefix lengths after the mechanism: `/n` and `//n`.
         prefix: Option<u8>,
         prefix6: Option<u8>,
     },
     Redirect(String),
-    /// exp= and unknown modifiers: nothing to evaluate.
     Modifier,
 }
 
-/// One term of an SPF record; None when it is not valid.
 fn parse_term(term: &str) -> Option<Term> {
     let t = term.to_ascii_lowercase();
     if let Some(i) = t.find(|c| c == ':' || c == '/' || c == '=') {
@@ -482,9 +425,6 @@ fn in_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
     }
 }
 
-/// Would a receiver that checks SPF accept mail for `domain` from `ip`?
-/// Evaluates the record as RFC 7208 says (first match wins, ten lookups at
-/// most). `exists`, `ptr` and macros are not followed: they never match here.
 pub(crate) async fn spf_check(r: &dyn Resolver, domain: &str, ip: IpAddr) -> SpfOutcome {
     let lookups = AtomicU32::new(0);
     spf_eval(r, domain.to_ascii_lowercase(), ip, &lookups).await
@@ -515,7 +455,6 @@ fn spf_eval<'a>(
         let text = record.clone().unwrap_or_default();
         let rtype = if ip.is_ipv4() { "A" } else { "AAAA" };
         let full = if ip.is_ipv4() { 32 } else { 128 };
-        // A term that needs DNS counts against the limit of ten.
         let spend = || lookups.fetch_add(1, Ordering::Relaxed) < 10;
         let too_many = || Spf::Broken("it needs more than 10 DNS lookups".to_string());
 
@@ -534,7 +473,6 @@ fn spf_eval<'a>(
                     (qualifier, name, arg, prefix, prefix6)
                 }
             };
-            // The length that applies to the address family being checked.
             let host_prefix = if ip.is_ipv4() { prefix } else { prefix6 }.unwrap_or(full);
             let target = arg.clone().unwrap_or_else(|| domain.clone());
             let macro_in_target = target.contains('%');
@@ -606,7 +544,6 @@ fn spf_eval<'a>(
                         other => return done(other, &record),
                     }
                 }
-                // Not followed: they do not name fixed addresses.
                 "a" | "mx" | "include" | "exists" | "ptr" => {
                     if !spend() {
                         return done(too_many(), &record);
@@ -643,7 +580,6 @@ fn spf_eval<'a>(
     })
 }
 
-/// How a receiver treats a result that is not a pass, in words.
 fn spf_words(result: &Spf) -> String {
     match result {
         Spf::Pass => "allowed".into(),
@@ -655,10 +591,6 @@ fn spf_words(result: &Spf) -> String {
         Spf::Broken(why) | Spf::Unknown(why) => why.clone(),
     }
 }
-
-// ---------------------------------------------------------------------------
-// GET /mail/ip-check
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Family {
@@ -684,10 +616,6 @@ pub(crate) fn join_names(names: &[String]) -> String {
     s
 }
 
-/// Is the IPv4 address the records publish this server's, and the one mail
-/// really leaves from? `addrs.ipv4` is that address (`server_ip::resolve_ipv4`
-/// has the rule), `addrs.source4` what the kernel would send from, and
-/// `addrs.bind4` what Postfix is set to.
 fn ipv4_address_item(addrs: &MailAddrs) -> MailCheckItem {
     const ID: &str = "address";
     const LABEL: &str = "Public IPv4 address";
@@ -695,11 +623,8 @@ fn ipv4_address_item(addrs: &MailAddrs) -> MailCheckItem {
         return item(ID, LABEL, Status::Fail, "This server's public IPv4 address could not be worked out.");
     };
     let facts = &addrs.facts4;
-    // Receivers judge mail that goes through a relay host by the relay's
-    // address: what this server sends from does not matter then.
     let direct = addrs.relayhost.is_empty();
     if let Bind4::ByHand(set) = &addrs.bind4 {
-        // A private address set by hand leaves through NAT: nothing to say.
         if set != p && direct && !mail_ip::is_private_v4(set) {
             return item(
                 ID,
@@ -801,9 +726,6 @@ fn ipv6_address_item(addrs: &MailAddrs) -> MailCheckItem {
                 "{a} is on this server and is the IPv6 address chosen under Settings > DNS & SSL > IPv6. Postfix sends over IPv6 from this address only."
             ),
         ),
-        // Kept because Postfix is pinned to it, though the lookup found no
-        // AAAA (mail_ip::mail_ipv6). Not sending over IPv6 for every domain,
-        // it does for the ones set to IPv6 with "Use IPv6 anyway".
         (Some(a), _) if addrs.facts.published.is_none() => item(
             ID,
             LABEL,
@@ -866,12 +788,8 @@ fn ptr_item(ptr: &Lookup, addr: &str, helo: &str) -> MailCheckItem {
     }
 }
 
-/// The zone on this panel the HELO name is in, and whether it has IPv6 on.
 pub(crate) type HeloZone = (String, bool);
 
-/// What publishes `name`'s AAAA for `addr` when its zone is on this panel:
-/// the zone's IPv6 switch, not a record added by hand (with IPv6 off the
-/// next Reconcile would take that away again).
 fn hosted_aaaa_fix(name: &str, addr: &str, zone: &HeloZone) -> String {
     match zone {
         (zone, false) => format!(
@@ -883,8 +801,6 @@ fn hosted_aaaa_fix(name: &str, addr: &str, zone: &HeloZone) -> String {
     }
 }
 
-/// Does a reverse name resolve back to the address (forward-confirmed
-/// reverse DNS)? `forward` holds the lookup of each reverse name.
 fn fcrdns_item(
     forward: &[(String, Lookup)],
     addr: &str,
@@ -937,7 +853,6 @@ fn helo_item(
     const ID: &str = "helo";
     const LABEL: &str = "HELO name resolves";
     let rtype = family.rtype();
-    // For IPv6 in a zone on this panel, the zone's switch publishes the record.
     if let (Some(zone), Family::V6, Lookup::Records(_) | Lookup::Empty) = (helo_zone, family, lookup) {
         if !matches!(lookup, Lookup::Records(a) if a.iter().any(|x| x == addr)) {
             let found = match lookup {
@@ -986,9 +901,6 @@ fn helo_item(
     }
 }
 
-/// Reverse DNS of an IPv6 address as the outgoing mail check sees it: its
-/// PTR record, and whether that name resolves back. For the IPv6 checks of
-/// a mail domain (ipv6.rs).
 pub(crate) async fn reverse_dns_items(r: &dyn Resolver, addr: &str, helo: &str) -> Vec<MailCheckItem> {
     let ptr = r.lookup(addr, "PTR").await;
     let mut forward: Vec<(String, Lookup)> = Vec::new();
@@ -1003,14 +915,6 @@ pub(crate) async fn reverse_dns_items(r: &dyn Resolver, addr: &str, helo: &str) 
     ]
 }
 
-/// SPF of every mail domain against one address. `results` pairs each domain
-/// with its outcome; a domain missing from it was not reached in time.
-/// `held` are the domains Postfix keeps off this address meanwhile
-/// (`mail_ip::held_domains`), `off` the zones on this panel with IPv6
-/// switched off, whose mail domains it keeps off it too. `forced` are the
-/// domains set to IPv6 with "Use IPv6 anyway": their mail leaves from the
-/// address whatever their record says, so the record is their owner's
-/// concern and no reason to keep every other domain off it.
 fn spf_sweep_item(
     domains: &[String],
     results: &[(String, Spf)],
@@ -1035,15 +939,10 @@ fn spf_sweep_item(
     }
     if !refused.is_empty() {
         let those = if refused.len() == 1 { "that domain" } else { "those domains" };
-        // Held to IPv4, their mail never leaves from this address; forced,
-        // it leaves from it whatever the record says. Neither is a reason
-        // to keep every other domain off it.
         if refused
             .iter()
             .all(|d| forced.contains(d) || held.contains(d) || off.contains(d))
         {
-            // A forced choice is never held, not even in a zone with IPv6
-            // off, so it is told apart first.
             let (anyway, rest): (Vec<String>, Vec<String>) =
                 refused.iter().cloned().partition(|d| forced.contains(d));
             let (switched_off, spf_held): (Vec<String>, Vec<String>) =
@@ -1121,8 +1020,6 @@ fn spf_sweep_item(
     )
 }
 
-/// The SPF record of each domain checked against `ip`, a few at a time and
-/// for SPF_SWEEP_TIMEOUT at most; a domain not reached by then is left out.
 pub(crate) async fn spf_sweep(r: &dyn Resolver, domains: &[String], ip: IpAddr) -> Vec<(String, Spf)> {
     let mut results: Vec<(String, Spf)> = Vec::new();
     let mut stream = futures::stream::iter(domains.iter().cloned())
@@ -1145,9 +1042,6 @@ pub(crate) async fn spf_sweep(r: &dyn Resolver, domains: &[String], ip: IpAddr) 
     results
 }
 
-/// What the IPv6 checks know besides the address: the domains Postfix holds
-/// to IPv4, the ones set to IPv6 with force (`spf_sweep_item`) and the zone
-/// of the HELO name on this panel.
 #[derive(Default)]
 pub(crate) struct FamilyCtx<'a> {
     pub held: &'a [String],
@@ -1156,8 +1050,6 @@ pub(crate) struct FamilyCtx<'a> {
     pub helo_zone: Option<&'a HeloZone>,
 }
 
-/// The checks for one protocol. `address_item` is the finding about the
-/// address itself; without an address nothing else can be checked.
 async fn family_check(
     r: &dyn Resolver,
     family: Family,
@@ -1197,8 +1089,6 @@ async fn family_check(
     MailIpFamilyCheck { address, ready, checks }
 }
 
-/// `family_check` with an overall limit, so a slow network cannot hold the
-/// request open.
 async fn bounded_family_check(
     r: &dyn Resolver,
     family: Family,
@@ -1229,8 +1119,6 @@ async fn mail_domain_names(state: &AppState) -> Result<Vec<String>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The mail domains set to IPv6 with "Use IPv6 anyway". Empty when the
-/// database cannot be read: then nobody is excused (`spf_sweep_item`).
 async fn forced_domain_names(state: &AppState) -> Vec<String> {
     let Ok(mut conn) = mail_conn(state).await else {
         return Vec::new();
@@ -1250,8 +1138,6 @@ async fn forced_domain_names(state: &AppState) -> Vec<String> {
         .collect()
 }
 
-/// The zone among `zones` that `name` is a name in: the deepest one, as
-/// PowerDNS answers from it.
 fn zone_of<'a, T>(zones: &'a BTreeMap<String, T>, name: &str) -> Option<(String, &'a T)> {
     let mut name = name.trim_end_matches('.').to_ascii_lowercase();
     loop {
@@ -1263,10 +1149,6 @@ fn zone_of<'a, T>(zones: &'a BTreeMap<String, T>, name: &str) -> Option<(String,
     }
 }
 
-/// The HELO name's zone when IPv6 was switched off for it under Domains.
-/// Only a stored choice counts: a zone from before the choice existed
-/// counts as off when its apex has no AAAA for this server, though the
-/// HELO name may still have its own, and the live check judges that.
 fn switched_off_zone(zones: &BTreeMap<String, ZoneIpv6>, helo: &str) -> Option<String> {
     zone_of(zones, helo)
         .filter(|(_, z)| z.stored == Some(false))
@@ -1278,21 +1160,15 @@ async fn zone_states(state: &AppState) -> Option<BTreeMap<String, ZoneIpv6>> {
     crate::handlers::dns::zone_ipv6_states(state, &own_v6).await.ok()
 }
 
-/// The zone on this panel the HELO name is a name in, and whether it has
-/// IPv6 on. Never creates the pdns database (this runs at agent start).
 pub(crate) async fn helo_zone(state: &AppState, helo: &str) -> Option<HeloZone> {
     let zones = zone_states(state).await?;
     zone_of(&zones, helo).map(|(name, z)| (name, z.enabled))
 }
 
-/// The zone on this panel the HELO name is in, when IPv6 was switched off
-/// for it under Domains (`switched_off_zone`).
 pub(crate) async fn helo_zone_switched_off(state: &AppState, helo: &str) -> Option<String> {
     switched_off_zone(&zone_states(state).await?, helo)
 }
 
-/// The zones with IPv6 off whose mail domains Postfix holds to IPv4: only
-/// on a server with IPv4 to hold them to (`mail_ip::settle`).
 fn off_held(addrs: &MailAddrs) -> &[String] {
     if addrs.has_ipv4 {
         &addrs.ipv6_off
@@ -1301,19 +1177,11 @@ fn off_held(addrs: &MailAddrs) -> &[String] {
     }
 }
 
-/// Is IPv6 fit to send from? The settings endpoints ask this before they
-/// let IPv6 be chosen. `dig` keeps the answers for the caller's own lookups
-/// afterwards. The domains set to IPv6 with force are read from the
-/// database and do not count against it (`ipv6_check_excusing`).
 pub(crate) async fn ipv6_check(state: &AppState, addrs: &MailAddrs, dig: &Dig) -> MailIpFamilyCheck {
     let forced = forced_domain_names(state).await;
     ipv6_check_excusing(state, addrs, dig, &forced).await
 }
 
-/// `ipv6_check` with the domains set to IPv6 with force given by the
-/// caller: the agent asks it before it opens IPv6 to every domain, with the
-/// choices as they are about to be stored. Their own SPF records do not
-/// keep the other domains off the address.
 pub(crate) async fn ipv6_check_excusing(
     state: &AppState,
     addrs: &MailAddrs,
@@ -1340,7 +1208,6 @@ pub(crate) async fn ipv6_check_excusing(
     .await
 }
 
-/// GET /mail/ip-check
 pub async fn ip_check(State(state): State<AppState>) -> AgentResult<Json<MailIpCheck>> {
     let addrs = mail_ip::mail_addrs(&state).await;
     let domains = mail_domain_names(&state).await;
@@ -1374,60 +1241,31 @@ pub async fn ip_check(State(state): State<AppState>) -> AgentResult<Json<MailIpC
     }))
 }
 
-// ---------------------------------------------------------------------------
-// GET /mail/domains/{name}/dns-check
-// ---------------------------------------------------------------------------
-
-/// What a domain's records are checked against.
 struct DomainCtx<'a> {
     domain: &'a str,
-    /// The addresses mail leaves from, and that the records should name.
     ipv4: Option<&'a str>,
     ipv6: Option<&'a str>,
-    /// Every global IPv6 address of this server: an AAAA for any of them
-    /// still reaches it.
     own_ipv6s: &'a [String],
-    /// The zone's NS records in this panel's PowerDNS; None when the zone is
-    /// not hosted here.
     zone_ns: Option<&'a [String]>,
-    /// A zone hosted here that the domain is a name in.
     parent_zone: Option<&'a str>,
-    /// The public key Rspamd signs this domain's mail with.
     dkim_key: Option<&'a str>,
-    /// The address the panel hostname resolves to when that is not this
-    /// server (`Ipv4Facts::foreign`). Records written before the panel told
-    /// the two apart carry it.
     foreign_v4: Option<&'a str>,
-    /// How Postfix sends this domain's mail while it sends over IPv6; None
-    /// while it does not.
     ipv6_route: Option<Ipv6Route>,
-    /// The domain is a zone on this panel with IPv6 switched off: its
-    /// records are checked for IPv4 only.
     ipv6_off: bool,
 }
 
-/// What Postfix's per-domain table does with a domain (mail_ip.rs).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Ipv6Route {
-    /// Held to IPv4: its SPF record did not allow the IPv6 address when the
-    /// table was built.
     Held,
-    /// Set to IPv6 with force: never held.
     Forced,
-    /// Over IPv6 whenever the server default or the domain's choice says so,
-    /// and as the fallback otherwise.
     Free,
 }
 
 impl DomainCtx<'_> {
-    /// The IPv6 address the domain's records should name: none for a zone
-    /// with IPv6 off.
     fn records_v6(&self) -> Option<&str> {
         self.ipv6.filter(|_| !self.ipv6_off)
     }
 
-    /// What to do about a wrong or missing record. `record` is the record
-    /// as it should be.
     fn fix(&self, managed: bool, record: &str) -> String {
         let d = self.domain;
         if managed {
@@ -1441,7 +1279,6 @@ impl DomainCtx<'_> {
         }
     }
 
-    /// Where a surplus record is removed.
     fn remove_at(&self, managed: bool) -> String {
         let d = self.domain;
         if managed {
@@ -1526,7 +1363,6 @@ fn aaaa_item(aaaa: &Lookup, host: &str, c: &DomainCtx<'_>, managed: bool) -> Mai
             }
             let found = join_names(addrs);
             match c.records_v6() {
-                // Reconcile never touches an AAAA that points elsewhere.
                 Some(v6) if managed => item(
                     ID,
                     LABEL,
@@ -1668,9 +1504,6 @@ fn spf_item(v4: Option<&SpfOutcome>, v6: Option<&SpfOutcome>, c: &DomainCtx<'_>,
     item(ID, LABEL, Status::Ok, format!("\"{found}\" allows mail from {}.", allowed.join(" and ")))
 }
 
-/// What Postfix does with the domain's mail while its SPF record and the
-/// IPv6 address do not agree; None when there is nothing to say. `spf6` is
-/// the record checked against the IPv6 address just now.
 fn ipv6_route_item(spf6: Option<&SpfOutcome>, c: &DomainCtx<'_>) -> Option<MailCheckItem> {
     const ID: &str = "ipv6";
     const LABEL: &str = "Outgoing mail over IPv6";
@@ -1718,7 +1551,6 @@ fn ipv6_route_item(spf6: Option<&SpfOutcome>, c: &DomainCtx<'_>) -> Option<MailC
     Some(item(ID, LABEL, Status::Warn, detail))
 }
 
-/// The `p=` value of a DKIM record, without whitespace.
 fn dkim_public_key(txt: &str) -> Option<String> {
     txt.split(';')
         .filter_map(|tag| tag.split_once('='))
@@ -1809,13 +1641,10 @@ fn dmarc_item(txt: &Lookup, c: &DomainCtx<'_>, managed: bool) -> MailCheckItem {
     }
 }
 
-/// Every check for one domain. Returns whether Reconcile can repair it, and
-/// the items.
 async fn domain_checks(r: &dyn Resolver, c: &DomainCtx<'_>) -> (bool, Vec<MailCheckItem>) {
     let d = c.domain;
     let mut checks: Vec<MailCheckItem> = Vec::new();
 
-    // A zone in the panel only helps when the domain is delegated to it.
     let mut managed = false;
     if let Some(local) = c.zone_ns {
         managed = true;
@@ -1841,8 +1670,6 @@ async fn domain_checks(r: &dyn Resolver, c: &DomainCtx<'_>) -> (bool, Vec<MailCh
     let dkim_name = format!("{DKIM_SELECTOR}._domainkey.{d}");
     let dmarc_name = format!("_dmarc.{d}");
     let mx = r.lookup(d, "MX").await;
-    // Without an MX the host the panel would point it at is checked, so
-    // everything that is missing shows up in one run.
     let host = match &mx {
         Lookup::Records(hosts) if !hosts.is_empty() => hosts[0].clone(),
         _ => mail_host,
@@ -1878,7 +1705,6 @@ async fn domain_checks(r: &dyn Resolver, c: &DomainCtx<'_>) -> (bool, Vec<MailCh
     (managed, checks)
 }
 
-/// GET /mail/domains/{name}/dns-check
 pub async fn domain_dns_check(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -1914,7 +1740,6 @@ pub async fn domain_dns_check(
             .map(|(zone, _)| zone),
     };
     let dkim_key = crate::handlers::dns::read_dkim_pubkey(&domain).await.ok();
-    // A zone on this panel with IPv6 off: its records name no IPv6 address.
     let ipv6_off = match zone_ns {
         Some(_) => {
             let own_v6 = crate::handlers::dns::own_ipv6s_quick(&state.panel_db).await;
@@ -1958,7 +1783,6 @@ mod tests {
     use super::*;
     use crate::server_ip::{Ipv4Facts, Ipv6Facts};
 
-    /// Public DNS as a table: (name, type) -> answer; anything else is empty.
     #[derive(Default)]
     struct Table(HashMap<(String, String), Lookup>);
 
@@ -2005,7 +1829,6 @@ mod tests {
     #[test]
     fn dig_output_is_read_per_record_type() {
         assert_eq!(parse_dig_short("198.51.100.127\n", "A"), vec![V4]);
-        // A CNAME on the way prints its target first.
         assert_eq!(parse_dig_short("example.com.\n198.51.100.127\n", "A"), vec![V4]);
         assert_eq!(parse_dig_short("2001:DB8:1:0::1\n", "AAAA"), vec![V6]);
         assert_eq!(
@@ -2013,7 +1836,6 @@ mod tests {
             vec!["mail.example.com", "backup.example.com"]
         );
         assert_eq!(parse_dig_short("panel.example.com.\n", "PTR"), vec!["panel.example.com"]);
-        // Classless reverse delegation answers with a CNAME into .arpa first.
         assert_eq!(
             parse_dig_short("127.0-127.100.51.198.in-addr.arpa.\npanel.example.com.\n", "PTR"),
             vec!["panel.example.com"]
@@ -2120,7 +1942,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_panels_spf_record_covers_what_it_names_and_nothing_else() {
-        // A zone written before the server had IPv6: no ip6, mail host has no AAAA.
         let dns = Table::default()
             .with("example.com", "TXT", &["v=spf1 mx ip4:198.51.100.127 -all"])
             .with("example.com", "MX", &["mail.example.com"])
@@ -2130,14 +1951,12 @@ mod tests {
         assert_eq!(v6.result, Spf::Fail);
         assert_eq!(v6.record.as_deref(), Some("v=spf1 mx ip4:198.51.100.127 -all"));
 
-        // After Reconcile on a server with a published IPv6 address.
         let dns = Table::default()
             .with("example.com", "TXT", &["v=spf1 mx ip4:198.51.100.127 ip6:2001:db8:1::1 -all"])
             .with("example.com", "MX", &["mail.example.com"]);
         assert_eq!(spf_check(&dns, "example.com", ip(V6)).await.result, Spf::Pass);
         assert_eq!(spf_check(&dns, "example.com", ip("2001:db8:1::2")).await.result, Spf::Fail);
 
-        // The mail host's AAAA alone covers the address through `mx`.
         let dns = Table::default()
             .with("example.com", "TXT", &["v=spf1 mx -all"])
             .with("example.com", "MX", &["mail.example.com"])
@@ -2157,7 +1976,6 @@ mod tests {
             .with("typo.example", "TXT", &["v=spf1 ipv4:198.51.100.127 -all"])
             .with("neutral.example", "TXT", &["v=spf1 ?all"]);
         assert_eq!(spf_check(&dns, "a.example", ip(V4)).await.result, Spf::Pass);
-        // The include does not match: its -all is not the answer, ~all is.
         assert_eq!(spf_check(&dns, "a.example", ip("203.0.113.9")).await.result, Spf::SoftFail);
         assert_eq!(spf_check(&dns, "r.example", ip(V4)).await.result, Spf::Pass);
         assert_eq!(spf_check(&dns, "r.example", ip(V6)).await.result, Spf::Fail);
@@ -2185,8 +2003,6 @@ mod tests {
         assert!(matches!(spf_check(&dns, "example.com", ip(V4)).await.result, Spf::Unknown(_)));
     }
 
-    /// What the IPv4 address item is told. `interfaces`: device and address;
-    /// connections leave from the first.
     fn v4_addrs(
         named: &str,
         interfaces: &[(&str, &str)],
@@ -2224,30 +2040,23 @@ mod tests {
 
     #[test]
     fn the_ipv4_address_item_says_whose_address_dns_has() {
-        // The usual server.
         let it = ipv4_address_item(&v4_addrs(V4, &[("eth0", V4)], Some(V4), Ipv4Source::AsPublished, Bind4::Unset));
         assert_eq!(it.status, Status::Ok);
         assert!(it.detail.contains("is on this server"), "{}", it.detail);
-        // Behind NAT the public address is on no interface.
         let it = ipv4_address_item(&v4_addrs(V4, &[("ens5", "10.0.0.5")], Some(V4), Ipv4Source::AsPublished, Bind4::Unset));
         assert_eq!(it.status, Status::Ok);
         assert!(it.detail.contains("behind NAT"), "{}", it.detail);
-        // The panel hostname behind a proxy, or still pointing at the old
-        // server: the panel publishes this server's own address, and says
-        // whose the other one is.
         let it = ipv4_address_item(&v4_addrs("104.16.1.1", &[("eth0", V4)], Some(V4), Ipv4Source::AsPublished, Bind4::Unset));
         assert_eq!(it.status, Status::Warn);
         assert!(it.detail.starts_with(&format!("{V4} is on this server")), "{}", it.detail);
         assert!(it.detail.contains("panel.example.com resolves to 104.16.1.1, which is not an address of this server"), "{}", it.detail);
         assert!(it.detail.contains("run Reconcile on each domain"), "{}", it.detail);
-        // No address at all.
         let it = ipv4_address_item(&v4_addrs(V4, &[], None, Ipv4Source::AsPublished, Bind4::Unset));
         assert_eq!(it.status, Status::Fail);
     }
 
     #[test]
     fn the_ipv4_address_item_says_whether_postfix_is_pinned() {
-        // Two public addresses, the panel hostname on the second one.
         let two: &[(&str, &str)] = &[("eth0", V4), ("eth0", V4B)];
         let pin = || Ipv4Source::Pin { default: V4.into() };
         let item_for = |source4, bind4| ipv4_address_item(&v4_addrs(V4B, two, Some(V4B), source4, bind4));
@@ -2255,23 +2064,19 @@ mod tests {
         let it = item_for(pin(), Bind4::Ours(Some(V4B.into())));
         assert_eq!(it.status, Status::Ok);
         assert!(it.detail.contains(&format!("would send from {V4}, so Postfix is set to send from {V4B}")), "{}", it.detail);
-        // Pinned by hand to the same address.
         let it = item_for(pin(), Bind4::ByHand(V4B.into()));
         assert_eq!(it.status, Status::Ok);
         assert!(it.detail.contains("set by hand"), "{}", it.detail);
-        // Not pinned (yet), or pinned to the address the name had before.
         for bind4 in [Bind4::Unset, Bind4::Ours(None), Bind4::Ours(Some(V4.into()))] {
             let it = item_for(pin(), bind4);
             assert_eq!(it.status, Status::Fail);
             assert!(it.detail.contains(&format!("sends from {V4} unless told otherwise")), "{}", it.detail);
             assert!(it.detail.contains("Save the outgoing mail setting"), "{}", it.detail);
         }
-        // Pinned to an address that has left the server since.
         let it = item_for(Ipv4Source::AsPublished, Bind4::Ours(Some("192.0.2.7".into())));
         assert_eq!(it.status, Status::Fail);
         assert!(it.detail.contains("still set to send from 192.0.2.7, which is no longer an address of this server"), "{}", it.detail);
         assert!(it.detail.contains("Save the outgoing mail setting"), "{}", it.detail);
-        // Could not be pinned.
         let cannot = Ipv4Source::CannotPin {
             default: V4.into(),
             why: "connections from 203.0.113.9 would leave through eth0, not through eth1, the interface the address is on".into(),
@@ -2280,17 +2085,13 @@ mod tests {
         assert_eq!(it.status, Status::Fail);
         assert!(it.detail.contains(&format!("Postfix could not be set to send from {V4B}: connections from")), "{}", it.detail);
         assert!(it.detail.contains(&format!("Point the panel hostname at {V4}")), "{}", it.detail);
-        // Set by hand to another public address: the operator's to change.
         let it = item_for(pin(), Bind4::ByHand(V4.into()));
         assert_eq!(it.status, Status::Fail);
         assert!(it.detail.contains(&format!("set by hand to send from {V4}")), "{}", it.detail);
         assert!(it.detail.contains("postconf -X smtp_bind_address"), "{}", it.detail);
-        // By hand to a private address: that leaves through NAT, fine.
         let it = item_for(Ipv4Source::AsPublished, Bind4::ByHand("10.0.0.5".into()));
         assert_eq!(it.status, Status::Ok);
-        // The kernel's choice is not known: nothing is claimed.
         assert_eq!(item_for(Ipv4Source::Unknown, Bind4::Unset).status, Status::Ok);
-        // With a relay host the address this server sends from does not matter.
         let mut relayed = v4_addrs(V4B, two, Some(V4B), pin(), Bind4::ByHand(V4.into()));
         relayed.relayhost = "[smtp.example.net]:587".into();
         assert_eq!(ipv4_address_item(&relayed).status, Status::Ok);
@@ -2327,7 +2128,6 @@ mod tests {
 
     #[tokio::test]
     async fn no_ptr_means_not_ready_and_the_message_says_what_to_do() {
-        // The usual state of a new VPS: an address, no reverse DNS for it.
         let dns = Table::default()
             .with("panel.example.com", "AAAA", &[V6])
             .with("example.com", "TXT", &["v=spf1 mx ip4:198.51.100.127 ip6:2001:db8:1::1 -all"]);
@@ -2355,7 +2155,6 @@ mod tests {
         assert_eq!(status_of(&check.checks, "fcrdns").0, Status::Fail);
         assert!(!check.ready);
 
-        // A provider name that does resolve back: accepted, with a hint.
         let dns = healthy_dns()
             .with(V6, "PTR", &["static.1.0.0.0.clients.example.net"])
             .with("static.1.0.0.0.clients.example.net", "AAAA", &[V6]);
@@ -2376,7 +2175,6 @@ mod tests {
         assert_eq!(status, Status::Fail);
         assert!(detail.contains("old.example") && !detail.contains("unset.example"), "{detail}");
         assert!(!check.ready);
-        // A domain with no SPF record at all is a warning, not a block.
         let domains = Ok(vec!["example.com".to_string(), "unset.example".to_string()]);
         let check = family_check(&dns, Family::V6, Some(V6.into()), address_ok(), "panel.example.com", &domains, &FamilyCtx::default()).await;
         assert_eq!(status_of(&check.checks, "spf").0, Status::Warn);
@@ -2391,7 +2189,6 @@ mod tests {
         assert!(!check.ready);
         assert_eq!(check.checks.len(), 1);
 
-        // No dig, or no network: every lookup fails, and that is not "ready".
         let dns = Table::default()
             .failing(V6, "PTR")
             .failing("panel.example.com", "AAAA");
@@ -2440,8 +2237,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_zone_from_before_ipv6_is_told_to_reconcile() {
-        // SPF without ip6, mail host without AAAA: what an old zone looks like
-        // once the server gets an IPv6 address.
         let dns = Table::default()
             .with("example.com", "NS", &["ns1.example.com", "ns2.example.com"])
             .with("example.com", "MX", &["mail.example.com"])
@@ -2463,7 +2258,6 @@ mod tests {
         assert!(detail.contains("mail.example.com AAAA 2001:db8:1::1"), "{detail}");
         assert_eq!(status_of(&checks, "a").0, Status::Ok);
 
-        // The same zone on a server without IPv6 is fine as it is.
         let (_, checks) = domain_checks(&dns, &ctx(Some(&ns), None, &[])).await;
         assert!(checks.iter().all(|c| c.status == Status::Ok), "{checks:?}");
     }
@@ -2484,8 +2278,6 @@ mod tests {
         assert!(detail.contains(&format!("default._domainkey.example.com TXT \"v=DKIM1; k=rsa; p={KEY}\"")), "{detail}");
         assert_eq!(status_of(&checks, "dmarc").0, Status::Warn);
 
-        // A zone in the panel that the registrar does not point at: Reconcile
-        // would change records nobody sees.
         let ns = vec!["ns1.example.com".to_string(), "ns2.example.com".to_string()];
         let (managed, checks) = domain_checks(&dns, &ctx(Some(&ns), Some(V6), &own)).await;
         assert!(!managed);
@@ -2508,14 +2300,12 @@ mod tests {
             assert_eq!(status_of(&checks, id).0, Status::Fail, "{id}");
         }
         assert!(status_of(&checks, "spf").1.contains("more than one SPF record"));
-        // Reconcile leaves an AAAA that points elsewhere alone: it has to go first.
         let detail = status_of(&checks, "aaaa").1;
         assert!(
             detail.contains("Remove it under Domains > example.com > DNS records, then run Reconcile on example.com: with IPv6 on it adds mail.example.com AAAA 2001:db8:1::1."),
             "{detail}"
         );
 
-        // An AAAA left behind on a server that has no IPv6 (any more).
         let (_, checks) = domain_checks(&dns, &ctx(Some(&ns), None, &[])).await;
         let (status, detail) = status_of(&checks, "aaaa");
         assert_eq!(status, Status::Fail);
@@ -2524,8 +2314,6 @@ mod tests {
 
     #[tokio::test]
     async fn records_with_the_panel_hostnames_foreign_address_are_called_that() {
-        // The panel hostname is behind a proxy at 104.16.1.1. The zone was
-        // written while the panel took that for this server's address.
         let ns = vec!["ns1.example.com".to_string()];
         let dns = domain_dns()
             .with("mail.example.com", "A", &["104.16.1.1"])
@@ -2544,7 +2332,6 @@ mod tests {
         assert_eq!(status, Status::Fail);
         assert!(detail.contains("does not allow mail from 198.51.100.127"), "{detail}");
         assert!(detail.contains("It names 104.16.1.1, the address the panel hostname has"), "{detail}");
-        // Any other wrong address is just that.
         let dns = domain_dns().with("mail.example.com", "A", &["203.0.113.50"]);
         let (_, checks) = domain_checks(&dns, &c).await;
         assert!(status_of(&checks, "a").1.contains("resolves to 203.0.113.50, not to this server"));
@@ -2554,7 +2341,6 @@ mod tests {
     async fn the_domain_check_says_when_a_domain_is_held_to_ipv4_and_what_to_fix() {
         let ns = vec!["ns1.example.com".to_string(), "ns2.example.com".to_string()];
         let own = vec![V6.to_string()];
-        // The SPF record lacks the IPv6 address this server sends from.
         let lacks = Table::default()
             .with("example.com", "NS", &["ns1.example.com", "ns2.example.com"])
             .with("example.com", "MX", &["mail.example.com"])
@@ -2564,7 +2350,6 @@ mod tests {
             .with("_dmarc.example.com", "TXT", &["v=DMARC1; p=none"]);
         let route_item = |checks: &[MailCheckItem]| checks.iter().find(|c| c.id == "ipv6").cloned();
 
-        // Held: the item says so, and the SPF item above it has the record.
         let mut c = ctx(Some(&ns), Some(V6), &own);
         c.ipv6_route = Some(Ipv6Route::Held);
         let (_, checks) = domain_checks(&lacks, &c).await;
@@ -2583,30 +2368,24 @@ mod tests {
         );
         assert!(held.detail.contains("then save the outgoing mail setting again (Settings > Mail)"), "{}", held.detail);
 
-        // Not held yet (the record changed after Postfix was set up).
         c.ipv6_route = Some(Ipv6Route::Free);
         let (_, checks) = domain_checks(&lacks, &c).await;
         let free = route_item(&checks).unwrap();
         assert!(free.detail.contains("Postfix does not keep its mail on IPv4 yet"), "{}", free.detail);
-        // The operator forced IPv6 for it.
         c.ipv6_route = Some(Ipv6Route::Forced);
         let (_, checks) = domain_checks(&lacks, &c).await;
         let forced = route_item(&checks).unwrap();
         assert!(forced.detail.contains("\"Use IPv6 anyway\""), "{}", forced.detail);
 
-        // The record is right again but the hold is still in place.
         c.ipv6_route = Some(Ipv6Route::Held);
         let (_, checks) = domain_checks(&domain_dns(), &c).await;
         assert_eq!(status_of(&checks, "spf").0, Status::Ok);
         let lifted = route_item(&checks).unwrap();
         assert!(lifted.detail.contains("Nothing stands in the way now"), "{}", lifted.detail);
-        // The lookup fails.
         let down = domain_dns().failing("example.com", "TXT");
         let (_, checks) = domain_checks(&down, &c).await;
         assert!(route_item(&checks).unwrap().detail.contains("could not be looked up just now"));
 
-        // Nothing to say: the record allows the address and nothing holds
-        // the domain, or Postfix does not send over IPv6 at all.
         for route in [Some(Ipv6Route::Free), Some(Ipv6Route::Forced), None] {
             c.ipv6_route = route;
             let (_, checks) = domain_checks(&domain_dns(), &c).await;
@@ -2626,13 +2405,11 @@ mod tests {
             ("old.example".to_string(), Spf::Fail),
             ("new.example".to_string(), Spf::SoftFail),
         ];
-        // Both are held: a warning that names them.
         let held = vec!["new.example".to_string(), "old.example".to_string()];
         let it = spf_sweep_item(&domains, &results, V6, &held, &[], &[]);
         assert_eq!(it.status, Status::Warn);
         assert!(it.detail.contains("old.example, new.example"), "{}", it.detail);
         assert!(it.detail.contains("Postfix sends mail from those domains over IPv4 only"), "{}", it.detail);
-        // One of them is not: its mail can leave from the address.
         let it = spf_sweep_item(&domains, &results, V6, &held[1..], &[], &[]);
         assert_eq!(it.status, Status::Fail);
         assert_eq!(spf_sweep_item(&domains, &results, V6, &[], &[], &[]).status, Status::Fail);
@@ -2642,7 +2419,6 @@ mod tests {
     async fn a_domain_with_ipv6_off_is_checked_for_ipv4_and_told_where_the_switch_is() {
         let ns = vec!["ns1.example.com".to_string(), "ns2.example.com".to_string()];
         let own = vec![V6.to_string()];
-        // What a zone with IPv6 off publishes.
         let dns = Table::default()
             .with("example.com", "NS", &["ns1.example.com", "ns2.example.com"])
             .with("example.com", "MX", &["mail.example.com"])
@@ -2653,18 +2429,15 @@ mod tests {
         let mut c = ctx(Some(&ns), Some(V6), &own);
         c.ipv6_off = true;
         let (_, checks) = domain_checks(&dns, &c).await;
-        // Nothing fails: no AAAA and no ip6 is what off means.
         assert!(checks.iter().all(|i| i.status == Status::Ok), "{checks:?}");
         assert!(status_of(&checks, "aaaa").1.contains("IPv6 is off for example.com (Domains > example.com > IPv6)"));
         assert!(!status_of(&checks, "spf").1.contains("Reconcile"));
-        // Held to IPv4 for it: the switch is named, not Reconcile.
         c.ipv6_route = Some(Ipv6Route::Held);
         let (_, checks) = domain_checks(&dns, &c).await;
         let (status, detail) = status_of(&checks, "ipv6");
         assert_eq!(status, Status::Warn);
         assert!(detail.contains("IPv6 is off for example.com (Domains > example.com > IPv6)"), "{detail}");
         assert!(detail.contains("Switch IPv6 on for example.com"), "{detail}");
-        // With IPv6 on, the same records still ask for Reconcile.
         c.ipv6_off = false;
         let (_, checks) = domain_checks(&dns, &c).await;
         assert!(status_of(&checks, "spf").1.contains("Run Reconcile on example.com"));
@@ -2681,11 +2454,9 @@ mod tests {
         let it = helo_item(&Lookup::Records(vec!["2001:db8:ffff::1".into()]), "panel.example.com", V6, Family::V6, Some(&zone_on));
         assert!(it.detail.contains("resolves to 2001:db8:ffff::1, not 2001:db8:1::1"), "{}", it.detail);
         assert!(it.detail.contains("run Reconcile on example.com"), "{}", it.detail);
-        // Right already, or a name hosted elsewhere, or IPv4: as before.
         assert_eq!(helo_item(&Lookup::Records(vec![V6.into()]), "panel.example.com", V6, Family::V6, Some(&zone_off)).status, Status::Ok);
         assert!(helo_item(&Lookup::Empty, "panel.example.com", V6, Family::V6, None).detail.contains("Add the record panel.example.com AAAA"));
         assert!(helo_item(&Lookup::Empty, "panel.example.com", V4, Family::V4, Some(&zone_off)).detail.contains("Add the record panel.example.com A"));
-        // The reverse name that does not resolve back is the HELO name.
         let forward = vec![("panel.example.com".to_string(), Lookup::Empty)];
         let it = fcrdns_item(&forward, V6, "panel.example.com", Family::V6, Some(&zone_off));
         assert!(it.detail.contains("at your hosting provider. Its zone example.com is on this panel"), "{}", it.detail);
@@ -2701,7 +2472,6 @@ mod tests {
         let it = ipv6_address_item(&a);
         assert_eq!(it.status, Status::Ok);
         assert!(it.detail.contains("chosen under Settings > DNS & SSL > IPv6"), "{}", it.detail);
-        // Automatic, kept because Postfix is pinned to it: as before.
         a.facts.setting.clear();
         assert_eq!(ipv6_address_item(&a).status, Status::Warn);
     }
@@ -2718,7 +2488,6 @@ mod tests {
         assert_eq!(it.status, Status::Warn);
         assert!(it.detail.contains("The SPF record of old.example does not allow mail from 2001:db8:1::1"), "{}", it.detail);
         assert!(it.detail.contains("IPv6 is off for off.example under Domains, so its SPF record does not allow"), "{}", it.detail);
-        // Not held and not off: it blocks, as before.
         assert_eq!(spf_sweep_item(&domains, &results, V6, &[], &["off.example".to_string()], &[]).status, Status::Fail);
     }
 
@@ -2740,13 +2509,10 @@ mod tests {
             it.detail
         );
         assert!(it.detail.contains("The SPF record of old.example does not allow mail from 2001:db8:1::1. Until it does"), "{}", it.detail);
-        // Forced in a zone with IPv6 off: never held, so not said to be.
         let it = spf_sweep_item(&domains, &results, V6, &held, &forced, &forced);
         assert_eq!(it.status, Status::Warn);
         assert!(it.detail.contains("set to IPv6 with \"Use IPv6 anyway\""), "{}", it.detail);
         assert!(!it.detail.contains("IPv6 is off for forced.example"), "{}", it.detail);
-        // Not excused, it blocks as before; nor does the excuse cover a
-        // domain that is neither held nor forced.
         assert_eq!(spf_sweep_item(&domains, &results, V6, &held, &[], &[]).status, Status::Fail);
         assert_eq!(spf_sweep_item(&domains, &results, V6, &[], &[], &forced).status, Status::Fail);
     }
@@ -2755,19 +2521,14 @@ mod tests {
     fn only_a_zone_switched_off_takes_the_helo_name_off_ipv6() {
         let z = |enabled, stored| ZoneIpv6 { enabled, stored, own_aaaa: false };
         let mut zones = BTreeMap::new();
-        // From before the choice existed, without an AAAA at the apex: it
-        // counts as off, but the HELO name may have an AAAA of its own.
         zones.insert("example.com".to_string(), z(false, None));
         assert_eq!(switched_off_zone(&zones, "panel.example.com"), None);
-        // Switched off under Domains.
         zones.insert("example.com".to_string(), z(false, Some(false)));
         assert_eq!(switched_off_zone(&zones, "Panel.Example.com.").as_deref(), Some("example.com"));
-        // The deepest zone answers for the name.
         zones.insert("mail.example.com".to_string(), z(true, Some(true)));
         assert_eq!(zone_of(&zones, "panel.mail.example.com").map(|(name, _)| name).as_deref(), Some("mail.example.com"));
         assert_eq!(switched_off_zone(&zones, "panel.mail.example.com"), None);
         assert_eq!(switched_off_zone(&zones, "mail.example.com"), None);
-        // A name in no zone here.
         assert_eq!(switched_off_zone(&zones, "panel.example.org"), None);
     }
 

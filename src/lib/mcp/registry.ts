@@ -17,16 +17,6 @@ import { TOOLS as TASKS } from "./tools/tasks";
 import { TOOLS as PRIVACY } from "./tools/privacy";
 import { TOOLS as IPV6 } from "./tools/ipv6";
 
-/**
- * Tools a read-only token may call: they read state and return no secrets.
- * Anything not listed needs a full-access token, so a new tool is
- * write-level until someone decides otherwise. Left out on purpose:
- * apps.list_env_files (returns .env contents), tasks.get (task logs can
- * hold build output and env values), mail.track_delivery (who mails whom),
- * cron.list (every job's command line, which can hold a token or a
- * password; the /cron page is for admins for the same reason) and
- * privacy.subject_search (log lines and records about one person).
- */
 const READ_ONLY_TOOLS = new Set([
   "sysinfo",
   "health",
@@ -108,10 +98,6 @@ const OPEN_WORLD_TOOLS = new Set([
   "ssl.renew",
 ]);
 
-/**
- * Order matters for the /ai-agent preview UI — sections render in this
- * order. Matches sidebar order so the page-by-page browse is intuitive.
- */
 const ALL: Tool[] = [
   ...DASHBOARD,
   ...APPS,
@@ -131,8 +117,6 @@ const ALL: Tool[] = [
   ...IPV6,
 ];
 
-// Sanity-check at module load: every tool name must be unique. A duplicate
-// would silently shadow the earlier registration in the lookup map below.
 const seen = new Set<string>();
 for (const t of ALL) {
   if (seen.has(t.name)) {
@@ -173,15 +157,10 @@ for (const t of ALL) {
 
 const BY_NAME = new Map<string, Tool>(ALL.map((t) => [t.name, t]));
 
-/** Every registered tool, in display order (grouped by page in section
- *  order matching the sidebar). */
 export function listTools(): Tool[] {
   return ALL;
 }
 
-/** Group tools by page in the registry's natural order. The first time a
- *  page appears wins its display slot — useful for the /ai-agent UI's
- *  per-page <details> sections. */
 export function listToolsByPage(): { page: string; tools: Tool[] }[] {
   const groups = new Map<string, Tool[]>();
   for (const t of ALL) {
@@ -195,9 +174,6 @@ export function listToolsByPage(): { page: string; tools: Tool[] }[] {
   return Array.from(groups, ([page, tools]) => ({ page, tools }));
 }
 
-/** Look up a tool by its dotted JSON-RPC name. Returns null when missing
- *  — the route handler turns that into a JSON-RPC -32601 (method not
- *  found) error per spec. */
 export function getTool(name: string): Tool | null {
   return BY_NAME.get(name) ?? null;
 }

@@ -5,11 +5,6 @@ import styles from "@/components/page.module.css";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * Inline editor for `apps.repo_url`. Greyed-out "Save" button until the
- * operator edits something, just like the panel's other in-place editors.
- * After save the button greys back out and a "Saved" pill shows briefly.
- */
 export default function RepoUrlForm({
   initialUrl,
   action,
@@ -23,9 +18,6 @@ export default function RepoUrlForm({
   );
   const [value, setValue] = useState(initialUrl);
 
-  // Re-sync when the prop changes (revalidatePath after save re-renders
-  // the page server-side; we want the new server value to become the
-  // new "clean" baseline).
   useEffect(() => {
     setValue(initialUrl);
   }, [initialUrl]);

@@ -7,7 +7,6 @@ import local from "./networks.module.css";
 
 type Result = { ok: true; code: string; expires: number } | { ok: false; error: string };
 
-/** Makes a one-time join code and shows it once. Only a hash of it is kept. */
 export default function InviteButton({ action }: { action: () => Promise<Result> }) {
   const [result, setResult] = useState<Result | null>(null);
   const [copied, setCopied] = useState(false);

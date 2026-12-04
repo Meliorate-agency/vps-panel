@@ -6,17 +6,7 @@ import fileStyles from "./files.module.css";
 
 export const dynamic = "force-dynamic";
 
-/**
- * The roots screen — deliberately NOT a listing of `/`.
- *
- * The agent runs as root, so a file manager that opens at the filesystem root
- * is a root file manager one mis-drop away from an unbootable box. Instead we
- * land on the handful of directories the panel actually owns, each of which is
- * a jail the agent enforces. `/` is still reachable, as the last card, marked
- * for what it is.
- */
 export default async function FilesPage() {
-  // Listings are read as root: admins only, like download and upload.
   const s = await requireSession();
   if (s.role !== "admin") {
     return (
@@ -34,8 +24,6 @@ export default async function FilesPage() {
     .then((r) => r.length)
     .catch(() => 0);
 
-  // The escape hatch renders apart from the everyday roots so it reads as a
-  // deliberate choice rather than the seventh item in a list.
   const normal = roots.filter((r) => r.id !== "fs");
   const whole = roots.find((r) => r.id === "fs");
 

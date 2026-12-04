@@ -58,38 +58,24 @@ struct LiveTask {
     state: TaskState,
     log: BoundedLog,
     tx: broadcast::Sender<TaskEvent>,
-    /// When the log was last written to panel.db. See TaskHandle::log.
     last_flush: std::time::Instant,
-    /// `log.pushed` as of the last write that reached panel.db: a log with
-    /// nothing new since then is not written again.
     saved: u64,
 }
 
-/// One line of a task log is cut after this many bytes (a minified bundle or
-/// a progress bar printed as one line).
 const LOG_MAX_LINE_BYTES: usize = 4 * 1024;
-/// A task log keeps its beginning (the command, the environment, the first
-/// steps) and its end (the error), and leaves out the middle of a long one.
-/// Every line used to be kept for the life of the task and written to
-/// panel.db again every LOG_FLUSH_INTERVAL: a chatty build held hundreds of
-/// megabytes and rewrote them every two seconds.
 const LOG_HEAD_LINES: usize = 1_000;
 const LOG_HEAD_BYTES: usize = 256 * 1024;
 const LOG_TAIL_LINES: usize = 5_000;
 const LOG_TAIL_BYTES: usize = 1024 * 1024;
 
-/// The lines of one task's log, within the limits above.
 #[derive(Default)]
 struct BoundedLog {
     head: Vec<String>,
     head_bytes: usize,
-    /// Set once the head is full: every later line goes to the tail.
     head_full: bool,
     tail: std::collections::VecDeque<String>,
     tail_bytes: usize,
-    /// Lines dropped between the head and the tail.
     omitted: u64,
-    /// Lines ever pushed.
     pushed: u64,
 }
 
@@ -114,8 +100,6 @@ impl BoundedLog {
         }
     }
 
-    /// The log as it is stored and replayed: the head, a line saying how many
-    /// lines are missing when some are, the tail.
     fn lines(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.head.len() + self.tail.len() + 1);
         out.extend(self.head.iter().cloned());
@@ -133,14 +117,12 @@ impl BoundedLog {
         self.lines().join("\n")
     }
 
-    /// The last `n` lines, for failure notifications.
     fn last(&self, n: usize) -> String {
         let all: Vec<&str> = self.head.iter().chain(self.tail.iter()).map(String::as_str).collect();
         all[all.len().saturating_sub(n)..].join("\n")
     }
 }
 
-/// `line` cut to LOG_MAX_LINE_BYTES, saying how much is missing.
 fn cap_line(line: &str) -> String {
     if line.len() <= LOG_MAX_LINE_BYTES {
         return line.to_string();
@@ -152,12 +134,8 @@ fn cap_line(line: &str) -> String {
     format!("{} [... {} more bytes]", &line[..cut], line.len() - cut)
 }
 
-/// How often a running task's log is saved to panel.db. Without this the log
-/// existed only in memory until finish(), so a task killed mid-run (panel
-/// self-update restarts the agent part-way through) lost every line.
 const LOG_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long finished tasks (and their logs) are kept.
 pub const TASK_RETENTION_DAYS: i64 = 30;
 
 #[derive(Clone)]
@@ -247,9 +225,6 @@ impl TaskTracker {
             .flatten()
     }
 
-    /// The log so far and every line from here on. The snapshot is what
-    /// `get` and the stored row hold (see BoundedLog::lines); the lines that
-    /// follow are the ones `log` keeps, cut the same way.
     pub fn subscribe(&self, id: &str) -> Option<(TaskState, broadcast::Receiver<TaskEvent>)> {
         let live = self.live.lock().unwrap().get(id).cloned()?;
         let g = live.lock().unwrap();
@@ -258,7 +233,6 @@ impl TaskTracker {
         Some((state, g.tx.subscribe()))
     }
 
-    /// The id of a still-running task of exactly this kind.
     pub fn live_task_id(&self, kind: &str) -> Option<String> {
         self.live
             .lock()
@@ -269,9 +243,6 @@ impl TaskTracker {
             .map(|t| t.state.id.clone())
     }
 
-    /// True when a still-running task's kind starts with `prefix`. Used as a
-    /// cheap mutual-exclusion check for operations that must not overlap
-    /// (e.g. two concurrent SQL-dump imports racing each other's DROP/CREATE).
     pub fn any_live_with_prefix(&self, prefix: &str) -> bool {
         self.live
             .lock()
@@ -280,7 +251,6 @@ impl TaskTracker {
             .any(|t| t.lock().unwrap().state.kind.starts_with(prefix))
     }
 
-    /// Kinds of every task still running in this agent.
     pub fn live_kinds(&self) -> Vec<String> {
         self.live
             .lock()
@@ -290,9 +260,6 @@ impl TaskTracker {
             .collect()
     }
 
-    /// Self-update tasks a previous agent left pending/running. update.sh
-    /// restarts the agent part-way through, so their outcome is settled by
-    /// `system::finalize_self_update` once update.sh itself has exited.
     pub fn unfinished_self_updates(&self) -> Vec<String> {
         self.db
             .with(|conn| {
@@ -309,8 +276,6 @@ impl TaskTracker {
             .unwrap_or_default()
     }
 
-    /// Settle a task that is no longer live in this agent: set its status and
-    /// append `appended` to the log saved so far.
     pub fn finalize_persisted(&self, id: &str, success: bool, appended: &str) {
         let status = if success { "succeeded" } else { "failed" };
         let _ = self.db.with(|conn| {
@@ -324,9 +289,6 @@ impl TaskTracker {
         });
     }
 
-    /// A line for a live task's log from outside its handle: the Update all
-    /// queue notes an app that joins it while its worker waits on an update.
-    /// Watchers get the line at once; panel.db with the handle's next write.
     pub fn log_live(&self, id: &str, line: &str) {
         let task = self.live.lock().unwrap().get(id).cloned();
         if let Some(task) = task {
@@ -337,8 +299,6 @@ impl TaskTracker {
         }
     }
 
-    /// Exact kind match, for names where a prefix would also match a longer
-    /// sibling (`apps.update:shop` vs `apps.update:shop-test`).
     pub fn any_live_kind(&self, kind: &str) -> bool {
         self.live
             .lock()
@@ -347,8 +307,6 @@ impl TaskTracker {
             .any(|t| t.lock().unwrap().state.kind == kind)
     }
 
-    /// Newest 200 tasks without their logs (GET /tasks/:id has the log).
-    /// Shipping every row's full build log made this response megabytes.
     pub fn list(&self) -> Vec<TaskState> {
         self.db
             .with(|conn| {
@@ -362,9 +320,6 @@ impl TaskTracker {
             .unwrap_or_default()
     }
 
-    /// Delete finished tasks older than TASK_RETENTION_DAYS. Each row keeps
-    /// its whole log (full npm/cargo build output), so panel.db grew with
-    /// every deploy and never shrank.
     pub fn prune_old(&self) {
         let cutoff = (Utc::now() - chrono::Duration::days(TASK_RETENTION_DAYS)).to_rfc3339();
         let _ = self.db.with(|conn| {
@@ -380,30 +335,10 @@ impl TaskTracker {
         });
     }
 
-    /// Reconcile rows left in `pending` / `running` state from a previous
-    /// agent process — the in-memory TaskHandle that was tracking them is
-    /// gone, so they would otherwise stay "running" forever in the panel UI.
-    ///
-    /// Two cases get different treatment:
-    /// - `system:self-update*` tasks → marked `succeeded`. The whole point
-    ///   of the self-update flow is to bounce the agent at the end, so
-    ///   reaching the next boot IS the success condition. If the build had
-    ///   failed, the agent would have called `task.finish(false)` and never
-    ///   issued the restart — meaning this row wouldn't be 'running'
-    ///   anymore. (False positive: hard OOM kill mid-build → marked
-    ///   succeeded. Acceptable; operator re-runs.)
-    /// - Everything else → marked `failed` with a note. The agent died or
-    ///   was force-restarted mid-task; we can't know the outcome, so we
-    ///   pick the conservative answer.
-    ///
-    /// Idempotent: re-running on a clean DB is a no-op.
     pub fn sweep_interrupted(&self) {
         let now = Utc::now().to_rfc3339();
         let failed_note = "\n[interrupted by agent restart]".to_string();
         let _ = self.db.with(|conn| {
-            // Self-updates are left alone: update.sh restarts the agent on
-            // purpose and keeps running, so they are settled from its exit
-            // code by system::finalize_self_update, not assumed to succeed.
             let n_f = conn.execute(
                 "UPDATE tasks
                     SET status = 'failed',
@@ -446,10 +381,6 @@ impl TaskHandle {
         let line = line.into();
         let flush = {
             let mut g = self.inner.lock().unwrap();
-            // A message of several lines (an error with its hint, a
-            // command's stderr) is that many log lines: it is stored joined
-            // by newlines and read back split on them anyway, and the limits
-            // then apply to each line, not to the message as a whole.
             for part in line.split('\n') {
                 let part = cap_line(part);
                 let _ = g.tx.send(TaskEvent::Line { text: part.clone() });
@@ -462,7 +393,6 @@ impl TaskHandle {
                 None
             }
         };
-        // Outside the task lock: a slow write must not stall log producers.
         if let Some((log_blob, pushed)) = flush {
             let written = self.tracker.db.with(|conn| {
                 conn.execute(
@@ -501,18 +431,13 @@ impl TaskHandle {
     }
 }
 
-/// How many of a failed task's last log lines go into its notification.
 const NOTIFY_TAIL_LINES: usize = 15;
 
-/// The log to store when a task ends, or None when panel.db already has
-/// every line of it.
 fn unsaved_log(task: &LiveTask) -> Option<String> {
     (task.saved != task.log.pushed).then(|| task.log.blob())
 }
 
 impl TaskTracker {
-    /// Store a task's final status, and its log unless the stored one is
-    /// already complete.
     fn settle(&self, id: &str, status: &str, at: DateTime<Utc>, log_blob: Option<String>) {
         let _ = self.db.with(|conn| {
             match &log_blob {
@@ -584,7 +509,6 @@ fn row_to_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskState> {
 mod tests {
     use super::*;
 
-    /// A TaskTracker on a throwaway panel.db.
     fn tracker() -> (tempfile::TempDir, TaskTracker) {
         let dir = tempfile::tempdir().unwrap();
         let db = PanelDb::open(&dir.path().join("panel.db")).unwrap();
@@ -605,7 +529,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Make the next `log` call write the log to panel.db.
     fn flush_due(task: &TaskHandle) {
         task.inner.lock().unwrap().last_flush = std::time::Instant::now() - LOG_FLUSH_INTERVAL * 2;
     }
@@ -626,8 +549,6 @@ mod tests {
         assert_eq!(live[LOG_HEAD_LINES + 1], format!("line {}", total - LOG_TAIL_LINES));
         assert_eq!(live.last().unwrap(), &format!("line {}", total - 1));
 
-        // A stream that connects now replays the same lines, and so does the
-        // stored row once the task has ended.
         let (snapshot, _rx) = tasks.subscribe(&task.id).unwrap();
         assert_eq!(snapshot.log, live);
         let id = task.id.clone();
@@ -665,7 +586,6 @@ mod tests {
         let (_dir, tasks) = tracker();
         let task = tasks.create("apps.create:web");
         let (_, mut rx) = tasks.subscribe(&task.id).unwrap();
-        // 'é' is two bytes: the cut must not land inside one.
         let long = "é".repeat(LOG_MAX_LINE_BYTES);
         task.log(format!("first\n{long}\nlast"));
         let mut streamed = Vec::new();
@@ -691,7 +611,6 @@ mod tests {
         flush_due(&task);
         task.log("two");
         assert_eq!(stored_log(&tasks, &task.id), "one\ntwo");
-        // Nothing was logged since: the row's log is left as it is.
         let id = task.id.clone();
         tasks
             .db
@@ -701,7 +620,6 @@ mod tests {
         assert_eq!(stored_log(&tasks, &id), "untouched");
         assert_eq!(tasks.get(&id).unwrap().status, TaskStatus::Succeeded);
 
-        // A line after the last write is stored when the task ends.
         let task = tasks.create("apps.update:web");
         flush_due(&task);
         task.log("one");

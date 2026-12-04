@@ -25,11 +25,6 @@ const NEW_DOMAINS: { value: Ipv6NewDomains; title: string; text: string }[] = [
   },
 ];
 
-/**
- * Settings > DNS & SSL > IPv6: which address domains with IPv6 on publish
- * ("" = automatic), and whether new domains get IPv6. Only what was changed
- * is sent, so saving the default for new domains does not touch the address.
- */
 export default function Ipv6Form({ status, action }: { status: Ipv6Status; action: Action }) {
   const savedAddress = status.setting;
   const savedNew = status.new_domains;
@@ -37,11 +32,8 @@ export default function Ipv6Form({ status, action }: { status: Ipv6Status; actio
   const [newDomains, setNewDomains] = useState<Ipv6NewDomains>(savedNew);
   const [pending, start] = useTransition();
   const [outcome, setOutcome] = useState<Outcome | null>(null);
-  // Only the newest request may set the outcome.
   const seq = useRef(0);
 
-  // A save re-renders the page with the stored values but keeps this
-  // instance: follow them when they change.
   const seen = useRef({ address: savedAddress, newDomains: savedNew });
   useEffect(() => {
     if (seen.current.address !== savedAddress) setAddress(savedAddress);
@@ -67,19 +59,15 @@ export default function Ipv6Form({ status, action }: { status: Ipv6Status; actio
         r = { ok: false, error: errorText(e) };
       }
       if (id !== seq.current) return;
-      // In the transition too, so the message and the re-rendered page show together.
       start(() => setOutcome(r.ok ? { ok: true, status: r.data } : { ok: false, error: r.error }));
     });
   };
 
   const touched = () => {
-    // A message about the earlier choice no longer applies.
     seq.current++;
     setOutcome(null);
   };
 
-  // The stored address when it is not on an interface any more: still listed,
-  // so the form shows what is stored.
   const options = [...status.candidates];
   if (savedAddress && !options.some((c) => c.address === savedAddress)) {
     options.push({ address: savedAddress, device: "", note: "" });
@@ -87,7 +75,6 @@ export default function Ipv6Form({ status, action }: { status: Ipv6Status; actio
   const showAddresses = options.length > 0;
   const missing = (a: string) => !status.candidates.some((c) => c.address === a);
 
-  // Records move only when the address changes and some domain has IPv6 on.
   const moving = addressChanged && status.domains_on > 0;
   const n = status.domains_on;
   const domainsText = `${n} domain${n === 1 ? "" : "s"} with IPv6 on`;

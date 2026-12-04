@@ -16,13 +16,6 @@ type Ask = {
 
 const AskContext = createContext<(ask: Ask) => void>(() => {});
 
-/**
- * The page's confirm popup for Remove / Leave / Delete network. It lives at
- * page level and renders into <body>: the network cards blur their
- * background (backdrop-filter), which traps a fixed-position popup inside
- * the card, and after Leave or Delete the card is gone while the popup may
- * still have something to say (the owner could not be told).
- */
 export function ActionDialogs({ children }: { children: React.ReactNode }) {
   const [ask, setAsk] = useState<Ask | null>(null);
   const [result, setResult] = useState<ActionResult | null>(null);
@@ -83,7 +76,6 @@ export function ActionDialogs({ children }: { children: React.ReactNode }) {
   );
 }
 
-/** A danger button that asks through the page's popup before it acts. */
 export default function ActionButton({
   label,
   title,

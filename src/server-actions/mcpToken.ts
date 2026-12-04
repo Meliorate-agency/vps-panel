@@ -24,11 +24,6 @@ function refresh() {
   revalidatePath("/ai-agent");
 }
 
-/**
- * Generate (or rotate) the MCP bearer token with the given scope. Returns
- * the plaintext this one time: only its hash is stored, so it cannot be
- * shown again later.
- */
 export async function generateMcpTokenAction(scope: McpScope): Promise<GenerateResult> {
   const s = await requireAdmin();
   if (!validScope(scope)) return { ok: false, error: "unknown scope" };
@@ -38,7 +33,6 @@ export async function generateMcpTokenAction(scope: McpScope): Promise<GenerateR
   return { ok: true, token };
 }
 
-/** Change what the current token may do, without replacing it. */
 export async function setMcpScopeAction(scope: McpScope): Promise<Result> {
   const s = await requireAdmin();
   if (!validScope(scope)) return { ok: false, error: "unknown scope" };
@@ -48,10 +42,6 @@ export async function setMcpScopeAction(scope: McpScope): Promise<Result> {
   return { ok: true };
 }
 
-/**
- * Remove the panel's token. The MCP_TOKEN env fallback applies if one is
- * set; otherwise the MCP endpoint is off.
- */
 export async function clearMcpTokenAction(): Promise<Result> {
   const s = await requireAdmin();
   clearMcpToken();

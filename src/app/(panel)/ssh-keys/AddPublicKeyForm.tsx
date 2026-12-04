@@ -13,19 +13,6 @@ export type SshUserOption = {
   sudo: boolean;
 };
 
-/**
- * Paste an existing SSH public key and append it to a chosen Linux user's
- * `authorized_keys`. This is the "I already have a key (laptop, yubikey,
- * teammate) — let them in as <user>" flow, distinct from Generate keypair
- * which mints a fresh server-side keypair.
- *
- * The user dropdown lists every Linux account with a real login shell, so
- * a key can be assigned to root, the apps user, a freshly-created
- * developer account, or any operator account. Service users with
- * `/usr/sbin/nologin` are filtered out at the page level — putting a key
- * in their authorized_keys looks like it works but sshd refuses the
- * session.
- */
 export default function AddPublicKeyForm({
   action,
   users,

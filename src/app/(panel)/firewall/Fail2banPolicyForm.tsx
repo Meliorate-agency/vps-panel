@@ -12,10 +12,6 @@ type InitialPolicy = {
   jails: string[];
 };
 
-// Mirrors agent/src/handlers/firewall.rs::KNOWN_JAILS. The wizard uses the
-// same list; keep them in sync. Unchecking writes `enabled = false` to the
-// drop-in conf, so the operator can disable a jail in one click instead of
-// editing files by hand.
 const ALL_JAILS = ["sshd", "postfix-sasl", "dovecot"];
 
 export default function Fail2banPolicyForm({

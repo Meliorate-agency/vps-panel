@@ -20,12 +20,6 @@ type PgOp =
   | "disable_pgvector"
   | "set_password";
 
-/**
- * Pull the agent's body out of `agent <status>: <body>`, then unwrap the
- * agent's own JSON envelope to leave us with the bare message. Same
- * pattern as the MariaDB action error mapper — only the engine-specific
- * prefix differs.
- */
 function unwrapAgentError(raw: string): string {
   const stripped = raw.replace(/^agent \d+: /, "");
   let inner = stripped;
@@ -33,11 +27,7 @@ function unwrapAgentError(raw: string): string {
     const parsed = JSON.parse(stripped);
     if (parsed && typeof parsed.error === "string") inner = parsed.error;
   } catch {
-    // not JSON — leave as-is
   }
-  // The Postgres handler shells out to psql, so errors come back as
-  // psql's stderr embedded in our `Subprocess` error variant. Strip the
-  // boilerplate down to the human-meaningful bit.
   return inner
     .replace(/^subprocess `sudo` failed:[\s\S]*?stderr: /, "")
     .replace(/^subprocess [\s\S]*? failed: /, "")
@@ -46,34 +36,23 @@ function unwrapAgentError(raw: string): string {
     .trim();
 }
 
-/**
- * Turn the most common Postgres error strings into one-liner
- * operator-friendly messages. Covers the same ground as the MariaDB
- * friendlyDbError — already-exists / not-found / dependency on other
- * objects. Falls back to the unwrapped raw message otherwise.
- */
 function friendlyPgError(op: PgOp, raw: string): string {
   const inner = unwrapAgentError(raw);
 
-  // role "x" already exists / role "x" does not exist
   const roleExists = inner.match(/role "([^"]+)" already exists/i);
   if (roleExists) return `Role "${roleExists[1]}" already exists.`;
   const roleMissing = inner.match(/role "([^"]+)" does not exist/i);
   if (roleMissing) return `Role "${roleMissing[1]}" does not exist.`;
 
-  // database "x" already exists / database "x" does not exist
   const dbExists = inner.match(/database "([^"]+)" already exists/i);
   if (dbExists) return `Database "${dbExists[1]}" already exists.`;
   const dbMissing = inner.match(/database "([^"]+)" does not exist/i);
   if (dbMissing) return `Database "${dbMissing[1]}" does not exist.`;
 
-  // database "x" is being accessed by other users — hit when renaming a DB
-  // that pgAdmin / an app still holds a connection to.
   if (/is being accessed by other users/i.test(inner)) {
     return "Can't rename — other clients are still connected to the database. Close pgAdmin query tools and any app connections to it, then retry.";
   }
 
-  // role "x" cannot be dropped because some objects depend on it
   const dependsOn = inner.match(
     /role "([^"]+)" cannot be dropped because some objects depend on it/i,
   );
@@ -81,13 +60,10 @@ function friendlyPgError(op: PgOp, raw: string): string {
     return `Role "${dependsOn[1]}" still owns objects in another database. Drop or reassign them first.`;
   }
 
-  // permission denied for database / schema
   if (/permission denied/i.test(inner)) {
     return `Permission denied — the postgres superuser may not have access to this object.`;
   }
 
-  // pgvector package not installed on the server yet — CREATE EXTENSION can't
-  // find vector.control. Point the operator at the install card.
   if (
     /could not open extension control file/i.test(inner) ||
     /extension "vector" is not available/i.test(inner)
@@ -95,7 +71,6 @@ function friendlyPgError(op: PgOp, raw: string): string {
     return 'The pgvector package is not installed on this server yet. Install the "pgvector" card from the strip above first.';
   }
 
-  // DROP EXTENSION blocked because tables/indexes still use vector columns.
   if (/cannot drop extension .* because other objects depend on it/i.test(inner)) {
     return "Can't disable pgvector — tables still use vector columns. Drop those columns first, then disable.";
   }
@@ -114,8 +89,6 @@ export async function createPgRoleAction(
 ): Promise<ActionResult<{ password: string; user: string }>> {
   const s = await requireAdmin();
   const user = String(fd.get("user") ?? "").trim();
-  // Blank means "generate one". A typed password is used as typed: trimming
-  // it set a different password from the one the form showed.
   const typed = String(fd.get("password") ?? "");
   const password = typed.trim() === "" ? undefined : typed;
   const superuser = String(fd.get("superuser") ?? "") === "on";
@@ -248,8 +221,6 @@ export async function pgGrantAction(
   }
 }
 
-// Like the MariaDB ones, the delete actions return the refusal: a thrown
-// message does not survive a production build.
 export async function deletePgRoleAction(user: string): Promise<ActionResult> {
   const s = await requireAdmin();
   try {

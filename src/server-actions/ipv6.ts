@@ -7,25 +7,18 @@ import { requireAdmin } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { agentErrorMessage, isSafeDomain } from "@/lib/redirects";
 
-// IPv6 per domain: Settings > DNS & SSL > IPv6 and the IPv6 card on a
-// domain's page. Every action returns its refusal instead of throwing it:
-// Next replaces a thrown message in a production build.
-
 export type Ipv6Result<T> =
   | { ok: true; data: T }
   | {
       ok: false;
       error: string;
-      /** The agent on this server has no IPv6 routes yet (an older version). */
       unsupported?: boolean;
     };
 
-/** An agent older than this feature answers its routes with a bare 404. */
 function isUnsupported(e: unknown): boolean {
   return e instanceof AgentError && e.status === 404 && !e.body;
 }
 
-/** The agent's message without its "conflict: " style prefix. */
 function ipv6Error(e: unknown, domain?: string): string {
   if (isUnsupported(e)) {
     return "The agent on this server does not have the IPv6 settings yet. Update the panel, then try again.";
@@ -40,11 +33,6 @@ function failure<T>(e: unknown, domain?: string): Ipv6Result<T> {
   return { ok: false, error: ipv6Error(e, domain), ...(isUnsupported(e) ? { unsupported: true } : {}) };
 }
 
-/**
- * Settings > DNS & SSL > IPv6. Only the fields given are sent, so saving the
- * default for new domains does not touch the address. `address` "" =
- * automatic. A new address moves the records of every domain with IPv6 on.
- */
 export async function saveIpv6SettingsAction(change: {
   address?: string;
   new_domains?: string;
@@ -84,8 +72,6 @@ export async function saveIpv6SettingsAction(change: {
       message: `${what}; in effect: ${data.address ?? "none"}`,
     });
     revalidatePath("/settings");
-    // The Add domain checkbox follows the default; a new address moved the
-    // records shown on the domains' pages.
     revalidatePath("/domains", "layout");
     return { ok: true, data };
   } catch (e: unknown) {
@@ -102,8 +88,6 @@ export async function saveIpv6SettingsAction(change: {
   }
 }
 
-/** One domain's IPv6: state, records and checks. Slow (DNS lookups), so the
- *  domain page asks for it after it is up. Reads only: nothing revalidated. */
 export async function domainIpv6Action(domain: string): Promise<Ipv6Result<DomainIpv6>> {
   await requireAdmin();
   const name = String(domain ?? "").trim().toLowerCase();
@@ -115,8 +99,6 @@ export async function domainIpv6Action(domain: string): Promise<Ipv6Result<Domai
   }
 }
 
-/** Switches one domain's IPv6 on (publishes its records) or off (removes
- *  them). Returns the domain's state as the agent has it afterwards. */
 export async function setDomainIpv6Action(
   domain: string,
   enabled: boolean,

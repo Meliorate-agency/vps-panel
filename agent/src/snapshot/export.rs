@@ -1,6 +1,3 @@
-//! Making a server snapshot: the export task, the size estimate and the
-//! clean-up after an interrupted export.
-
 use super::archive::{SnapshotWriter, TreeStats};
 use super::format::{self, EntryHash, Index, Manifest, SectionDone, SectionInfo, Sidecar};
 use super::plan::{self, Excludes, PlanOptions, Section};
@@ -15,19 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-/// What must stay free on the disk while a snapshot is written, the same
-/// floor an upload keeps (files.rs MIN_FREE_BYTES).
 const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Free space is looked at again after this much has been written.
 const SPACE_CHECK_EVERY: u64 = 256 * 1024 * 1024;
 
-/// One progress line per this long.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
-/// Containers frozen for the copy of their volumes. Written before the
-/// first `docker pause`, removed after the last `docker unpause`; an agent
-/// that dies in between unpauses them when it starts again.
 fn paused_marker() -> PathBuf {
     Path::new(format::SNAPSHOT_DIR).join(".paused.json")
 }
@@ -45,8 +35,6 @@ fn yes() -> bool {
     true
 }
 
-/// A snapshot or a restic backup at the same time would race for the disk
-/// and the dumps; the import / pull of milestone 2 and 3 use the same kinds.
 pub fn refuse_overlap(state: &AppState) -> AgentResult<()> {
     if state.tasks.any_live_with_prefix("snapshots.") {
         return Err(AgentError::Conflict("a server snapshot is already being made, pulled or imported".into()));
@@ -74,8 +62,6 @@ pub async fn start(state: AppState, req: ExportReq) -> AgentResult<String> {
                 task.log(format!("the snapshot was not made: {e}"));
                 task.finish(false);
             }
-            // The handle went down with a panicked writer thread; its Drop
-            // already marked the task failed.
             (None, outcome) => tracing::error!("snapshot export stopped: {:?}", outcome.err()),
         }
     });
@@ -115,7 +101,6 @@ async fn run(
     }
 }
 
-/// Everything the blocking writer needs, gathered in async land.
 struct Job {
     stem: String,
     part: PathBuf,
@@ -230,9 +215,6 @@ async fn prepare(state: &AppState, req: &ExportReq, task: &TaskHandle, staging: 
     })
 }
 
-/// The disk the snapshot needs: the files compress (0.9 is a careful
-/// guess), the database dumps exist twice for a while (staged, then in the
-/// file), and the floor stays free.
 pub fn need_bytes(files: u64, databases: u64) -> u64 {
     files / 10 * 9 + databases / 10 * 6 + MIN_FREE_BYTES + 1024 * 1024 * 1024
 }
@@ -269,8 +251,6 @@ fn write_snapshot(job: &Job, passphrase: &str, task: &TaskHandle) -> io::Result<
         w.append_staged(&staged.archive_path, &staged.path)?;
         progress.add_done(bytes);
         progress.maybe_log("databases", 0, &written);
-        // The dump is in the file: its staged copy can go now, which keeps
-        // the disk the export needs closer to one copy.
         let _ = std::fs::remove_file(&staged.path);
     }
 
@@ -371,8 +351,6 @@ async fn publish(job: &Job, done: Written, task: &TaskHandle) -> AgentResult<()>
     Ok(())
 }
 
-/// `progress 34% | 4.2 GiB of 12.3 GiB | Apps | 85 MB/s`, once per
-/// PROGRESS_EVERY.
 struct Progress<'a> {
     total: u64,
     done: u64,
@@ -408,8 +386,6 @@ impl<'a> Progress<'a> {
     }
 }
 
-/// Freezes containers while their volumes are copied (a database inside
-/// one would otherwise be copied mid-write), and always thaws them.
 struct Pauser {
     names: Vec<String>,
     done: bool,
@@ -455,9 +431,6 @@ impl Drop for Pauser {
     }
 }
 
-/// At agent start: half-written snapshots and staging folders of an export
-/// that died with the agent go, and containers it froze run again. Pulled
-/// files in `incoming/` stay: a pull resumes them.
 pub async fn startup_cleanup() {
     let dir = Path::new(format::SNAPSHOT_DIR);
     if let Ok(text) = tokio::fs::read(paused_marker()).await {
@@ -489,8 +462,6 @@ pub(crate) async fn ensure_private_dir(path: &Path) -> AgentResult<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- estimate
-
 #[derive(Serialize, Clone, Debug)]
 pub struct SectionEstimate {
     pub id: String,
@@ -508,7 +479,6 @@ pub struct Estimate {
     pub need_bytes: u64,
     pub free_bytes: Option<u64>,
     pub fits: bool,
-    /// The Drive section's size even when it is left out, for the toggle.
     pub drive_bytes: u64,
 }
 
@@ -569,7 +539,6 @@ fn estimate_cache() -> &'static std::sync::Mutex<Cached> {
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// Walks everything a snapshot would hold, so it is kept for 5 minutes.
 pub async fn estimate(state: &AppState, include_drive: bool) -> Estimate {
     if let Some((at, drive, est)) = estimate_cache().lock().unwrap().clone() {
         if drive == include_drive && at.elapsed() < Duration::from_secs(300) {

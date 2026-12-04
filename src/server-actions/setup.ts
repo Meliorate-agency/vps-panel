@@ -86,8 +86,6 @@ export async function setFail2banPolicyAction(
     target: jails.join(","),
   });
   revalidatePath("/setup");
-  // Also surface the updated policy on the firewall page, which now has its
-  // own tweaker form using this same action.
   revalidatePath("/firewall");
   return { ok: true };
 }

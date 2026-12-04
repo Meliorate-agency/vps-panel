@@ -1,4 +1,3 @@
-/* Card header: what the table is, with its "add" button on the right. */
 .cardHead {
   display: flex;
   justify-content: space-between;

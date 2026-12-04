@@ -1,10 +1,3 @@
-//! Serving a snapshot file with HTTP ranges, so a download (or a pull by
-//! another server) that breaks off resumes where it stopped instead of
-//! starting over at byte 0 of many gigabytes.
-//!
-//! One range per request (`bytes=a-b`, `bytes=a-`, `bytes=-n`); anything
-//! else is answered with the whole file, as RFC 9110 allows.
-
 use crate::error::{AgentError, AgentResult};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
@@ -13,15 +6,10 @@ use std::path::Path;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wanted {
     Whole,
-    /// First and last byte, inclusive.
     Part(u64, u64),
-    /// 416: the range starts past the end.
     Unsatisfiable,
 }
 
-/// What to send for `range` (the Range header) of a file of `len` bytes.
-/// `if_range` must name this file's ETag, or the whole file is sent: the
-/// bytes the client holds belong to another version.
 pub fn wanted(range: Option<&str>, if_range: Option<&str>, etag: &str, len: u64) -> Wanted {
     let Some(range) = range else { return Wanted::Whole };
     if let Some(ir) = if_range {
@@ -36,7 +24,6 @@ pub fn wanted(range: Option<&str>, if_range: Option<&str>, etag: &str, len: u64)
     let Some((a, b)) = spec.trim().split_once('-') else { return Wanted::Whole };
     let (a, b) = (a.trim(), b.trim());
     if a.is_empty() {
-        // The last n bytes.
         let Ok(n) = b.parse::<u64>() else { return Wanted::Whole };
         if n == 0 {
             return Wanted::Unsatisfiable;
@@ -58,8 +45,6 @@ pub fn wanted(range: Option<&str>, if_range: Option<&str>, etag: &str, len: u64)
     Wanted::Part(start, end)
 }
 
-/// The response for `path`: 200, 206 or 416, with the body left out for
-/// HEAD. `etag` is the strong ETag (the file's sha256 in quotes).
 pub async fn serve(
     path: &Path,
     method: &Method,

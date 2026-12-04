@@ -29,10 +29,6 @@ export default function EditRoutingForm({
   const [mode, setMode] = useState<"folder" | "port">(initialMode);
   const isSubdomain = isSubdomainName(domain);
 
-  // Submitted by hand rather than through <form action>: React resets a form
-  // after its action ran, and the Mode select (no default option) snapped to
-  // "Static folder" while the Upstream port field stayed on screen. The next
-  // Save then turned a reverse-proxy site into a static folder.
   const [, startTransition] = useTransition();
   function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();

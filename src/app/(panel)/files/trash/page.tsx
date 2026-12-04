@@ -6,13 +6,7 @@ import TrashTable from "./TrashTable";
 
 export const dynamic = "force-dynamic";
 
-/**
- * Everything deleted from /files lands here rather than being `rm`'d. The
- * agent's purge loop collects entries older than 30 days; until then a delete
- * is a mistake you can walk back.
- */
 export default async function TrashPage() {
-  // The names and paths of deleted files: admins only, like the listings.
   const s = await requireSession();
   if (s.role !== "admin") {
     return (

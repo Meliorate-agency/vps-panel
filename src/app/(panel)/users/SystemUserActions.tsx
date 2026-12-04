@@ -11,20 +11,10 @@ type Result = { ok: true } | { ok: false; error: string };
 type Props = {
   name: string;
   home: string;
-  /** Bound to `name` on the page side. */
   resetAction: (prev: Result | null, fd: FormData) => Promise<Result>;
-  /** Bound to `name` on the page side. Takes a `removeHome` arg the dialog
-   *  toggles via a checkbox. */
   deleteAction: (removeHome: boolean) => Promise<Result>;
 };
 
-/**
- * Per-row controls for a Linux user: opens a Reset-password dialog (sets a
- * new password via the agent's `chpasswd` wrapper) and a Delete dialog
- * (calls `userdel`, optionally `-r` to nuke the home dir). Modelled on the
- * existing PanelUserActions component so the /users page UX is consistent
- * across its panel-users and linux-users tables.
- */
 export default function SystemUserActions({
   name,
   home,
@@ -33,17 +23,12 @@ export default function SystemUserActions({
 }: Props) {
   const router = useRouter();
 
-  // ─── Reset password dialog ─────────────────────────────────────────
   const [resetOpen, setResetOpen] = useState(false);
   const [revealed, setRevealed] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const [resetState, resetFormAction, resetPending, keepRef] = useFormActionState<
     Result | null
   >(resetAction, null, formRef);
-  // The result the dialog was opened with. useActionState keeps the last
-  // result, so without this a second Reset password (this user or, after a
-  // row above was deleted, the next one) opened on the old "Password reset."
-  // and closed itself before anything could be typed.
   const [openedWith, setOpenedWith] = useState<Result | null>(null);
   const result = resetState !== openedWith ? resetState : null;
 
@@ -58,7 +43,6 @@ export default function SystemUserActions({
     }
   }, [result, resetOpen]);
 
-  // ─── Delete dialog ─────────────────────────────────────────────────
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [removeHome, setRemoveHome] = useState(false);
   const [deletePending, startDelete] = useTransition();
@@ -112,7 +96,6 @@ export default function SystemUserActions({
         </button>
       </div>
 
-      {/* Reset password dialog */}
       <ConfirmDialog
         open={resetOpen}
         title={`Reset password for ${name}`}
@@ -212,7 +195,6 @@ export default function SystemUserActions({
         </form>
       </ConfirmDialog>
 
-      {/* Delete dialog */}
       <ConfirmDialog
         open={deleteOpen}
         title={`Delete Linux user ${name}?`}

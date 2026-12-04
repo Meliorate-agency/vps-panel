@@ -43,9 +43,6 @@ pub async fn stream(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        // When the viewer disconnects the SSE stream is dropped before the
-        // loop below ends; without this the journalctl -f child lived on
-        // until the unit happened to log again.
         .kill_on_drop(true)
         .spawn()
         .map_err(AgentError::Io)?;

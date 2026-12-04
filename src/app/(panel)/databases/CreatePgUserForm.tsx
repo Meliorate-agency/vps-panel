@@ -4,21 +4,12 @@ import { useState } from "react";
 import styles from "@/components/page.module.css";
 import { useFormActionState } from "@/lib/useFormActionState";
 
-// Mirror of the agent's RESERVED_USERS list in agent/src/handlers/postgres.rs
-// (plus the pg_* prefix rule). Client-side check keeps the round-trip down
-// and surfaces inline feedback; the agent re-enforces server-side.
 const RESERVED_USERS = ["postgres", "rdsadmin"];
 
 type Result =
   | { ok: true; data?: { password: string; user: string } }
   | { ok: false; error: string };
 
-/**
- * Create a Postgres login role with an optional password (server
- * generates one if omitted) and an optional SUPERUSER flag. No host
- * field — Postgres doesn't tie roles to hosts; access from outside
- * localhost is gated by pg_hba.conf, which the panel doesn't touch.
- */
 export default function CreatePgUserForm({
   action,
 }: {

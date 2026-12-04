@@ -47,8 +47,6 @@ export async function createMailboxAction(
   }
 
   try {
-    // Auto-register the domain as a mail domain if it isn't already.
-    // The agent's create_mailbox requires the domain to exist in virtual_domains.
     const existingDomains = await agent.mail.listDomains().catch(() => []);
     if (!existingDomains.some((d) => d.name === domain)) {
       await agent.mail.createDomain(domain);
@@ -60,7 +58,6 @@ export async function createMailboxAction(
     revalidatePath("/mailboxes");
     return { ok: true, data: { password: resp.initial_password } };
   } catch (e: unknown) {
-    // e.g. "x@y.com already exists. Use Edit to change its password or quota."
     return { ok: false, error: agentErrorMessage(e).replace(/^(conflict|invalid input): /, "") };
   }
 }
@@ -78,9 +75,6 @@ export async function updateMailboxAction(
   const currentQuota = currentQuotaRaw === "" ? null : Number(currentQuotaRaw);
 
   const wantsPassword = password.length > 0;
-  // Only a quota the operator actually changed is sent (and checked against
-  // usage). Both edit forms always submit the quota field, and the old browser
-  // minimum of usage+1 blocked saving a new password for a full mailbox.
   const wantsQuota =
     quotaMb !== null && Number.isFinite(quotaMb) && quotaMb !== currentQuota;
   if (!wantsPassword && !wantsQuota) {
@@ -130,8 +124,6 @@ export async function updateMailboxAction(
   }
 }
 
-// Returns the agent's refusal instead of throwing it: Next replaces a thrown
-// message in a production build, and the dialogs show what comes back here.
 export async function deleteMailboxAction(email: string): Promise<ActionResult> {
   const s = await requireAdmin();
   try {
@@ -160,17 +152,11 @@ export async function deleteMailboxAction(email: string): Promise<ActionResult> 
       result: "error",
       message: error,
     });
-    // The login may be gone even when its mail could not be moved to the trash.
     revalidatePath("/mailboxes");
     return { ok: false, error };
   }
 }
 
-/**
- * Add a forwarder: mail to `source` (an address, or `@domain` for the domain's
- * catch-all) also goes to each destination. Destinations come one per line or
- * comma-separated.
- */
 export async function createAliasAction(
   _prev: ActionResult<{ added: number }> | null,
   fd: FormData,
@@ -199,8 +185,6 @@ export async function createAliasAction(
   }
 }
 
-// Returns the agent's refusal for the Remove dialog: thrown, its message is
-// replaced by Next in a production build.
 export async function deleteAliasAction(id: number, label: string): Promise<ActionResult> {
   const s = await requireAdmin();
   try {
@@ -215,7 +199,6 @@ export async function deleteAliasAction(id: number, label: string): Promise<Acti
   return { ok: true };
 }
 
-/** Track delivery: what Postfix did with mail to or from one address. */
 export async function trackDeliveryAction(
   _prev: ActionResult<MailTrackResp> | null,
   fd: FormData,
@@ -232,12 +215,6 @@ export async function trackDeliveryAction(
   }
 }
 
-/**
- * Make sure a valid cert covers mail.<domain>. The agent either re-issues the
- * tenant's site cert with the mail SAN or gets a standalone mail.<domain>
- * cert, then rewires the Postfix/Dovecot SNI maps. Returns the task id so the
- * Domains page can follow it; taskId null means a cert already covers it.
- */
 export async function ensureMailSslAction(domain: string): Promise<SslTaskResult> {
   const s = await requireAdmin();
   try {
@@ -270,10 +247,6 @@ export async function ensureMailSslAction(domain: string): Promise<SslTaskResult
   }
 }
 
-// ─── Outgoing mail over IPv4 or IPv6 ─────────────────────────────────────
-
-/** A write the agent may refuse with 409 because the IPv6 side is not ready:
- *  `needsForce` asks the operator to confirm and send it again with force. */
 export type MailIpWriteResult<T> =
   | { ok: true; data: T }
   | { ok: false; error: string; needsForce?: boolean };
@@ -288,8 +261,6 @@ const PREFERENCE_TEXT: Record<MailIpPreference, string> = {
   ipv6: "IPv6 first",
 };
 
-/** The agent's message without its "conflict: " style prefix. An agent
- *  older than this setting answers these routes with a bare 404. */
 function mailIpError(e: unknown, domain?: string): string {
   if (e instanceof AgentError && e.status === 404) {
     if (!e.body) {
@@ -300,8 +271,6 @@ function mailIpError(e: unknown, domain?: string): string {
   return agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
 }
 
-/** Server-wide: which protocol outgoing mail tries first. `force` is only
- *  true after the operator confirmed past the agent's 409. */
 export async function setMailIpDefaultAction(
   protocol: string,
   force: boolean,
@@ -326,7 +295,6 @@ export async function setMailIpDefaultAction(
     return { ok: true, data };
   } catch (e: unknown) {
     const error = mailIpError(e);
-    // Refused because IPv6 is not ready: nothing changed, the operator decides.
     if (e instanceof AgentError && e.status === 409 && !forced) {
       return { ok: false, error, needsForce: true };
     }
@@ -341,7 +309,6 @@ export async function setMailIpDefaultAction(
   }
 }
 
-/** One mail domain: follow the server default, or a protocol of its own. */
 export async function setMailDomainIpAction(
   domain: string,
   preference: string,
@@ -387,7 +354,6 @@ export async function setMailDomainIpAction(
   }
 }
 
-/** Live check of both protocols (reverse DNS and so on). Slow: DNS lookups. */
 export async function mailIpCheckAction(): Promise<MailIpReadResult<MailIpCheck>> {
   await requireAdmin();
   try {
@@ -397,7 +363,6 @@ export async function mailIpCheckAction(): Promise<MailIpReadResult<MailIpCheck>
   }
 }
 
-/** Live check of one mail domain's DNS records for both protocols. Slow. */
 export async function mailDomainDnsCheckAction(
   domain: string,
 ): Promise<MailIpReadResult<MailDomainDnsCheck>> {

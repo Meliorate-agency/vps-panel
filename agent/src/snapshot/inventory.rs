@@ -1,10 +1,3 @@
-//! What a server snapshot says about the server it was made on: the facts
-//! the plan needs, the manifest's description, and the `system/*.json`
-//! files the import reads to rebuild what lives outside files and databases
-//! (accounts made on /users, Docker containers, Tailscale, the firewall,
-//! swap). Nothing here fails the export: a fact that cannot be read is
-//! left empty and noted.
-
 use super::format::{Inventory, PanelInfo, Platform, SourceInfo};
 use super::plan::Facts;
 use crate::exec;
@@ -20,10 +13,7 @@ pub struct Gathered {
     pub source: SourceInfo,
     pub panel: PanelInfo,
     pub inventory: Inventory,
-    /// `system/<name>.json` documents.
     pub system_files: Vec<(String, Vec<u8>)>,
-    /// Running containers that use a volume in the snapshot: frozen while
-    /// their volumes are copied.
     pub pause: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -91,7 +81,6 @@ async fn stdout(cmd: &str, args: &[&str]) -> Option<String> {
     exec::run(cmd, args).await.ok().map(|o| o.stdout.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// This server's platform, for comparing with a snapshot's.
 pub async fn gather_platform() -> Platform {
     platform().await
 }
@@ -116,8 +105,6 @@ async fn platform() -> Platform {
     }
 }
 
-/// The panel's own commit, in full, and whether its source has local
-/// changes (then the commit alone does not say what wrote the file).
 pub async fn panel_info() -> PanelInfo {
     let dir = crate::handlers::system::repo_dir();
     let commit = stdout("git", &["-C", &dir, "rev-parse", "HEAD"]).await.unwrap_or_default();
@@ -135,9 +122,6 @@ async fn source(state: &AppState) -> SourceInfo {
     }
 }
 
-/// An account made on /users: what `useradd` + `chpasswd -e` need to make
-/// it again on another server (its home folder travels in the "homes"
-/// section).
 #[derive(Serialize)]
 pub struct SystemUser {
     pub name: String,
@@ -146,12 +130,9 @@ pub struct SystemUser {
     pub shell: String,
     pub sudo: bool,
     pub groups: Vec<String>,
-    /// The hash from /etc/shadow, so the password stays the same.
     pub password_hash: Option<String>,
 }
 
-/// Accounts with a uid of 1000 or more that are not the OS's or the
-/// panel's own (`apps`, `vmail`, the panel user, `ubuntu`, ...).
 async fn system_users() -> Vec<SystemUser> {
     const NOT_OPERATORS: &[&str] = &["apps", "vmail", "vps-panel", "nobody", "ubuntu"];
     let passwd = tokio::fs::read_to_string("/etc/passwd").await.unwrap_or_default();
@@ -208,13 +189,9 @@ struct Container {
 struct Docker {
     volumes: Vec<Volume>,
     containers: Vec<Container>,
-    /// `docker inspect` of every container and volume, for the import.
     raw: Value,
 }
 
-/// Docker's own state is recorded, not copied: the import re-creates
-/// volumes and containers through Docker. Images are recorded by reference
-/// and digest and pulled or built again there.
 async fn docker() -> Docker {
     let empty = Docker { volumes: vec![], containers: vec![], raw: json!({"installed": false}) };
     if stdout("docker", &["info", "--format", "{{.ServerVersion}}"]).await.is_none() {
@@ -288,10 +265,6 @@ async fn docker() -> Docker {
     }
 }
 
-/// Services in /etc/systemd/system that neither a package nor the panel
-/// made (an operator's own daemon, like a node or a bot run from
-/// /usr/local/bin). The snapshot cannot know their program, settings and
-/// data, so the import lists them to be moved by hand.
 async fn foreign_services() -> Vec<String> {
     let mut out = Vec::new();
     let Ok(mut rd) = tokio::fs::read_dir("/etc/systemd/system").await else { return out };
@@ -300,7 +273,6 @@ async fn foreign_services() -> Vec<String> {
         if !is_foreign_unit_name(&name) {
             continue;
         }
-        // A regular file (links are enablement), and enabled.
         if !tokio::fs::symlink_metadata(e.path()).await.is_ok_and(|m| m.is_file()) {
             continue;
         }
@@ -321,19 +293,15 @@ fn is_foreign_unit_name(name: &str) -> bool {
     name.ends_with(".service")
         && !name.starts_with("vps-app-")
         && !name.starts_with("vps-panel")
-        // Made by Ubuntu's own tooling or cloud images, not an operator.
         && !["snap.", "cloud-", "dbus-", "display-manager", "sshd", "syslog", "systemd-"]
             .iter()
             .any(|p| name.starts_with(p))
 }
 
-/// Docker names a volume nobody named with 64 hex digits.
 fn is_anonymous_volume(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Tailscale's settings, never its node state: a copy of that would be a
-/// second machine with this one's identity. The new server logs in itself.
 async fn tailscale() -> Value {
     if stdout("sh", &["-c", "command -v tailscale"]).await.is_none() {
         return json!({"installed": false});
@@ -352,8 +320,6 @@ async fn firewall() -> Value {
     })
 }
 
-/// What the import takes from this server's settings: the few `.env` keys
-/// that are not per-install secrets, swap and the host name.
 async fn settings() -> Value {
     const PORTABLE: &[&str] = &["MCP_TOKEN", "ADMIN_EMAIL", "ACME_EMAIL", "NETWORK_PUBLIC_URL", "PANEL_HOST"];
     let env = tokio::fs::read_to_string("/etc/vps-panel/.env").await.unwrap_or_default();

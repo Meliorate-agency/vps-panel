@@ -1,14 +1,3 @@
-//! Tailscale on this server. The quick-install recipe calls [`install`] for
-//! Tailscale's apt repository and the package; everything after that goes
-//! through the `tailscale` CLI, which talks to tailscaled: status, log in (a
-//! browser link or an auth key), settings, connect, disconnect, log out.
-//!
-//! Logging in waits for a person: `tailscale up` prints a link and blocks
-//! until someone signs in with it. So it runs as a task (`tailscale:up`), and
-//! the link is also kept in LOGIN for GET /tailscale/status, which the Apps
-//! dialog polls. Whoever opens that link can put this server in THEIR
-//! tailnet, so the panel shows it (and the status) to admins only.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
@@ -29,42 +18,26 @@ use tokio::sync::Notify;
 
 const KEYRING: &str = "/usr/share/keyrings/tailscale-archive-keyring.gpg";
 const SOURCES_LIST: &str = "/etc/apt/sources.list.d/tailscale.list";
-/// IP forwarding, which an exit node needs (Tailscale's own instructions).
-/// Written when the panel turns the exit node on; removed when it turns it
-/// off and no other route is advertised.
 const FORWARDING_CONF: &str = "/etc/sysctl.d/99-vps-panel-tailscale.conf";
 const FORWARDING: &str = "# Managed by vps-panel: IP forwarding for the Tailscale exit node (Apps > Tailscale).\n\
 net.ipv4.ip_forward = 1\n\
 net.ipv6.conf.all.forwarding = 1\n";
-/// Where the tailnet admin approves machines and exit nodes.
 const ADMIN_MACHINES: &str = "https://login.tailscale.com/admin/machines";
 
 const LOGIN_KIND: &str = "tailscale:up";
-/// How long a login waits for someone to open its link.
 const LOGIN_WAIT: Duration = Duration::from_secs(15 * 60);
-/// Reads (status, prefs). The Apps page waits for these.
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
-/// Commands that change something (set, up, down, logout).
 const CLI_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// The login task still running, if any.
 struct Login {
     task_id: String,
     cancel: Arc<Notify>,
-    /// The link `tailscale up` printed, kept until the task ends.
     auth_url: Option<String>,
 }
 
 static LOGIN: Mutex<Option<Login>> = Mutex::new(None);
-/// Serialises starting a login, so two clicks cannot leave two `tailscale up`
-/// running with only one of them cancellable.
 static LOGIN_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-// ─── install (quick-install recipe) ──────────────────────────────────────
-
-/// Quick install: Tailscale's apt repository for this distro and release,
-/// the package, and tailscaled enabled. The same two files Tailscale's manual
-/// install writes, so either way ends the same.
 pub(crate) async fn install(task: TaskHandle) {
     match install_steps(&task).await {
         Ok(()) => {
@@ -139,8 +112,6 @@ async fn install_steps(task: &TaskHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// `ubuntu`/`debian` and the release codename from /etc/os-release, as
-/// pkgs.tailscale.com names them. Ubuntu derivatives use their Ubuntu base.
 fn apt_release(os_release: &str) -> Option<(&'static str, String)> {
     let field = |key: &str| {
         os_release.lines().find_map(|l| {
@@ -159,12 +130,10 @@ fn apt_release(os_release: &str) -> Option<(&'static str, String)> {
     } else {
         return None;
     };
-    // It goes into a URL and an apt line.
     let codename = codename.filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_lowercase()))?;
     Some((distro, codename))
 }
 
-/// Byte for byte the `<codename>.tailscale-keyring.list` Tailscale serves.
 fn sources_list(distro: &str, codename: &str) -> String {
     format!(
         "# Tailscale packages for {distro} {codename}\n\
@@ -172,9 +141,6 @@ fn sources_list(distro: &str, codename: &str) -> String {
     )
 }
 
-/// A binary (non-armored) OpenPGP public key starts with a public-key packet
-/// (tag 6), in the old or the new packet format. Catches an error page or an
-/// empty body before apt does, with a clearer message.
 fn looks_like_pgp_key(b: &[u8]) -> bool {
     if b.len() < 64 || b.len() > 1 << 20 {
         return false;
@@ -187,65 +153,43 @@ fn looks_like_pgp_key(b: &[u8]) -> bool {
     }
 }
 
-// ─── status ──────────────────────────────────────────────────────────────
-
 #[derive(Serialize, Default)]
 pub struct TailscaleStatus {
-    /// The `tailscale` command exists.
     pub installed: bool,
-    /// Short version, e.g. "1.90.6".
     pub version: Option<String>,
-    /// `systemctl is-active tailscaled`.
     pub daemon: String,
-    /// The server's own hostname: the tailnet name when none is set.
     pub server_hostname: String,
-    /// Running, NeedsLogin, NeedsMachineAuth, Stopped, Starting or NoState.
     pub backend_state: Option<String>,
-    /// The link that logs this server in, while a login waits for it.
     pub auth_url: Option<String>,
-    /// The login task still running, so a reopened dialog can follow it.
     pub login_task: Option<String>,
-    /// This server as the tailnet sees it.
     pub node: Option<Node>,
     pub tailnet: Option<String>,
-    /// The account this server is logged in as.
     pub user: Option<String>,
-    /// Online first, then by name.
     pub peers: Vec<Node>,
-    /// tailscaled's own warnings.
     pub health: Vec<String>,
     pub prefs: Option<Prefs>,
-    /// Why status could not be read (tailscaled down, timeout).
     pub error: Option<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Node {
     pub name: String,
-    /// MagicDNS name without the trailing dot.
     pub dns_name: String,
     pub ips: Vec<String>,
     pub os: String,
     pub online: bool,
-    /// RFC 3339, only for a machine that is offline.
     pub last_seen: Option<String>,
-    /// This server sends its internet traffic through that machine.
     pub exit_node: bool,
-    /// That machine offers itself as an exit node.
     pub exit_node_option: bool,
 }
 
-/// The settings the panel edits, plus the ones it only shows.
 #[derive(Serialize, Debug, PartialEq, Default)]
 pub struct Prefs {
-    /// Empty = the server's own hostname.
     pub hostname: String,
     pub ssh: bool,
     pub accept_routes: bool,
     pub accept_dns: bool,
-    /// Advertises 0.0.0.0/0 and ::/0.
     pub exit_node: bool,
-    /// Subnet routes set by hand (`tailscale set --advertise-routes`).
     pub advertised_routes: Vec<String>,
     pub shields_up: bool,
 }
@@ -274,8 +218,6 @@ async fn read_all() -> TailscaleStatus {
         }
         Ok(o) => {
             out.installed = true;
-            // Parsed whatever the exit code: the JSON is the answer, and the
-            // text on stderr only matters when there is none.
             match serde_json::from_str::<Value>(&o.stdout) {
                 Ok(v) => apply_status(&v, &mut out),
                 Err(_) => out.error = Some(first_line(&o.stderr, &o.stdout)),
@@ -287,9 +229,6 @@ async fn read_all() -> TailscaleStatus {
             out.prefs = Some(parse_prefs(&v));
         }
     }
-    // A link is shown only while a login started here waits for it:
-    // tailscaled keeps an unused one after `tailscale logout`, and after the
-    // login task gave up.
     match LOGIN.lock().unwrap().as_ref() {
         Some(l) => {
             out.login_task = Some(l.task_id.clone());
@@ -314,7 +253,6 @@ fn apply_status(v: &Value, out: &mut TailscaleStatus) {
     let me = &v["Self"];
     if me.is_object() {
         let node = node(me);
-        // Before the first login Self is a placeholder with no address.
         if !node.ips.is_empty() || !node.dns_name.is_empty() {
             out.node = Some(node);
         }
@@ -342,14 +280,12 @@ fn node(p: &Value) -> Node {
         ips: strings(&p["TailscaleIPs"]),
         os: text(&p["OS"]).unwrap_or_default(),
         online,
-        // Zero time ("0001-01-01T00:00:00Z") = never, or online right now.
         last_seen: text(&p["LastSeen"]).filter(|s| !online && !s.starts_with("0001-")),
         exit_node: p["ExitNode"].as_bool().unwrap_or(false),
         exit_node_option: p["ExitNodeOption"].as_bool().unwrap_or(false),
     }
 }
 
-/// `tailscale debug prefs`: ipn.Prefs as JSON.
 fn parse_prefs(v: &Value) -> Prefs {
     let routes = strings(&v["AdvertiseRoutes"]);
     let is_default = |r: &String| r == "0.0.0.0/0" || r == "::/0";
@@ -374,13 +310,8 @@ fn strings(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// ─── log in ──────────────────────────────────────────────────────────────
-
-/// What the panel sets. Login applies all of it (`up --reset`); a save on a
-/// logged-in server changes exactly these and keeps the rest (`set`).
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Options {
-    /// Name on the tailnet. Empty = the server's hostname.
     #[serde(default)]
     pub hostname: String,
     #[serde(default)]
@@ -397,7 +328,6 @@ pub struct Options {
 pub struct LoginReq {
     #[serde(flatten)]
     pub options: Options,
-    /// Empty = log in with a link.
     #[serde(default)]
     pub auth_key: String,
 }
@@ -427,8 +357,6 @@ async fn start_login(tasks: &TaskTracker, req: LoginReq) -> AgentResult<TaskAcce
     }
 
     let _one_at_a_time = LOGIN_START.lock().await;
-    // Another click on Log in replaces a login still waiting: a fresh link,
-    // or an auth key after all.
     cancel_login().await;
     let task = tasks.create(LOGIN_KIND);
     let task_id = task.id.clone();
@@ -442,8 +370,6 @@ async fn start_login(tasks: &TaskTracker, req: LoginReq) -> AgentResult<TaskAcce
     Ok(TaskAccepted { task_id })
 }
 
-/// A server that is logged in changes settings, connects or logs out; it does
-/// not log in again.
 fn refuse_login_in(backend_state: &str) -> AgentResult<()> {
     match backend_state {
         "Running" | "Starting" | "Stopped" | "NeedsMachineAuth" => Err(AgentError::Conflict(format!(
@@ -487,8 +413,6 @@ async fn login_steps(task: &TaskHandle, cancel: &Notify, o: &Options, auth_key: 
             return false;
         }
     };
-    // tailscale reads the key from a file: never on a command line (`ps`)
-    // or in this log. /run is RAM; the file goes when `key_file` drops.
     let key_file = match auth_key.map(write_key_file).transpose() {
         Ok(f) => f,
         Err(e) => {
@@ -496,8 +420,6 @@ async fn login_steps(task: &TaskHandle, cancel: &Notify, o: &Options, auth_key: 
             return false;
         }
     };
-    // `up` asks for a new link by itself only when there is no node key. A
-    // server whose key expired has one, and needs --force-reauth instead.
     let reauth = before["HaveNodeKey"].as_bool() == Some(true)
         && before["BackendState"].as_str() == Some("NeedsLogin");
     let args = up_args(o, key_file.as_ref().map(|f| f.path()), reauth);
@@ -525,8 +447,6 @@ async fn login_steps(task: &TaskHandle, cancel: &Notify, o: &Options, auth_key: 
             Ok(code) => Outcome::CliExit(code),
             Err(e) => Outcome::CliError(e.to_string()),
         },
-        // `up` itself can miss the moment (an expired key re-used the same
-        // link): tailscaled's state is what counts.
         o = logged_in() => o,
         _ = cancel.notified() => Outcome::Cancelled,
         _ = tokio::time::sleep(LOGIN_WAIT) => Outcome::TimedOut,
@@ -585,12 +505,9 @@ async fn login_steps(task: &TaskHandle, cancel: &Notify, o: &Options, auth_key: 
     ok
 }
 
-/// tailscaled running, not logged in yet (else the login stops here), and
-/// forwarding in place for an exit node. Returns `tailscale status --json`.
 async fn prepare_login(o: &Options, steps: &mut Vec<String>) -> AgentResult<Value> {
     ensure_daemon(steps).await?;
     let mut status = read_status().await;
-    // Right after tailscaled starts it is briefly NoState.
     for _ in 0..10 {
         if status.as_ref().is_some_and(|v| v["BackendState"].as_str() != Some("NoState")) {
             break;
@@ -608,8 +525,6 @@ async fn prepare_login(o: &Options, steps: &mut Vec<String>) -> AgentResult<Valu
     Ok(status)
 }
 
-/// Resolves once tailscaled is logged in: Running, or waiting for an admin to
-/// approve the machine.
 async fn logged_in() -> Outcome {
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -621,8 +536,6 @@ async fn logged_in() -> Outcome {
     }
 }
 
-/// Stops a login still waiting for its link. Returns once its task ended, so
-/// two `tailscale up` never run at the same time.
 async fn cancel_login() -> bool {
     let Some((id, cancel)) = LOGIN
         .lock()
@@ -642,8 +555,6 @@ async fn cancel_login() -> bool {
     true
 }
 
-/// `tailscale up` arguments for a login: `--reset` makes the options the
-/// whole configuration (no "requires mentioning all non-default flags").
 fn up_args(o: &Options, key_file: Option<&Path>, reauth: bool) -> Vec<String> {
     let mut a = vec![
         "up".to_string(),
@@ -660,8 +571,6 @@ fn up_args(o: &Options, key_file: Option<&Path>, reauth: bool) -> Vec<String> {
     a
 }
 
-/// The panel's options as flags. `up --reset` leaves an empty hostname out
-/// (reset = the server's own name); `set` passes it empty for the same.
 fn option_flags(o: &Options, hostname_always: bool) -> Vec<String> {
     let mut a = Vec::new();
     if hostname_always || !o.hostname.is_empty() {
@@ -674,8 +583,6 @@ fn option_flags(o: &Options, hostname_always: bool) -> Vec<String> {
     a
 }
 
-/// Picks the login link out of `tailscale up`'s output: the https line that
-/// follows "To authenticate, visit:" (a blank line sits between them).
 #[derive(Default)]
 struct LinkWatcher {
     armed: bool,
@@ -701,7 +608,6 @@ fn write_key_file(key: &str) -> std::io::Result<tempfile::NamedTempFile> {
     let dir = Path::new("/run/vps-panel");
     let mut b = tempfile::Builder::new();
     b.prefix("tailscale-authkey-");
-    // 0600 by default: only root can read it.
     let mut f = if dir.is_dir() { b.tempfile_in(dir)? } else { b.tempfile()? };
     use std::io::Write;
     writeln!(f, "{key}")?;
@@ -709,8 +615,6 @@ fn write_key_file(key: &str) -> std::io::Result<tempfile::NamedTempFile> {
     Ok(f)
 }
 
-/// Empty stays empty (= the server's own hostname). Otherwise one DNS label,
-/// which is what MagicDNS turns it into anyway.
 fn check_hostname(raw: &str) -> Result<String, String> {
     let h = raw.trim();
     let ok = h.is_empty()
@@ -725,8 +629,6 @@ fn check_hostname(raw: &str) -> Result<String, String> {
     }
 }
 
-/// None = log in with a link. The key never reaches a command line, so this
-/// only catches a bad paste (two lines, a space, a truncated key).
 fn check_auth_key(raw: &str) -> Result<Option<String>, String> {
     let k = raw.trim();
     if k.is_empty() {
@@ -737,8 +639,6 @@ fn check_auth_key(raw: &str) -> Result<Option<String>, String> {
     }
     Ok(Some(k.to_string()))
 }
-
-// ─── settings, connect, disconnect, log out ──────────────────────────────
 
 pub async fn settings(Json(mut o): Json<Options>) -> AgentResult<Json<Steps>> {
     o.hostname = check_hostname(&o.hostname).map_err(AgentError::Invalid)?;
@@ -759,8 +659,6 @@ pub async fn settings(Json(mut o): Json<Options>) -> AgentResult<Json<Steps>> {
     Ok(Json(Steps { steps }))
 }
 
-/// Starts tailscaled if needed and, when it was disconnected, brings it back
-/// up with every setting as it was (a bare `tailscale up`).
 pub async fn connect() -> AgentResult<Json<Steps>> {
     let mut steps = Vec::new();
     ensure_daemon(&mut steps).await?;
@@ -778,20 +676,13 @@ pub async fn disconnect() -> AgentResult<Json<Steps>> {
     Ok(Json(Steps { steps }))
 }
 
-/// Logs out, and cancels a login still waiting for its link.
 pub async fn logout() -> AgentResult<Json<Steps>> {
     let mut steps = Vec::new();
     if cancel_login().await {
         steps.push("Stopped the login that was waiting.".into());
     }
     run_cli(&["logout".to_string()], &mut steps).await?;
-    // tailscaled keeps an unused login link through `tailscale logout`, and
-    // whoever opens it can still add this server to their tailnet. It only
-    // lives in tailscaled's memory: a restart ends it (nothing is connected
-    // at this point, so nothing is cut off).
     if read_status().await.and_then(|v| text(&v["AuthURL"])).is_some() {
-        // The snap's unit has another name; `tailscaled` there failed the
-        // logout that had just worked, and the link stayed valid.
         let unit = daemon_unit().await;
         steps.push(format!("$ systemctl restart {unit} (the unused login link stops working)"));
         exec::run("systemctl", ["restart", unit]).await?;
@@ -799,10 +690,6 @@ pub async fn logout() -> AgentResult<Json<Steps>> {
     Ok(Json(Steps { steps }))
 }
 
-// ─── helpers ─────────────────────────────────────────────────────────────
-
-/// tailscaled answering is what counts: a hand install may run it under
-/// another unit, or none. Only a silent one gets its unit started.
 async fn ensure_daemon(steps: &mut Vec<String>) -> AgentResult<()> {
     if read_status().await.is_some() {
         return Ok(());
@@ -826,19 +713,11 @@ async fn ensure_forwarding(steps: &mut Vec<String>) -> AgentResult<()> {
         fs_atomic::write(Path::new(FORWARDING_CONF), FORWARDING.as_bytes(), 0o644).await?;
         steps.push(format!("wrote {FORWARDING_CONF} (IP forwarding, which an exit node needs)"));
     }
-    // Also when the file was there: the running value may have been reset.
-    // -e: a kernel booted with ipv6.disable=1 has no net.ipv6 keys; sysctl
-    // then exited 1 and the exit node could not be turned on at all.
     exec::run("sysctl", ["-e", "-p", FORWARDING_CONF]).await?;
     steps.push(format!("$ sysctl -e -p {FORWARDING_CONF}"));
     Ok(())
 }
 
-/// Removes the forwarding file once nothing is advertised any more (routes
-/// added by hand keep it). The running values stay as they are: Docker and
-/// others turn forwarding on too, and switching it off under them would cut
-/// their traffic. Without the file it is off after the next reboot, unless
-/// something else sets it.
 async fn release_forwarding(steps: &mut Vec<String>) {
     if !fs::try_exists(FORWARDING_CONF).await.unwrap_or(false) {
         return;
@@ -859,8 +738,6 @@ async fn release_forwarding(steps: &mut Vec<String>) {
     }
 }
 
-/// Runs `tailscale <args>` for an endpoint. Its output goes into `steps`; a
-/// non-zero exit becomes the error the panel shows, in tailscale's words.
 async fn run_cli(args: &[String], steps: &mut Vec<String>) -> AgentResult<()> {
     steps.push(format!("$ tailscale {}", args.join(" ")));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -892,8 +769,6 @@ struct CliOut {
     stderr: String,
 }
 
-/// `tailscale <args>` with a time limit (the child is killed past it). An
-/// Err of kind NotFound means Tailscale is not installed.
 async fn tailscale(args: &[&str], limit: Duration) -> std::io::Result<CliOut> {
     let bin = cli_path().ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "Tailscale is not installed"))?;
     let child = Command::new(bin)
@@ -923,17 +798,10 @@ async fn read_status() -> Option<Value> {
     serde_json::from_str(&o.stdout).ok()
 }
 
-/// Installed, whichever way: the package (`tailscale` in /usr/bin and the
-/// `tailscaled` unit), the official install script (the same package), the
-/// static binaries copied in by hand, or the snap. The quick-install card
-/// uses this, so a server set up over SSH shows Tailscale as installed.
 pub(crate) async fn installed() -> bool {
     cli_path().is_some() || unit_exists("tailscaled").await
 }
 
-/// Where the `tailscale` command is: the agent's PATH, then the places a
-/// hand install puts it (/usr/local/bin for the static binaries, /snap/bin,
-/// which a systemd service's PATH does not include).
 fn cli_path() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
@@ -957,7 +825,6 @@ fn is_executable(p: &Path) -> bool {
     p.is_file()
 }
 
-/// tailscaled's unit: the package's, or the snap's.
 async fn daemon_unit() -> &'static str {
     for unit in ["tailscaled", "snap.tailscale.tailscaled"] {
         if unit_exists(unit).await {
@@ -967,7 +834,6 @@ async fn daemon_unit() -> &'static str {
     "tailscaled"
 }
 
-/// `systemctl status` exits 4 for a unit it does not know, 0-3 otherwise.
 async fn unit_exists(unit: &str) -> bool {
     let run = Command::new("systemctl")
         .args(["status", unit])
@@ -1027,7 +893,6 @@ mod tests {
         assert_eq!(apt_release(mint), Some(("ubuntu", "noble".to_string())));
         assert_eq!(apt_release("ID=fedora\nVERSION_CODENAME=\n"), None);
         assert_eq!(apt_release("ID=ubuntu\n"), None);
-        // Nothing that could break out of the URL or the apt line.
         assert_eq!(apt_release("ID=ubuntu\nVERSION_CODENAME=noble main\n"), None);
     }
 
@@ -1120,7 +985,6 @@ mod tests {
         assert!(a.contains(&"--hostname=vps-1".to_string()));
         assert!(a.contains(&"--force-reauth".to_string()));
         assert!(!a.iter().any(|x| x.starts_with("--auth-key")));
-        // `set` always names the hostname, so clearing it takes effect.
         assert_eq!(option_flags(&o, true)[0], "--hostname=");
     }
 
@@ -1225,7 +1089,6 @@ mod tests {
         let (plain, bin) = (tmp.path().join("a"), tmp.path().join("b"));
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
-        // A file of that name without the exec bit is not the command.
         std::fs::write(plain.join("tailscale"), "not a program").unwrap();
         std::fs::write(bin.join("tailscale"), "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(bin.join("tailscale"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1234,7 +1097,6 @@ mod tests {
         assert_eq!(find_executable(&dirs[..2], "tailscale"), None);
     }
 
-    /// A TaskTracker on a throwaway panel.db.
     fn tracker() -> (tempfile::TempDir, TaskTracker) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::PanelDb::open(&dir.path().join("panel.db")).unwrap();
@@ -1315,7 +1177,6 @@ mod tests {
         assert_eq!(prefs.hostname, "vps-panel-test");
         assert!(!prefs.accept_dns && !prefs.ssh && !prefs.exit_node);
 
-        // Log in again: the first login stops, the new one gets a link too.
         let second = start_login(&tasks, req()).await.unwrap().task_id;
         let old = finished(&tasks, &first).await;
         assert!(matches!(old.status, TaskStatus::Failed));
@@ -1332,7 +1193,6 @@ mod tests {
         println!("--- second link: {again:?} (same as the first: {})", again.as_deref() == Some(url.as_str()));
         assert!(again.is_some());
 
-        // Log out stops the waiting login.
         match logout().await {
             Ok(Json(s)) => println!("--- logout: {:?}", s.steps),
             Err(e) => println!("--- logout error: {e}"),
@@ -1343,7 +1203,6 @@ mod tests {
         let st = read_all().await;
         println!("--- after logout: state {:?}, link {:?}", st.backend_state, st.auth_url);
         assert!(st.auth_url.is_none());
-        // tailscaled itself no longer holds the link either.
         let raw = read_status().await.unwrap();
         assert_eq!(text(&raw["AuthURL"]), None, "{raw}");
         assert!(!st.server_hostname.is_empty());
@@ -1353,7 +1212,6 @@ mod tests {
             Err(e) => println!("--- connect error: {e}"),
         }
 
-        // The exit node's forwarding file comes and goes.
         let mut steps = Vec::new();
         ensure_forwarding(&mut steps).await.unwrap();
         assert_eq!(std::fs::read_to_string(FORWARDING_CONF).unwrap(), FORWARDING);

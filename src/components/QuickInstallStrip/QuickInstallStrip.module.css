@@ -241,9 +241,6 @@
   flex-shrink: 0;
 }
 
-/* Cog button next to the bind/Open/Installed control on cards that have
-   editable per-app settings (currently Roundcube). Square 24px icon button
-   that blends with the card surface. */
 .settingsBtn {
   display: inline-flex;
   align-items: center;
@@ -265,10 +262,6 @@
   color: var(--text);
 }
 
-/* "Update available" pill, top-right of a quick-install card (currently n8n).
-   Only rendered when the agent reports the registry has a newer image than
-   the running container. Accent-filled to draw the eye; overlays the card via
-   absolute positioning (the card is position: relative, overflow: hidden). */
 .updateBadge {
   position: absolute;
   top: 8px;
@@ -300,9 +293,6 @@
   display: block;
 }
 
-/* Tiny "update check on/off" note in a card's body (currently n8n only).
-   Tells the operator at a glance whether the page-load registry probe is
-   enabled - the actual toggle lives in the card's settings popup. */
 .autoCheckNote {
   display: inline-flex;
   align-items: center;
@@ -331,15 +321,11 @@
   opacity: 0.6;
 }
 
-/* Tailscale card: needs a hand (not logged in, waiting for approval). */
 .dotWarn {
   background: var(--warn);
   box-shadow: none;
 }
 
-/* Switch for the per-app auto-check toggle inside a settings popup.
-   Same look as the /apps AutoUpdateCheckToggle switch (kept as a local
-   copy - that module is page-scoped and this one is component-scoped). */
 .switch {
   position: relative;
   flex-shrink: 0;

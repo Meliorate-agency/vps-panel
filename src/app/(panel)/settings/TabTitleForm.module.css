@@ -1,4 +1,3 @@
-/* A browser's tab strip and address bar, drawn with the panel's own tokens. */
 .browser {
   max-width: 560px;
   margin-bottom: 14px;
@@ -28,7 +27,6 @@
   color: var(--text-dim);
 }
 
-/* The active tab merges into the address bar below it. */
 .active {
   background: var(--bg);
   color: var(--text);
@@ -38,7 +36,6 @@
   flex-shrink: 0;
 }
 
-/* The real favicon has no glow; BoltMark's own class adds one. */
 .tab .icon {
   filter: none;
 }
@@ -58,7 +55,6 @@
   color: var(--text-dim);
 }
 
-/* Stand-in for another site's icon. */
 .blank {
   flex-shrink: 0;
   width: 14px;

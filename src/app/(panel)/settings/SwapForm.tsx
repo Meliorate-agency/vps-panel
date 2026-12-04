@@ -12,7 +12,6 @@ import type { SwapResult } from "@/server-actions/swap";
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
-/** Sizes offered, in MiB. The ones that do not fit on the disk are left out. */
 const SIZES_MB = [512, 1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536];
 const SWAPPINESS = [
   { value: 1, label: "Only as a last resort (1)" },
@@ -22,7 +21,6 @@ const SWAPPINESS = [
 
 type Action = (prev: SwapResult | null, fd: FormData) => Promise<SwapResult>;
 
-/** Same rounding as the agent's log: the kernel counts a swap area one page short. */
 function bytes(b: number): string {
   return b >= GIB - MIB ? `${Number((b / GIB).toFixed(1))} GB` : `${Math.round(b / MIB)} MB`;
 }
@@ -31,11 +29,6 @@ function mbText(mb: number): string {
   return mb >= 1024 ? `${Number((mb / 1024).toFixed(1))} GB` : `${mb} MB`;
 }
 
-/**
- * Settings > Server > Swap: what is in place, then a size and a swappiness
- * picker. Saving starts an agent task whose log streams under the form; when
- * it ends the page re-renders with the new live values.
- */
 export default function SwapForm({ status, action }: { status: SwapStatus; action: Action }) {
   const router = useRouter();
   const [state, formAction, pending] = useActionState<SwapResult | null, FormData>(action, null);
@@ -47,8 +40,6 @@ export default function SwapForm({ status, action }: { status: SwapStatus; actio
     const fd = new FormData();
     fd.set("size_mb", String(sizeMb));
     fd.set("swappiness", String(swappiness));
-    // Inside a transition, or pending never turns true and a second click
-    // starts a second change.
     startTransition(() => formAction(fd));
   };
 
@@ -59,8 +50,6 @@ export default function SwapForm({ status, action }: { status: SwapStatus; actio
         <div className={local.warn}>{status.unsupported}</div>
       ) : (
         <Fields
-          // A finished change re-renders the page with the new live values;
-          // a new key resets the pickers to them.
           key={[
             status.file_bytes,
             status.active,
@@ -162,7 +151,6 @@ function Fields({
   const [swappiness, setSwappiness] = useState(status.swappiness);
   const [confirming, setConfirming] = useState(false);
 
-  // Rule of thumb: as much swap as RAM, at least 2 GB and at most 8 GB.
   const ramMb = status.mem_total_bytes / MIB;
   const suggestedMb = SIZES_MB.find((mb) => mb >= Math.min(8192, Math.max(2048, ramMb))) ?? 8192;
   const fits = (mb: number) => mb >= status.min_mb && mb <= status.max_mb;
@@ -245,8 +233,6 @@ function Fields({
       </button>
       {confirming &&
         typeof document !== "undefined" &&
-        // Portaled: the settings card's backdrop-filter would trap the
-        // dialog's fixed positioning inside the card.
         createPortal(
           <ConfirmDialog
             open
@@ -268,7 +254,6 @@ function Fields({
   );
 }
 
-/** What saving would do, one sentence per change; empty = nothing to save. */
 function describeChanges(
   status: SwapStatus,
   liveMb: number,

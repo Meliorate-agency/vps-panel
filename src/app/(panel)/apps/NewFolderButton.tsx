@@ -6,11 +6,6 @@ import { useFormActionState } from "@/lib/useFormActionState";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * "+ New folder" button that expands into an inline name field when
- * clicked. Keeps the /apps top bar uncluttered when no operator is in
- * the middle of creating a folder.
- */
 export default function NewFolderButton({
   action,
 }: {
@@ -25,7 +20,6 @@ export default function NewFolderButton({
   );
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // On success, collapse and clear so a second folder add starts fresh.
   useEffect(() => {
     if (state?.ok === true) {
       formRef.current?.reset();

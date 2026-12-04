@@ -13,7 +13,6 @@ pub struct Config {
     pub acme_email: String,
     pub acme_directory: String,
     pub vps_panel_gid: u32,
-    /// The panel's uid: with root, the only peer the agent socket serves.
     pub vps_panel_uid: Option<u32>,
     pub apps_uid: u32,
     pub apps_gid: u32,

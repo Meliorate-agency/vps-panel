@@ -6,12 +6,6 @@ import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import styles from "@/components/page.module.css";
 import { updateAllAppsAction } from "@/server-actions/apps";
 
-/**
- * "Update all" in the /apps header: the agent checks the apps one at a time
- * and updates each one with something new, never two at once. The queue's
- * progress is UpdateQueueStrip, below the header; the page refresh after
- * starting hands it the running queue.
- */
 export default function UpdateAllButton({ running, appCount }: { running: boolean; appCount: number }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);

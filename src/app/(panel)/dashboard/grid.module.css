@@ -62,11 +62,6 @@
   margin-bottom: 18px;
 }
 
-/* Disks + Network side-by-side. `minmax(0, 1fr)` lets tables shrink below
-   their intrinsic content width (defaults to auto, which would otherwise
-   keep both tracks at content-width and overflow on narrow viewports).
-   Direct-child sections get margin-bottom zeroed so the row owns vertical
-   rhythm instead of double-spacing via the inner `.section` rule. */
 .infoRow {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -116,7 +111,6 @@
   color: var(--text-dim);
 }
 
-/* "What uses the space on /" (FolderBreakdown). */
 .sectionHead {
   display: flex;
   align-items: center;

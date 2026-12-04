@@ -3,19 +3,6 @@ use std::path::Path;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
-/// Write `content` to `path` atomically: write a fresh temp file next to it,
-/// fsync, set `mode` (octal, e.g. 0o640), rename over `path`.
-///
-/// The temp name is unique per call and created with O_EXCL (`create_new`):
-/// with a name that was only unique per process, two concurrent writes of the
-/// same file (two cert tasks for one domain) shared one temp file and could
-/// rename each other's half-written content into place, and a symlink planted
-/// at the predictable name would have been followed. The temp file is removed
-/// when any step fails.
-///
-/// A parent path that runs through a symlink owned by a non-root user is
-/// refused (see reject_untrusted_symlinks). The target itself may be a
-/// symlink: the rename replaces the link, it never writes through it.
 pub async fn write(path: &Path, content: &[u8], mode: u32) -> AgentResult<()> {
     let parent = path
         .parent()
@@ -53,13 +40,6 @@ pub async fn write(path: &Path, content: &[u8], mode: u32) -> AgentResult<()> {
     result
 }
 
-/// Refuse a path that runs through a symlink owned by a non-root user. The
-/// agent runs as root and writes into directories other users control (their
-/// home for SSH keys, an app's folder); a symlink planted there redirected
-/// the write, and the chown after it, anywhere: `~/.ssh -> /root/.ssh` made
-/// adding a key for that user replace root's authorized_keys and hand the
-/// user ownership of it. A user can only create symlinks it owns, so
-/// root-owned ones (`/var/run -> /run`) are still followed.
 #[cfg(unix)]
 pub async fn reject_untrusted_symlinks(path: &Path) -> AgentResult<()> {
     use std::os::unix::fs::MetadataExt;
@@ -87,14 +67,11 @@ pub async fn reject_untrusted_symlinks(_path: &Path) -> AgentResult<()> {
     Ok(())
 }
 
-/// chmod that never follows a symlink (it fails on one instead), so a link a
-/// user swapped in cannot point the new mode at another file.
 #[cfg(unix)]
 pub async fn chmod(path: &Path, mode: u32) -> AgentResult<()> {
     let owned = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        // O_NONBLOCK so opening a FIFO cannot hang.
         let f = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -117,9 +94,6 @@ pub async fn chmod(_path: &Path, _mode: u32) -> AgentResult<()> {
     Ok(())
 }
 
-/// lchown: a symlink gets its own owner changed, never the file it points
-/// at. chown(2) followed it, so a user who swapped a file the agent was
-/// about to hand to them for a link to /etc/shadow got /etc/shadow.
 #[cfg(unix)]
 pub fn chown_blocking(path: &Path, uid: u32, gid: u32) -> AgentResult<()> {
     std::os::unix::fs::lchown(path, Some(uid), Some(gid)).map_err(AgentError::Io)
@@ -131,18 +105,6 @@ pub fn chown_blocking(_path: &Path, _uid: u32, _gid: u32) -> AgentResult<()> {
 }
 
 pub async fn ensure_dir(path: &Path, mode: u32) -> AgentResult<()> {
-    // Apply `mode` to every directory we actually create, not just the leaf.
-    // The agent service runs with UMask=0007 (so panel.db sidecars are group-
-    // writable), which means `create_dir_all` builds intermediate directories
-    // with mode 0o770. For paths like /var/www/vps-panel-acme/.well-known/
-    // acme-challenge/ that breaks HTTP-01 validation: nginx (www-data, not in
-    // the root group) can't traverse the umask-default `.well-known/` even
-    // though the leaf is chmod'd 0o755.
-    //
-    // Strategy: walk up to the first existing ancestor, then create each
-    // missing directory from there down and chmod it. Pre-existing
-    // directories are left untouched - we never broaden perms on a path the
-    // operator may have deliberately locked down.
     reject_untrusted_symlinks(path).await?;
     let mut to_create: Vec<std::path::PathBuf> = Vec::new();
     let mut cur = path.to_path_buf();
@@ -190,8 +152,6 @@ mod tests {
         dir
     }
 
-    // The checks key on the symlink's owner, so they only mean something when
-    // the tests run as a normal user (a root-owned link is trusted).
     fn as_root() -> bool {
         nix::unistd::getuid().is_root()
     }

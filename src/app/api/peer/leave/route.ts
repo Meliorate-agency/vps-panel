@@ -7,11 +7,6 @@ import { membersExcept, pushRoster } from "@/lib/networks/sync";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/**
- * POST /api/peer/leave - a member leaves a network this server owns. The
- * request is signed with the leaving server's key, so only it can take
- * itself out.
- */
 export async function POST(req: NextRequest) {
   const r = await readSignedRequest(req, 60);
   if (r instanceof Response) return r;

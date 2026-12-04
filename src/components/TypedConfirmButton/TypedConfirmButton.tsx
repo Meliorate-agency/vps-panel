@@ -5,24 +5,14 @@ import pageStyles from "@/components/page.module.css";
 import styles from "./TypedConfirmButton.module.css";
 
 type Props = {
-  /** Text or node on the trigger button (the one users see in the table). */
   trigger: React.ReactNode;
-  /** className for the trigger (e.g. styles.btnDanger). */
   triggerClassName?: string;
-  /** Modal heading. */
   title: string;
-  /** Identifier the user is deleting (shown in a code chip). */
   resourceName: string;
-  /** Body copy explaining the consequences. */
   description: React.ReactNode;
-  /** Word the user must type, case-sensitive. Defaults to DELETE. */
   phrase?: string;
-  /** Confirm button label. */
   confirmLabel?: string;
-  /** Pending label for the confirm button. */
   pendingLabel?: string;
-  /** The (already-bound) action to run when typed phrase matches. A refusal
-   *  comes back as `{ ok: false, error }`: the dialog stays open and shows it. */
   action: () => Promise<void | { ok: true } | { ok: false; error: string }> | void;
 };
 
@@ -57,9 +47,6 @@ export default function TypedConfirmButton({
     if (typed !== phrase || pending) return;
     setError(null);
     start(async () => {
-      // It used to close whatever happened, so a refused delete looked done
-      // (or ended on the error screen). Closed only when the action went
-      // through.
       try {
         const res = await action();
         if (res && !res.ok) {

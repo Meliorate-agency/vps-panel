@@ -86,7 +86,6 @@ export function memberStats(m: MemberRow): PeerStats | null {
   }
 }
 
-/** The last ping either way that got through. */
 export function lastSeen(m: MemberRow): number | null {
   return Math.max(m.last_in_at ?? 0, m.last_out_ok_at ?? 0) || null;
 }
@@ -96,7 +95,6 @@ function signRoster(roster: Roster): { json: string; sig: string } {
   return { json, sig: nodeIdentity().sign(rosterMessage(json)) };
 }
 
-/** Owner: sign the current member list as the next version and keep it. */
 export function publishRoster(networkId: string): { json: string; sig: string } {
   const d = db();
   return d
@@ -127,22 +125,12 @@ export function publishRoster(networkId: string): { json: string; sig: string } 
     .immediate();
 }
 
-/** How long the final list of a deleted network is kept for members that
- *  were offline when it was deleted. */
 const DISSOLVED_KEEP_MS = 90 * 86_400_000;
 
-/**
- * Owner: delete the network. Returns the last list, which tells every member
- * the network is gone, and keeps it: a member that was offline now gets it
- * when it pings again (dissolvedNotice). Null when this server owns no such
- * network.
- */
 export function dissolveNetwork(networkId: string): { json: string; sig: string } | null {
   const d = db();
   return d
     .transaction(() => {
-      // Read here, not by the caller: a join in between would make the last
-      // list as old as the one the members already hold, and they ignore it.
       const net = getNetwork(networkId);
       if (!net || !isOwner(net)) return null;
       const last = signRoster({
@@ -166,12 +154,6 @@ export function dissolveNetwork(networkId: string): { json: string; sig: string 
     .immediate();
 }
 
-/**
- * Owner: the signed last list of a network deleted here, for a server that
- * still pings for it. Whoever asks has to name the network's id, which only
- * its members and the holders of a join code ever knew, and the list says no
- * more than a join code does: the network's name and this server's key.
- */
 export function dissolvedNotice(networkId: string): { json: string; sig: string } | null {
   const row = db()
     .prepare(`SELECT roster_json, roster_sig FROM networks_dissolved WHERE id = ? AND dissolved_at > ?`)
@@ -196,7 +178,6 @@ export function createNetwork(name: string, self: { name: string; url: string })
   return getNetwork(id)!;
 }
 
-/** Owner: add a server, or update the address of one joining again. */
 export function upsertMember(networkId: string, m: { key: string; name: string; url: string }): void {
   db()
     .prepare(
@@ -206,12 +187,6 @@ export function upsertMember(networkId: string, m: { key: string; name: string; 
     .run(networkId, m.key, m.name, m.url, Date.now());
 }
 
-/**
- * A member's new name and address, only while it is still a member: true when
- * it was. The join route checks membership before it waits on the member's
- * identity, and a member removed during that wait was written back by the
- * upsert (and pushed to everyone in the next roster).
- */
 export function readdressMember(networkId: string, m: { key: string; name: string; url: string }): boolean {
   return (
     db()
@@ -233,12 +208,6 @@ export function deleteNetworkLocal(id: string): void {
 
 export type RosterResult = "applied" | "stale" | "removed" | "dissolved" | "unknown";
 
-/**
- * Take a member list from whoever hands one over. It counts only when the
- * network's pinned owner key signed it and it is newer than the one here.
- * `pinnedOwner` is for joining, before there is a network row: the key
- * comes from the join code.
- */
 export function applyRoster(
   json: unknown,
   sig: unknown,
@@ -255,7 +224,6 @@ export function applyRoster(
       if (roster.owner !== owner || !verifySig(owner, rosterMessage(json as string), sig)) {
         throw new Error("the member list is not signed by the network's owner");
       }
-      // The owner's own list is the original.
       if (owner === me) return "stale";
       if (existing && roster.version <= existing.roster_version) return "stale";
       if (roster.dissolved || !roster.members.some((m) => m.key === me)) {
@@ -284,16 +252,10 @@ export function applyRoster(
   return { result, roster };
 }
 
-/** Owner: the signed notice for a server that pings but is no member (any more). */
 export function removalNotice(net: NetworkRow, key: string): { version: number; sig: string } {
   return { version: net.roster_version, sig: nodeIdentity().sign(removalMessage(net.id, key, net.roster_version)) };
 }
 
-/**
- * A removal notice for this server, from the network's owner: drop the
- * network. Only when it is newer than the member list here, so an old one
- * cannot undo joining again.
- */
 export function applyRemoval(networkId: string, notice: unknown): boolean {
   const net = getNetwork(networkId);
   if (!net || !notice || typeof notice !== "object") return false;
@@ -332,7 +294,6 @@ export function revokeInvite(networkId: string, id: string): void {
   db().prepare(`DELETE FROM network_invites WHERE id = ? AND network_id = ?`).run(id, networkId);
 }
 
-/** Why this join code cannot be used, or null. */
 export function checkInvite(networkId: string, id: string, secret: string): string | null {
   const row = db()
     .prepare(`SELECT network_id, secret_hash, expires_at, used_at FROM network_invites WHERE id = ?`)
@@ -349,7 +310,6 @@ export function checkInvite(networkId: string, id: string, secret: string): stri
   return null;
 }
 
-/** Mark the code used. False: another join got it first, or it just expired. */
 export function claimInvite(id: string, usedBy: string): boolean {
   const now = Date.now();
   return (
@@ -408,9 +368,7 @@ export type MemberView = {
   lastSeen: number | null;
   rttMs: number | null;
   error: string | null;
-  /** Its pings reach this server (within the online window). */
   hearing: boolean;
-  /** Its pings stopped reaching this server while ours still reach it. */
   oneWay: boolean;
   stats: PeerStats | null;
   joinedAt: number;
@@ -424,7 +382,6 @@ export type NetworkView = {
   members: MemberView[];
 };
 
-/** Networks as the page and the MCP tool show them. */
 export function networksView(now = Date.now()): NetworkView[] {
   const me = nodeIdentity().publicKey;
   return listNetworks().map((net) => {

@@ -81,9 +81,6 @@ export const QUICK_INSTALL_RECIPES: QuickInstallRecipe[] = [
     bind: null,
     update_available: null,
   },
-  // Must mirror every agent recipe with a port (quick_install.rs): these
-  // ports mark routing slots as a service's, and a missing entry let the app
-  // domain pickers hand n8n's or Roundcube's subdomain to an app.
   {
     slug: "roundcube",
     name: "Roundcube",

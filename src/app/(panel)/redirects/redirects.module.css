@@ -4,7 +4,6 @@
   margin-top: 3px;
 }
 
-/* Domain + "vhost missing" badge, or path + "and everything under it". */
 .stack {
   display: inline-flex;
   flex-direction: column;
@@ -19,9 +18,6 @@
   justify-content: flex-end;
 }
 
-/* Same <details> popover as the mailboxes Edit control: the row stays in
- * place and the form drops down under the button, right-aligned so it never
- * runs off the table's edge. */
 .editDetails {
   position: relative;
 }

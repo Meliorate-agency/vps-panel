@@ -19,11 +19,6 @@ const OPTIONS: { value: MailIpProtocol; title: string }[] = [
   { value: "ipv6", title: "IPv6 first, IPv4 as fallback" },
 ];
 
-/**
- * Settings > Mail: the server-wide protocol outgoing mail tries first. If the
- * agent refuses IPv6 as not ready, its reason is shown with a "Use IPv6
- * anyway" button; only that button sends force.
- */
 export default function MailIpDefaultForm({
   settings,
   action,
@@ -35,11 +30,8 @@ export default function MailIpDefaultForm({
   const [choice, setChoice] = useState<MailIpProtocol>(saved);
   const [pending, start] = useTransition();
   const [outcome, setOutcome] = useState<Outcome | null>(null);
-  // Only the newest request may set the outcome.
   const seq = useRef(0);
 
-  // A save re-renders the page with the new value but keeps this instance:
-  // follow it when it changes.
   const seen = useRef(saved);
   useEffect(() => {
     if (seen.current === saved) return;
@@ -59,7 +51,6 @@ export default function MailIpDefaultForm({
         r = { ok: false, error: e instanceof Error ? e.message : String(e) };
       }
       if (id !== seq.current) return;
-      // In the transition too, so the message and the re-rendered page show together.
       start(() => {
         if (r.ok) setOutcome({ kind: "saved", protocol: r.data.default_protocol });
         else if (r.needsForce) setOutcome({ kind: "force", error: r.error, protocol });
@@ -70,7 +61,6 @@ export default function MailIpDefaultForm({
 
   const pick = (value: MailIpProtocol) => {
     setChoice(value);
-    // A confirmation or message about the other choice no longer applies.
     seq.current++;
     setOutcome(null);
   };
@@ -127,8 +117,6 @@ export default function MailIpDefaultForm({
         />
       ) : (
         <div className={local.row}>
-          {/* Enabled with an unchanged choice too: saving again is how IPv6
-              is switched on once its check passes, as the notes below say. */}
           <button type="submit" className={styles.btn} disabled={pending}>
             {pending ? "Saving..." : choice === saved ? "Save again" : "Save"}
           </button>

@@ -266,8 +266,6 @@ function migrateSessionsSchema(handle: Database.Database) {
   const cols = handle.prepare("PRAGMA table_info(sessions)").all() as ColumnInfo[];
   if (cols.length === 0) return;
   if (!cols.some((c) => c.name === "family")) {
-    // One id per sign-in, carried by every token a refresh issues from it,
-    // so signing out revokes the whole chain and not only the newest pair.
     handle.exec("ALTER TABLE sessions ADD COLUMN family TEXT");
   }
 }
@@ -276,18 +274,11 @@ function migrateNotificationsSchema(handle: Database.Database) {
   const cols = handle.prepare("PRAGMA table_info(notifications)").all() as ColumnInfo[];
   if (cols.length === 0) return;
   if (!cols.some((c) => c.name === "secret")) {
-    // A Telegram channel's bot token, kept out of `target` so the list and
-    // the audit log only ever show the user ID. The agent adds it too.
     handle.exec("ALTER TABLE notifications ADD COLUMN secret TEXT");
   }
-  // Whether a webhook or Telegram channel gets the log lines of a failure
-  // (they can hold email and IP addresses). The channels that existed got
-  // them, so they keep them; a new channel is added with its own choice.
   if (!cols.some((c) => c.name === "log_lines")) {
     handle.exec("ALTER TABLE notifications ADD COLUMN log_lines INTEGER NOT NULL DEFAULT 1");
   }
-  // The last delivery to the channel, written by the agent: when, which
-  // event, whether it went out, and the error or a note.
   for (const [name, type] of [
     ["last_at", "TEXT"],
     ["last_event", "TEXT"],
@@ -304,7 +295,6 @@ function migrateUsersSchema(handle: Database.Database) {
   const cols = handle.prepare("PRAGMA table_info(users)").all() as ColumnInfo[];
   if (cols.length === 0) return;
   if (!cols.some((c) => c.name === "totp_last_step")) {
-    // Last accepted TOTP time step, so a code is accepted only once.
     handle.exec("ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0");
   }
 }
@@ -314,16 +304,9 @@ function migrateAppsSchema(handle: Database.Database) {
   if (cols.length === 0) return;
   const byName = new Map(cols.map((c) => [c.name, c]));
   if (!byName.has("repo_url")) {
-    // Existing installs predate the GitHub-pull flow; add the column so
-    // the /apps page can fetch upstream-status per app.
     handle.exec("ALTER TABLE apps ADD COLUMN repo_url TEXT");
   }
   if (!byName.has("folder_id")) {
-    // /apps folder-grouping feature. Nullable — apps without a folder
-    // render under "Ungrouped". No FK CASCADE because SQLite ALTER TABLE
-    // can't add a foreign-key constraint retroactively; the cleanup is
-    // handled in deleteAppFolderAction (sets folder_id back to NULL
-    // before dropping the folder row).
     handle.exec("ALTER TABLE apps ADD COLUMN folder_id INTEGER");
   }
 }

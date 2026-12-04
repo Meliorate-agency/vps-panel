@@ -43,9 +43,6 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 pub struct CreateDomain {
     pub name: String,
-    /// Get a cert covering mail.<name> as part of the create (default). The
-    /// panel passes false when it is about to issue the site cert itself,
-    /// which carries mail.<name> as a SAN - no point ordering two certs.
     #[serde(default = "default_true")]
     pub issue_ssl: bool,
 }
@@ -55,8 +52,6 @@ pub struct DomainRow {
     pub id: u32,
     pub name: String,
     pub mailboxes: u32,
-    /// default | ipv4 | ipv6: the IP protocol this domain's outgoing mail
-    /// prefers (mail_ip.rs).
     pub ip_preference: crate::handlers::mail_ip::Preference,
 }
 
@@ -109,14 +104,11 @@ pub struct CreateDomainResp {
     pub dkim_status: String,
     pub records_published: bool,
     pub note: String,
-    /// Task ordering a cert that covers mail.<name>, or None when one already
-    /// does / the caller passed `issue_ssl: false`.
     pub ssl_task_id: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct MailSslResp {
-    /// None when a valid cert already covers mail.<name> (nothing to do).
     pub task_id: Option<String>,
     pub already_covered: bool,
 }
@@ -138,17 +130,10 @@ pub(crate) async fn mail_conn(state: &AppState) -> AgentResult<mysql_async::Conn
     }
 }
 
-/// Columns added after the first release. `ensure_mail_schema` only runs when
-/// the database is missing, so a server installed earlier never sees a changed
-/// mail_schema.sql: bring its tables up to date here, once per agent start.
-/// `IF NOT EXISTS` makes it a no-op afterwards.
 async fn migrate_mail_schema(conn: &mut mysql_async::Conn) {
     if MAIL_MIGRATED.load(Ordering::Acquire) {
         return;
     }
-    // ip_forced: the IPv6 choice was made with force, so it stands whatever
-    // the domain's SPF record says (mail_ip.rs). 0 for every existing row:
-    // which earlier choices were forced was never stored.
     match conn
         .query_drop(
             "ALTER TABLE virtual_domains \
@@ -221,19 +206,6 @@ pub async fn create_domain(
     Json(req): Json<CreateDomain>,
 ) -> AgentResult<Json<CreateDomainResp>> {
     let name = req.name.trim().trim_end_matches('.').to_lowercase();
-    // SECURITY: validate BEFORE the name touches any filesystem path or nginx
-    // template. Unlike every other domain entry point (dns::create_zone calls
-    // is_valid_zone, sites::create calls is_safe_subdomain), create_domain
-    // previously normalised only with trim/lowercase. The name then flows into
-    //   - the nginx vhost body (`server_name mail.{name};`) and its on-disk path
-    //     /etc/nginx/sites-available/mail.{name}  (newline/`{`/`}`/`/` would let
-    //     an attacker inject root-run nginx directives or traverse the path), and
-    //   - `openssl genrsa -out /var/lib/rspamd/dkim/{name}.default.key`  (a `../`
-    //     would write a root-owned key to an arbitrary directory).
-    // is_safe_subdomain is anchored and rejects '/', '..', whitespace, '{', '}',
-    // and any non-FQDN byte, closing all three at once. Reachable via the public
-    // MCP tool mail.create_domain and any panel session, so the agent must be the
-    // enforcement point regardless of UI-side checks.
     if !crate::validate::is_safe_subdomain(&name) {
         return Err(AgentError::Invalid(
             "mail domain must be a valid FQDN (lowercase letters, digits, hyphens and dots only; no '/', '..', spaces or newlines)".into(),
@@ -245,8 +217,6 @@ pub async fn create_domain(
         (&name,),
     )
     .await?;
-    // 0 rows when the domain was there already: the panel calls this before
-    // every new mailbox.
     let created = conn.affected_rows() > 0;
     if created {
         if let Some(problem) = ensure_postmaster(&state, &name).await {
@@ -275,25 +245,11 @@ pub async fn create_domain(
         }
     }
 
-    // Ensure the minimal HTTP vhost for mail.<tenant> exists so that ACME
-    // HTTP-01 validation succeeds when a cert renewal includes the
-    // mail.<tenant> SAN. Without it, the order returns 404 on the challenge
-    // path and the per-tenant cert never gets issued, which in turn leaves
-    // the Postfix/Dovecot SNI maps empty and breaks IMAP/SMTP TLS for the
-    // tenant. Best-effort: failure is surfaced via the `note` field so the
-    // operator sees it, but doesn't fail the whole create_domain call.
     if let Err(e) = ensure_mail_http_vhost(&name).await {
         notes.push(format!("nginx mail.{name} helper vhost setup failed: {e}"));
         tracing::warn!(tenant = %name, error = %e, "mail acme helper vhost setup failed");
     }
 
-    // Get mail.<d> a cert it can actually present. Either the tenant's site
-    // cert is re-issued with the mail SAN, or a standalone mail.<d> cert is
-    // ordered through the helper vhost above; the SNI maps are rewired when
-    // the task lands. Skipped when the caller is about to issue the site
-    // cert itself (createSiteAction passes issue_ssl=false) - that cert
-    // carries mail.<d> because the tenant row now exists. Also regenerates
-    // the SNI maps right away in case a covering cert already exists.
     let ssl_task_id = if req.issue_ssl {
         crate::handlers::ssl::spawn_mail_cert_task(&state, &name).await
     } else {
@@ -301,9 +257,6 @@ pub async fn create_domain(
         None
     };
 
-    // On a server that sends over IPv6: is the new domain's SPF record fit
-    // for it? After the records above were written, so a zone hosted here
-    // already answers with them.
     if created {
         notes.extend(crate::handlers::mail_ip::domain_added(&state, &name).await);
     }
@@ -317,10 +270,6 @@ pub async fn create_domain(
     }))
 }
 
-/// `POST /mail/domains/{name}/ssl` - make sure a valid cert covers
-/// `mail.<name>` and Postfix/Dovecot present it. The Domains page's "Issue
-/// SSL" button on a mail row calls this; it is also the repair path for a
-/// tenant whose site cert was issued before the mail domain existed.
 pub async fn ensure_ssl(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -339,7 +288,6 @@ pub async fn ensure_ssl(
         )));
     }
     drop(conn);
-    // The helper vhost is what answers the HTTP-01 challenge for mail.<name>.
     ensure_mail_http_vhost(&name).await?;
     let task_id = crate::handlers::ssl::spawn_mail_cert_task(&state, &name).await;
     let already_covered = task_id.is_none()
@@ -351,27 +299,6 @@ pub async fn ensure_ssl(
     }))
 }
 
-/// Idempotently install a minimal port-80-only nginx vhost for `mail.<tenant>`
-/// that serves the panel's ACME webroot on the `/.well-known/acme-challenge/`
-/// path. Required so Let's Encrypt's HTTP-01 challenge can validate the
-/// `mail.<tenant>` SAN when a cert renewal includes it.
-///
-/// Mail traffic does NOT pass through nginx — postfix/dovecot bind 25/465/587/993
-/// directly and serve their own cert via SNI. This vhost is purely an ACME-
-/// validation surface; its only `location /` returns 404 so no real traffic
-/// ever lands here.
-///
-/// Idempotent: when the file already exists with byte-equal content and the
-/// symlink is in place, the function is a no-op (no write, no nginx reload).
-///
-/// Only when nothing else serves `mail.<tenant>` over HTTP:
-/// - A panel site on that name (webmail) answers the challenge path itself.
-///   The helper's file sorts before `site-mail.<tenant>` in sites-enabled,
-///   so nginx gave the helper port 80 for the name and http://mail.<tenant>
-///   was a 404 instead of the site. The helper is removed.
-/// - An app on that name, or a vhost made by hand, lives in the very file the
-///   helper is written to. It was replaced by the helper, taking the app
-///   offline, on every certificate order and renewal check. It is left alone.
 pub(crate) async fn ensure_mail_http_vhost(tenant: &str) -> AgentResult<()> {
     let body = mail_helper_vhost_body(tenant);
     let vhost_path = PathBuf::from(format!("/etc/nginx/sites-available/mail.{tenant}"));
@@ -411,15 +338,11 @@ pub(crate) async fn ensure_mail_http_vhost(tenant: &str) -> AgentResult<()> {
         symlink(&vhost_path, &vhost_link).map_err(AgentError::Io)?;
     }
 
-    // If nginx -t fails, the helper file is what changed — roll it back so we
-    // never leave nginx unable to reload because of our write.
     if let Err(e) = crate::handlers::nginx::test_config().await {
         if needs_link {
             let _ = fs_atomic::remove_if_exists(&vhost_link).await;
         }
         if needs_write {
-            // Only remove the file if we wrote it (don't delete a pre-existing
-            // file the operator may have customised).
             if existing.is_none() {
                 let _ = fs_atomic::remove_if_exists(&vhost_path).await;
             }
@@ -430,16 +353,11 @@ pub(crate) async fn ensure_mail_http_vhost(tenant: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// Is this vhost file the ACME helper (any version of it), going by the
-/// marker on its first line?
 fn is_mail_helper_vhost(content: Option<&[u8]>) -> bool {
     content.is_some_and(|c| c.starts_with(b"# vps-acme-helper:"))
 }
 
 fn mail_helper_vhost_body(tenant: &str) -> String {
-    // Marker comment matches the hand-written vhost the manual setup installs for the
-    // primary VPS host so sites::list classifies this as "external" (no
-    // panel-managed delete UI) consistently with the existing convention.
     format!(
         r#"# vps-acme-helper: HTTP-01 challenge for the mail.<tenant> SAN.
 # Mail traffic does NOT pass through nginx — postfix/dovecot bind 25/465/587/993
@@ -494,8 +412,6 @@ async fn ensure_dkim_key(domain: &str) -> AgentResult<String> {
     Ok(b64)
 }
 
-/// Where postmaster@<domain> forwards to: the email of the panel's first
-/// admin, the person who runs this server.
 fn postmaster_target(state: &AppState) -> Option<String> {
     state
         .panel_db
@@ -511,20 +427,10 @@ fn postmaster_target(state: &AppState) -> Option<String> {
         .filter(|e| e.contains('@'))
 }
 
-/// The domain part of an address, without a trailing dot.
 fn address_domain(addr: &str) -> &str {
     addr.rsplit_once('@').map(|(_, d)| d).unwrap_or("").trim_end_matches('.')
 }
 
-/// Why mail forwarded to `target` would not arrive, or None when it can.
-/// Once postmaster@ has a forwarder, Postfix accepts mail for it. If the
-/// target then cannot receive, every DMARC report and every spam with a
-/// forged sender comes back as a bounce from this server (backscatter, which
-/// gets servers blocklisted). Without the forwarder that mail was refused
-/// at RCPT and the sender kept it. `myhostname` is Postfix's own host name,
-/// when it could be read. `here` is None when the target's domain is not a
-/// mail domain of this server, else whether that exact address has a
-/// mailbox or a forwarder here.
 fn target_problem(target: &str, myhostname: Option<&str>, here: Option<bool>) -> Option<String> {
     let domain = address_domain(target);
     let cannot = |why: &str| {
@@ -536,8 +442,6 @@ fn target_problem(target: &str, myhostname: Option<&str>, here: Option<bool>) ->
     if !domain.contains('.') || domain.starts_with('.') || domain.contains("..") {
         return cannot("its domain is not a full domain name");
     }
-    // Names reserved for documentation, tests and local networks (RFC 2606,
-    // RFC 6761, RFC 6762) never have mail delivered to them.
     const LOCAL_TLDS: [&str; 7] =
         ["invalid", "example", "test", "local", "localhost", "localdomain", "internal"];
     const EXAMPLE_DOMAINS: [&str; 3] = ["example.com", "example.org", "example.net"];
@@ -557,11 +461,6 @@ fn target_problem(target: &str, myhostname: Option<&str>, here: Option<bool>) ->
             format!("{domain} is a mail domain of this server, with no mailbox or forwarder of that name")
                 .as_str(),
         ),
-        // The installer's default admin email is admin@<Postfix's myhostname>.
-        // Postfix takes mail only for localhost and the mail domains, so mail
-        // to its own name finds this server again and bounces ("loops back to
-        // myself"). Any other name, the panel host with an outside MX among
-        // them, is delivered wherever its MX says.
         None if myhostname
             .is_some_and(|h| domain.eq_ignore_ascii_case(h.trim().trim_end_matches('.'))) =>
         {
@@ -571,12 +470,6 @@ fn target_problem(target: &str, myhostname: Option<&str>, here: Option<bool>) ->
     }
 }
 
-/// Postfix's own host name (`postconf -h myhostname`) when mail to it would
-/// come back to this server: it has no MX record of another name, so its A
-/// record (this server) is used. None when Postfix is not there to ask, or
-/// when the name's mail goes to an outside MX: the panel host with its mail
-/// at an outside provider is a fine target, although Postfix's myhostname is
-/// the panel host whenever one is set.
 async fn postfix_myhostname() -> Option<String> {
     let name = exec::run("postconf", ["-h", "myhostname"])
         .await
@@ -588,8 +481,6 @@ async fn postfix_myhostname() -> Option<String> {
     (!elsewhere).then_some(name)
 }
 
-/// `dig +short MX` lines ("10 mx.example.net.") name a mail host other than
-/// `name` itself.
 fn mx_elsewhere(dig_short: &str, name: &str) -> bool {
     dig_short
         .lines()
@@ -598,21 +489,11 @@ fn mx_elsewhere(dig_short: &str, name: &str) -> bool {
         .any(|host| !host.is_empty() && host != name)
 }
 
-/// True when the forwarder rows of an address all go to `target`: the
-/// forwarder ensure_postmaster made, nobody having added to it since.
 fn only_forwards_to(destinations: &[String], target: &str) -> bool {
     !destinations.is_empty()
         && destinations.iter().all(|d| d.trim().eq_ignore_ascii_case(target))
 }
 
-/// postmaster@<domain> as a forwarder to the panel's admin, when the domain
-/// has neither a mailbox nor a forwarder by that name, nor a catch-all that
-/// takes it already. Every mail domain needs the address (RFC 5321), and
-/// its DMARC record sends the daily reports there: without it they bounced
-/// ("User unknown in virtual mailbox table"). It is an ordinary forwarder,
-/// changed or removed under Mailboxes. Nothing is made when the admin email
-/// cannot receive mail. Returns why the domain is still without one, if it
-/// is.
 pub(crate) async fn ensure_postmaster(state: &AppState, domain: &str) -> Option<String> {
     let source = format!("postmaster@{domain}");
     let catch_all = format!("@{domain}");
@@ -633,9 +514,6 @@ pub(crate) async fn ensure_postmaster(state: &AppState, domain: &str) -> Option<
         let mailbox: Option<u32> = conn
             .exec_first("SELECT id FROM virtual_users WHERE email = ?", (&source,))
             .await?;
-        // A catch-all counts: Postfix looks up the full address before
-        // @domain, so a postmaster row would take the domain's postmaster
-        // and DMARC mail away from where its owner sends the rest.
         let alias: Option<u32> = conn
             .exec_first(
                 "SELECT id FROM virtual_aliases WHERE source IN (?, ?) LIMIT 1",
@@ -655,7 +533,6 @@ pub(crate) async fn ensure_postmaster(state: &AppState, domain: &str) -> Option<
                 let target_mailbox: Option<u32> = conn
                     .exec_first("SELECT id FROM virtual_users WHERE email = ?", (&target,))
                     .await?;
-                // A catch-all of the admin's domain receives the address too.
                 let target_alias: Option<u32> = conn
                     .exec_first(
                         "SELECT id FROM virtual_aliases WHERE source IN (?, ?) LIMIT 1",
@@ -665,7 +542,6 @@ pub(crate) async fn ensure_postmaster(state: &AppState, domain: &str) -> Option<
                 Some(target_mailbox.is_some() || target_alias.is_some())
             }
         };
-        // Only a name that is not a mail domain here can be Postfix's own.
         let myhostname = match here {
             None => postfix_myhostname().await,
             Some(_) => None,
@@ -673,10 +549,6 @@ pub(crate) async fn ensure_postmaster(state: &AppState, domain: &str) -> Option<
         if let Some(problem) = target_problem(&target, myhostname.as_deref(), here) {
             return Ok(Some(problem));
         }
-        // When the admin's email is a mailbox on this server, the sender
-        // login map (alias destinations may send as the source) lets that
-        // mailbox send as postmaster@ of every domain. Accepted: the admin
-        // runs the server and its mail already.
         conn.exec_drop(
             "INSERT INTO virtual_aliases (domain_id, source, destination) VALUES (?, ?, ?)",
             (domain_id, &source, &target),
@@ -692,17 +564,11 @@ pub(crate) async fn ensure_postmaster(state: &AppState, domain: &str) -> Option<
     }
 }
 
-/// The admin email just got a mailbox or a forwarder here. Until then
-/// ensure_postmaster refused it as a target, so its own domain, made a mail
-/// domain first, has no postmaster@ yet, and neither creating the domain
-/// nor the backfill runs again for it. It runs now; a problem is only
-/// logged, the address having been made either way.
 pub(crate) async fn postmaster_once_admin_address_exists(
     state: &AppState,
     address: &str,
     domain: &str,
 ) {
-    // The address itself, or a catch-all of its domain, which receives it too.
     let Some(target) = postmaster_target(state) else {
         return;
     };
@@ -714,12 +580,6 @@ pub(crate) async fn postmaster_once_admin_address_exists(
     }
 }
 
-/// A mailbox postmaster@<domain> was just made. The forwarder ensure_postmaster
-/// made with the domain would go on sending a copy of everything to the
-/// panel's admin, so it goes, as long as it still forwards only there. One
-/// with other destinations was changed by someone and stays. So does one
-/// that points at an earlier admin email, after the admin's email changed:
-/// accepted, and it can be removed under Forwarders.
 async fn drop_automatic_postmaster(
     state: &AppState,
     conn: &mut mysql_async::Conn,
@@ -742,10 +602,6 @@ async fn drop_automatic_postmaster(
     Ok(())
 }
 
-/// Once per server: postmaster@ for the mail domains made before it was
-/// made with each new one. Later on, a forwarder the operator removed stays
-/// removed. While the admin email cannot receive mail no domain gets one,
-/// and the backfill runs again at the next start.
 pub async fn backfill_postmasters(state: AppState) {
     const DONE: &str = "mail.postmaster_backfilled";
     let done = state
@@ -757,7 +613,6 @@ pub async fn backfill_postmasters(state: AppState) {
     if done {
         return;
     }
-    // MariaDB may still be starting.
     let mut domains: Option<Vec<String>> = None;
     for _ in 0..6 {
         let listed: AgentResult<Vec<String>> = async {
@@ -788,11 +643,6 @@ pub async fn backfill_postmasters(state: AppState) {
     });
 }
 
-/// A zone just created for a name that is a mail domain already (the mail
-/// came first, its DNS elsewhere): its MX, SPF, DKIM and DMARC go in now, as
-/// create_domain's note promised. Without this the zone was served with no
-/// mail records until someone ran Reconcile, and mail from it failed SPF and
-/// DKIM. Returns what went wrong, if anything.
 pub(crate) async fn publish_for_new_zone(state: &AppState, zone: &str) -> Option<String> {
     let mut conn = mail_conn(state).await.ok()?;
     let id: Option<u32> = conn
@@ -825,10 +675,6 @@ async fn publish_mail_records(
 
     let own = crate::handlers::dns::own_addrs(state).await;
     let server_ip = own.v4.clone();
-    // IPv6 as the zone has it (dns.rs): with IPv6 on, mail.<d> gets its
-    // AAAA and SPF its `ip6:` term; switched off neither, and this server's
-    // are taken away. A zone that only counts as off keeps what it has: the
-    // panel calls this before every new mailbox (dns::removes_ipv6).
     let (ipv6_on, stored) =
         crate::handlers::dns::zone_ipv6_on(&mut pconn, domain_id, domain, &own.own_v6).await?;
     let removes = crate::handlers::dns::removes_ipv6(stored);
@@ -851,16 +697,11 @@ async fn publish_mail_records(
 
     let dkim_value = format!("\"v=DKIM1; k=rsa; p={dkim_pubkey}\"");
     let spf = crate::handlers::dns::format_spf(server_ip.as_deref(), server_ip_v6.as_deref());
-    // Start in monitor mode. Operator ramps to quarantine/reject once DKIM+SPF
-    // pass reliably for every outbound source. `reconcile_zone` writes the
-    // same policy, so the two code paths agree.
     let dmarc = format!(
         "\"v=DMARC1; p=none; rua=mailto:postmaster@{domain}\""
     );
 
     upsert_txt_prefixed(&mut pconn, domain_id, &format!("{DKIM_SELECTOR}._domainkey.{domain}"), "v=DKIM1", &dkim_value).await?;
-    // IPv6 on without an address to name: an SPF record there is stays as
-    // it is, with its `ip6:` term (reconcile_zone does the same).
     let keep_spf = ipv6_on && own.v6.is_none() && current_spf.is_some();
     if !keep_spf {
         upsert_txt_prefixed(&mut pconn, domain_id, domain, "v=spf1", &spf).await?;
@@ -880,11 +721,6 @@ async fn publish_mail_records(
     Ok(true)
 }
 
-/// Upsert the TXT record whose content starts with `prefix` (`v=spf1`,
-/// `v=DMARC1`, `v=DKIM1`, quoted or not). Other TXT records at the same name
-/// (site verification tokens, Microsoft 365) are left alone. It used to
-/// update the first TXT at the name whatever it was, so adding a mail domain
-/// could overwrite a verification record or leave two SPF records.
 async fn upsert_txt_prefixed(
     conn: &mut mysql_async::Conn,
     domain_id: u32,
@@ -990,10 +826,6 @@ pub async fn list_mailboxes(State(state): State<AppState>) -> AgentResult<Json<M
     }))
 }
 
-/// Split and check a mailbox address. Its parts name the maildir
-/// (`/var/vmail/<domain>/<local>`, Dovecot's `%d/%n`), so anything that could
-/// step outside that directory is refused. Returns (email, local, domain),
-/// lowercased.
 pub(crate) fn mailbox_parts(email: &str) -> AgentResult<(String, String, String)> {
     let email = email.trim().to_lowercase();
     let Some((local, domain)) = email.split_once('@') else {
@@ -1028,9 +860,6 @@ pub async fn create_mailbox(
         .await?
         .ok_or_else(|| AgentError::NotFound)?;
 
-    // Plain INSERT: creating an address that already exists must fail, not
-    // silently replace the owner's password and quota (it used to, via
-    // ON DUPLICATE KEY UPDATE).
     match conn
         .exec_drop(
             "INSERT INTO virtual_users (domain_id, email, password, quota_mb) VALUES (?, ?, ?, ?)",
@@ -1046,8 +875,6 @@ pub async fn create_mailbox(
         }
         Err(e) => return Err(e.into()),
     }
-    // The mailbox exists either way: a forwarder left in place only means
-    // the admin still gets a copy, which can be removed under Forwarders.
     if local == "postmaster" {
         if let Err(e) = drop_automatic_postmaster(&state, &mut conn, &email).await {
             tracing::warn!(%email, error = %e, "automatic postmaster forwarder not removed");
@@ -1097,9 +924,6 @@ pub async fn mailbox_usage(
             usage_mb: 0,
         }));
     }
-    // `du -sb` prints "<bytes>\t<path>". The leading integer is the maildir
-    // size in bytes, including dovecot index/control files alongside the
-    // actual messages (which is the right thing to enforce against quota).
     let output = exec::run("du", ["-sb", path.as_str()]).await?;
     let usage_bytes: u64 = output
         .stdout
@@ -1107,8 +931,6 @@ pub async fn mailbox_usage(
         .next()
         .and_then(|t| t.parse().ok())
         .unwrap_or(0);
-    // Ceil to the next whole MB so the "+ 1 MB" floor in the UI can never
-    // round down past actual usage.
     let usage_mb = (usage_bytes + 1_048_575) / 1_048_576;
     Ok(Json(MailboxUsageResp {
         usage_bytes,
@@ -1119,18 +941,10 @@ pub async fn mailbox_usage(
 #[derive(Serialize)]
 pub struct DeleteMailboxResp {
     pub ok: bool,
-    /// Files > Trash entry now holding the mailbox's maildir, restorable for
-    /// 30 days. None when the mailbox had no mail on disk.
     pub maildir_trash_id: Option<String>,
-    /// Forwarders removed with the mailbox: the ones on its address and the
-    /// ones that delivered to it.
     pub forwarders_removed: u64,
 }
 
-/// Removes the forwarders that name a deleted mailbox, as source or as
-/// destination. They used to stay: mail to the deleted address was still
-/// forwarded, and a mailbox created later under the same address would have
-/// received what other addresses still forwarded to the old one.
 async fn remove_forwarders_of(state: &AppState, email: &str) -> AgentResult<u64> {
     let removed: Result<u64, mysql_async::Error> = async {
         let mut conn = state.mariadb.pool().get_conn().await?;
@@ -1159,9 +973,6 @@ pub async fn delete_mailbox(
     let parts = mailbox_parts(&email);
     let row_email = parts.as_ref().map(|(e, _, _)| e.clone()).unwrap_or_else(|_| email.clone());
 
-    // The row is only the login. The mail itself stays on disk, and a mailbox
-    // created later under the same address would inherit it: move it to the
-    // trash. An address that fails validation never gets a path built from it.
     let Ok((_, local, domain)) = parts else {
         conn.exec_drop(DELETE_ROW, (&row_email,)).await?;
         tracing::warn!(email = %email, "mailbox deleted; address not path-safe, maildir left alone");
@@ -1175,16 +986,11 @@ pub async fn delete_mailbox(
         return Ok(Json(DeleteMailboxResp { ok: true, maildir_trash_id: None, forwarders_removed }));
     }
 
-    // The mail first, the login after. The trash can refuse the maildir (on
-    // a mail volume of its own it has to be copied, and may not fit next to
-    // the trash), and with the row deleted first the mailbox was then gone
-    // while its mail stayed where the next mailbox under this address finds it.
     let trash_id = crate::handlers::files::trash_system_path(&maildir)
         .await
         .map_err(|e| mail_not_trashed(&row_email, &maildir, e))?;
     let mut deleted = conn.exec_drop(DELETE_ROW, (&row_email,)).await;
     if deleted.is_err() {
-        // The connection may have gone stale while a large maildir was copied.
         if let Ok(mut fresh) = mail_conn(&state).await {
             deleted = fresh.exec_drop(DELETE_ROW, (&row_email,)).await;
         }
@@ -1195,8 +1001,6 @@ pub async fn delete_mailbox(
              It still exists and can still log in, without its mail. Delete it again to finish, or restore its mail from Files > Trash."
         )));
     }
-    // Mail that arrived between the two steps made Dovecot create the folder
-    // again. Nothing more can arrive now.
     if is_real_dir(&maildir).await {
         match crate::handlers::files::trash_system_path(&maildir).await {
             Ok(id) => tracing::info!(email = %row_email, trash_id = %id, "mail delivered while the mailbox was being deleted moved to trash"),
@@ -1219,8 +1023,6 @@ async fn is_real_dir(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The maildir did not go to the trash, so nothing was deleted: say so. The
-/// trash's own refusal is a sentence for the operator and keeps its status.
 fn mail_not_trashed(email: &str, maildir: &std::path::Path, e: AgentError) -> AgentError {
     match e {
         AgentError::Conflict(why) => {
@@ -1236,10 +1038,6 @@ fn mail_not_trashed(email: &str, maildir: &std::path::Path, e: AgentError) -> Ag
 }
 
 async fn doveadm_hash(password: &str) -> AgentResult<String> {
-    // Produces a SHA512-CRYPT hash in the same format that
-    // `doveadm pw -s SHA512-CRYPT` emits, e.g. `{SHA512-CRYPT}$6$rounds=5000$salt$hash`.
-    // Done in-process so the agent doesn't require Dovecot to be installed
-    // just to create a mailbox row.
     let password = password.to_string();
     tokio::task::spawn_blocking(move || {
         let params = sha_crypt::Sha512Params::new(5000)
@@ -1267,16 +1065,13 @@ mod tests {
     };
     use crate::error::AgentError;
 
-    /// Postfix's myhostname on a test server.
     const MAILHOST: Option<&str> = Some("vps-1.provider.example.co");
 
     #[test]
     fn postmaster_is_forwarded_only_to_an_address_that_receives_mail() {
-        // An outside mailbox, and one hosted here that exists.
         assert_eq!(target_problem("ops@example.co.uk", MAILHOST, None), None);
         assert_eq!(target_problem("ops@example.co.uk", None, None), None);
         assert_eq!(target_problem("ops@hosted.example.co", MAILHOST, Some(true)), None);
-        // The installer's defaults and other names that take no mail.
         for target in [
             "admin@localhost",
             "admin@vps-panel.local",
@@ -1296,7 +1091,6 @@ mod tests {
             assert!(msg.contains(target), "{msg}");
             assert!(msg.contains("Set the first admin's email"), "{msg}");
         }
-        // A domain merely ending in a reserved word is a real one.
         assert_eq!(target_problem("ops@myexample.com", MAILHOST, None), None);
     }
 
@@ -1309,20 +1103,16 @@ mod tests {
 
     #[test]
     fn postfix_own_host_name_takes_mail_only_as_a_mail_domain_of_its_own() {
-        // The installer's default admin@<myhostname> loops back to this server.
         let problem = target_problem("admin@vps-1.provider.example.co", MAILHOST, None).unwrap();
         assert!(problem.contains("own mail host name"), "{problem}");
         assert!(
             target_problem("admin@vps-1.provider.example.co", Some(" VPS-1.Provider.example.co. "), None)
                 .is_some()
         );
-        // Made a mail domain here, it is judged by its mailboxes.
         assert_eq!(target_problem("admin@vps-1.provider.example.co", MAILHOST, Some(true)), None);
         let problem =
             target_problem("admin@vps-1.provider.example.co", MAILHOST, Some(false)).unwrap();
         assert!(problem.contains("no mailbox or forwarder"), "{problem}");
-        // Any other name is delivered by its MX: the panel host with mail at
-        // an outside provider, or a server where Postfix could not be asked.
         assert_eq!(target_problem("me@panel.example.co", MAILHOST, None), None);
         assert_eq!(target_problem("admin@vps-1.provider.example.co", None, None), None);
     }
@@ -1344,7 +1134,6 @@ mod tests {
     fn only_the_untouched_automatic_forwarder_is_recognised() {
         let admin = "ops@example.co";
         assert!(only_forwards_to(&["ops@example.co".into()], admin));
-        // A duplicate row from a race is still only the admin.
         assert!(only_forwards_to(&["ops@example.co".into(), "OPS@example.co".into()], admin));
         assert!(!only_forwards_to(&[], admin));
         assert!(!only_forwards_to(&["someone@example.co".into()], admin));
@@ -1354,7 +1143,6 @@ mod tests {
     #[test]
     fn a_maildir_the_trash_did_not_take_leaves_the_mailbox_and_says_so() {
         let maildir = std::path::Path::new("/var/vmail/example.com/jane");
-        // The trash's own refusal keeps its words and its status (409).
         let refused = AgentError::Conflict(
             "jane is 12 GB and the disk the trash is on has 3 GB free".into(),
         );
@@ -1371,7 +1159,6 @@ mod tests {
             }
             other => panic!("expected a conflict, got {other}"),
         }
-        // Anything else that went wrong with the move.
         let failed = AgentError::Io(std::io::Error::other("No space left on device"));
         let msg = mail_not_trashed("jane@example.com", maildir, failed).to_string();
         assert!(msg.contains("/var/vmail/example.com/jane could not be moved to the trash"), "{msg}");
@@ -1382,7 +1169,6 @@ mod tests {
     #[test]
     fn only_the_acme_helper_is_recognised_as_the_helper() {
         assert!(is_mail_helper_vhost(Some(mail_helper_vhost_body("example.com").as_bytes())));
-        // An app deployed on mail.<tenant> has the same file name.
         assert!(!is_mail_helper_vhost(Some(b"# vps-app:webmail\nserver {\n}\n")));
         assert!(!is_mail_helper_vhost(Some(b"server {\n    server_name mail.example.com;\n}\n")));
         assert!(!is_mail_helper_vhost(None));

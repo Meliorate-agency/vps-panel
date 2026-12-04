@@ -1,18 +1,3 @@
-//! Personal data requests (Settings > Privacy): what this server holds about
-//! one email address or one IP address outside panel.db, and erasing it from
-//! the sources where that can be done safely.
-//!
-//! Search is read-only. Every source has a time limit and a size limit, and
-//! one that cannot be read answers with a note instead of failing the call.
-//! Erase replaces the subject inside nginx's log lines and the logs of
-//! finished tasks (an IP by its masked form, an email by `[erased]`) and
-//! touches nothing else: the journal cannot be edited, a ban is the
-//! operator's decision, and mailboxes belong to the Mailboxes page.
-//!
-//! The value is never passed to a shell. It reaches a regular expression and
-//! journalctl's --grep only escaped, and it is never written to the agent's
-//! own log (which is the journal this tool searches).
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::handlers::mail::mail_conn;
@@ -28,38 +13,20 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Samples per source, newest first.
 const MAX_SAMPLES: usize = 20;
-/// One sample is cut after this many characters.
 const MAX_SAMPLE_CHARS: usize = 500;
-/// A search stops reading one source after this long, and all of them after
-/// SEARCH_TOTAL_LIMIT (they run side by side, so the two rarely differ). The
-/// panel waits 280 s for the answer.
 const SEARCH_SOURCE_LIMIT: Duration = Duration::from_secs(45);
 const SEARCH_TOTAL_LIMIT: Duration = Duration::from_secs(60);
-/// Bytes of log text (after decompression) one file source reads at most.
 const SEARCH_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Log files one source looks at, newest first.
 const MAX_LOG_FILES: usize = 400;
-/// Matching journal lines read at most (mail_log.rs has the same limit).
 const JOURNAL_MAX_LINES: u64 = 200_000;
-/// One journal line is cut after this many bytes before it is looked at.
 const JOURNAL_MAX_LINE_BYTES: usize = 64 * 1024;
-/// Bytes of task logs read at most.
 const TASKS_MAX_BYTES: u64 = 512 * 1024 * 1024;
-/// The quick sources (fail2ban, the mail queue, a maildir's size).
 const QUICK_LIMIT: Duration = Duration::from_secs(10);
-/// An erase starts no new log file after this long ...
 const ERASE_SOFT_LIMIT: Duration = Duration::from_secs(120);
-/// ... and gives up on the file it is rewriting after this long. That file
-/// is then left exactly as it was. (nginx in front of the panel waits 300 s.)
 const ERASE_HARD_LIMIT: Duration = Duration::from_secs(240);
-/// How long nginx gets to reopen a log that was replaced under it.
 const REOPEN_WAIT: Duration = Duration::from_secs(15);
-/// A process that still writes to the replaced file after REOPEN_WAIT is
-/// followed for this long: what it writes there is copied to the new file.
 const FOLLOW_LIMIT: Duration = Duration::from_secs(30 * 60);
-/// Free space a rewrite wants on top of the size of the file.
 const REWRITE_HEADROOM: u64 = 32 * 1024 * 1024;
 
 const NGINX_LOG_DIR: &str = "/var/log/nginx";
@@ -68,10 +35,6 @@ const FAIL2BAN_DB: &str = "/var/lib/fail2ban/fail2ban.sqlite3";
 
 const JOURNAL_KEPT: &str =
     "The system journal cannot be edited; these lines go when the log retention removes them.";
-
-// ---------------------------------------------------------------------------
-// Request and response shapes (the privacy contract)
-// ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 pub struct SubjectReq {
@@ -91,14 +54,9 @@ pub struct EraseReq {
 pub struct SubjectSource {
     pub id: String,
     pub label: String,
-    /// Matching records: lines, rows, messages.
     pub count: u64,
-    /// Up to MAX_SAMPLES of them, newest first.
     pub samples: Vec<String>,
-    /// More may exist than were counted: a limit was reached or a part of
-    /// the source could not be read. The note says which.
     pub truncated: bool,
-    /// POST /privacy/subject/erase acts on this source.
     pub erasable: bool,
     pub note: String,
 }
@@ -106,8 +64,6 @@ pub struct SubjectSource {
 #[derive(Serialize)]
 pub struct SubjectReport {
     pub kind: &'static str,
-    /// The value as it was searched for (trimmed, lowercased, an address in
-    /// its usual text form).
     pub value: String,
     pub sources: Vec<SubjectSource>,
 }
@@ -116,7 +72,6 @@ pub struct SubjectReport {
 pub struct EraseOutcome {
     pub id: String,
     pub ok: bool,
-    /// Records really rewritten.
     pub changed: u64,
     pub detail: String,
 }
@@ -138,7 +93,6 @@ fn source(id: &str, label: &str, erasable: bool, note: impl Into<String>) -> Sub
     }
 }
 
-/// The source ids this agent knows, and whether erase acts on them.
 const SOURCES: [(&str, bool); 13] = [
     ("nginx_access", true),
     ("nginx_error", true),
@@ -155,10 +109,6 @@ const SOURCES: [(&str, bool); 13] = [
     ("task_logs", true),
 ];
 
-// ---------------------------------------------------------------------------
-// The subject: validation, exact matching, the replacement text
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Email,
@@ -167,32 +117,21 @@ enum Kind {
 
 #[derive(Clone)]
 enum Finder {
-    /// An escaped literal (or a few spellings of one), with the characters
-    /// around a hit checked in code.
     Literal { re: regex::bytes::Regex, email: bool },
-    /// IPv6 has many spellings of one address: every address-shaped token is
-    /// parsed and compared.
     V6(Ipv6Addr),
 }
 
 #[derive(Clone)]
 pub(crate) struct Subject {
     kind: Kind,
-    /// Normalised: what is searched for and echoed back.
     value: String,
     ip: Option<IpAddr>,
     finder: Finder,
-    /// What erase puts in its place.
     replacement: String,
 }
 
-/// Characters accepted in the local part besides letters, digits and the
-/// dot: what RFC 5321 allows without quoting, less `$`, the backtick and `|`,
-/// which no real address has.
 const EMAIL_LOCAL_EXTRA: &[u8] = b"!#%&'*+/=?^_{}~-";
 
-/// One email address, lowercased. Quoted local parts, display names, address
-/// lists and non-ASCII domains (give those in their xn-- form) are refused.
 fn parse_email(raw: &str) -> Result<String, &'static str> {
     const WHAT: &str = "enter one email address, like name@example.com";
     let email = raw.trim().to_ascii_lowercase();
@@ -216,8 +155,6 @@ fn parse_email(raw: &str) -> Result<String, &'static str> {
     Ok(email)
 }
 
-/// One IPv4 or IPv6 address. No range, no port, no brackets, no zone. An
-/// IPv4 address written as IPv6 (`::ffff:203.0.113.5`) is that IPv4 address.
 fn parse_ip(raw: &str) -> Result<IpAddr, &'static str> {
     const WHAT: &str = "enter one IPv4 or IPv6 address, like 203.0.113.5 or 2001:db8::1";
     let raw = raw.trim();
@@ -231,8 +168,6 @@ fn parse_ip(raw: &str) -> Result<IpAddr, &'static str> {
     Ok(ip)
 }
 
-/// The masked form of the privacy contract: IPv4 with the last octet zeroed,
-/// IPv6 cut to its first three groups.
 fn masked(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => {
@@ -246,7 +181,6 @@ fn masked(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// encodeURIComponent: how the address looks inside a query string.
 fn percent_encoded(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for b in s.bytes() {
@@ -259,8 +193,6 @@ fn percent_encoded(s: &str) -> String {
     out
 }
 
-/// The spellings of an email address a log line can have: as it is, with
-/// only the `@` percent-encoded, and fully percent-encoded.
 fn email_spellings(email: &str) -> Vec<String> {
     let mut out = vec![email.to_string()];
     for s in [email.replace('@', "%40"), percent_encoded(email)] {
@@ -271,14 +203,10 @@ fn email_spellings(email: &str) -> Vec<String> {
     out
 }
 
-/// All eight groups with their leading zeros, as the kernel logs an IPv6
-/// address (UFW's `SRC=`).
 fn v6_expanded(v6: &Ipv6Addr) -> String {
     v6.segments().iter().map(|g| format!("{g:04x}")).collect::<Vec<_>>().join(":")
 }
 
-/// A backslash before everything that is not a letter or a digit: in PCRE2
-/// (journalctl --grep) that always means the character itself.
 fn pcre_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for c in s.chars() {
@@ -342,14 +270,10 @@ impl Subject {
         }
     }
 
-    /// Erasing would put the same text back (an address that is already in
-    /// its masked form).
     fn is_its_own_replacement(&self) -> bool {
         self.value == self.replacement
     }
 
-    /// The next exact occurrence in `hay` at or after `from`, as a byte
-    /// range. `hay` starts at the start of a line.
     fn next_match(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> {
         match &self.finder {
             Finder::Literal { re, email } => {
@@ -369,7 +293,6 @@ impl Subject {
         }
     }
 
-    /// Call `on_line` with every line of `part` that holds the subject.
     fn matching_lines<'a>(&self, part: &'a [u8], mut on_line: impl FnMut(&'a [u8])) {
         let mut pos = 0;
         while let Some((s, e)) = self.next_match(part, pos) {
@@ -380,8 +303,6 @@ impl Subject {
         }
     }
 
-    /// `part` with every occurrence replaced, appended to `out`. Returns the
-    /// number of lines that changed.
     fn rewrite(&self, part: &[u8], out: &mut Vec<u8>) -> u64 {
         let mut lines = 0;
         let mut written = 0;
@@ -401,8 +322,6 @@ impl Subject {
         lines
     }
 
-    /// The pattern for `journalctl --grep`: only a first filter (it knows
-    /// nothing of what stands around a hit), every spelling escaped.
     fn journal_pattern(&self) -> String {
         let spellings = match (&self.kind, self.ip) {
             (Kind::Email, _) => email_spellings(&self.value),
@@ -414,15 +333,11 @@ impl Subject {
     }
 }
 
-/// `1.2.3.4` is not found inside `1.2.3.45`, `11.2.3.4`, `1.2.3.4.5` or a
-/// version number like `v1.2.3.4`. `::ffff:1.2.3.4` and `1.2.3.4:443` are
-/// that address.
 fn v4_bounds(hay: &[u8], s: usize, e: usize) -> bool {
     let before = s == 0 || !(hay[s - 1].is_ascii_alphanumeric() || hay[s - 1] == b'.');
     let after = match hay.get(e) {
         None => true,
         Some(b) if b.is_ascii_alphanumeric() => false,
-        // The end of a sentence, or a host name like 1.2.3.4.example.net.
         Some(b'.') => !hay.get(e + 1).is_some_and(|c| c.is_ascii_digit()),
         Some(_) => true,
     };
@@ -433,10 +348,6 @@ fn hex_val(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
 
-/// `jane@example.com` is not found inside `maryjane@example.com`,
-/// `mary.jane@example.com`, `jane@example.com.au` or `jane@example.community`.
-/// A percent-encoded character before it (`to%3Ajane%40example.com`) counts
-/// as the character it stands for.
 fn email_bounds(hay: &[u8], s: usize, e: usize) -> bool {
     let before = if s == 0 {
         true
@@ -460,10 +371,6 @@ fn is_v6_byte(b: u8) -> bool {
     b.is_ascii_hexdigit() || b == b':' || b == b'.'
 }
 
-/// The next token in `hay` that is an IPv6 address equal to `want`, in any
-/// spelling. A token is a whole run of hex digits, colons and dots, less a
-/// colon or dot of the sentence around it; so `2001:db8::1` is not found
-/// inside `2001:db8::12` or `1:2001:db8::1`, which are other addresses.
 fn next_v6(hay: &[u8], from: usize, want: &Ipv6Addr) -> Option<(usize, usize)> {
     let mut i = from;
     while i < hay.len() {
@@ -481,8 +388,6 @@ fn next_v6(hay: &[u8], from: usize, want: &Ipv6Addr) -> Option<(usize, usize)> {
             continue;
         }
         let (mut s, mut e) = (start, i);
-        // "from 2001:db8::1." and "2001:db8::1: refused", but not the `::`
-        // an address can end or start with.
         while e > s && (hay[e - 1] == b'.' || (hay[e - 1] == b':' && e - s >= 2 && hay[e - 2] != b':')) {
             e -= 1;
         }
@@ -500,10 +405,7 @@ fn next_v6(hay: &[u8], from: usize, want: &Ipv6Addr) -> Option<(usize, usize)> {
     None
 }
 
-/// A matching record as it is shown to an admin: one line, no control or
-/// direction-changing characters, at most MAX_SAMPLE_CHARS characters.
 fn clean_sample(raw: &[u8]) -> String {
-    // A line can be megabytes; only its beginning is ever shown.
     let cut = raw.len() > MAX_SAMPLE_CHARS * 4 + 64;
     let text = String::from_utf8_lossy(if cut { &raw[..MAX_SAMPLE_CHARS * 4 + 64] } else { raw });
     let mut kept: Vec<char> = text
@@ -523,15 +425,10 @@ fn clean_sample(raw: &[u8]) -> String {
     kept.into_iter().collect()
 }
 
-// ---------------------------------------------------------------------------
-// Log files: which ones, and reading them within limits
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Packed {
     Plain,
     Gzip,
-    /// Compressed with something else (logrotate's compresscmd): not read.
     Other,
 }
 
@@ -543,8 +440,6 @@ struct LogFile {
     mtime: SystemTime,
 }
 
-/// What logrotate leaves after a log's own name: nothing, `.1`, `-20261124`,
-/// and a compression suffix after either.
 fn rotation(rest: &str) -> Option<Packed> {
     let (rest, packed) = if let Some(r) = rest.strip_suffix(".gz") {
         (r, Packed::Gzip)
@@ -560,17 +455,12 @@ fn rotation(rest: &str) -> Option<Packed> {
     numbered.then_some(packed)
 }
 
-/// Which files of a directory are logs.
 #[derive(Clone, Copy)]
 enum Names {
-    /// Every `<anything>.log` and its rotations.
     AnyLog,
-    /// These base names and their rotations.
     Bases(&'static [&'static str]),
 }
 
-/// The log's own name and how the file is packed; None for a file that is
-/// not one of the logs.
 fn log_name(name: &str, names: Names) -> Option<(&str, Packed)> {
     if name.starts_with('.') {
         return None;
@@ -586,8 +476,6 @@ fn log_name(name: &str, names: Names) -> Option<(&str, Packed)> {
     }
 }
 
-/// The regular files of `dir` that are logs and whose own name `want`
-/// accepts, newest first. Links are not followed.
 fn list_logs(dir: &Path, names: Names, want: &dyn Fn(&str) -> bool) -> io::Result<Vec<LogFile>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -616,15 +504,10 @@ fn is_error_log(base: &str) -> bool {
     base.contains("error")
 }
 
-/// nginx's access logs in `dir` (every log there that is not an error log)
-/// or its error logs.
 fn nginx_logs(dir: &Path, errors: bool) -> io::Result<Vec<LogFile>> {
     list_logs(dir, Names::AnyLog, &|base| is_error_log(base) == errors)
 }
 
-/// Text logs outside nginx's directory that name addresses: rsyslog's copies
-/// of the journal, the firewall's and fail2ban's own logs, Rspamd, MariaDB
-/// and PostgreSQL.
 const SYSTEM_LOGS: [(&str, Names); 4] = [
     (
         "/var/log",
@@ -647,8 +530,6 @@ fn system_logs() -> Vec<LogFile> {
     out
 }
 
-/// A command the agent runs itself, without its secrets (exec.rs does the
-/// same for the ones that go through it).
 fn tool(cmd: &str) -> std::process::Command {
     let mut command = std::process::Command::new(cmd);
     for name in exec::AGENT_SECRET_ENV {
@@ -657,7 +538,6 @@ fn tool(cmd: &str) -> std::process::Command {
     command
 }
 
-/// A child that is killed and reaped when it goes out of scope.
 struct Kid(std::process::Child);
 
 impl Drop for Kid {
@@ -667,8 +547,6 @@ impl Drop for Kid {
     }
 }
 
-/// Open a log for reading without following a link. O_NONBLOCK so a FIFO put
-/// in its place cannot hang the open.
 fn open_log(path: &Path) -> io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -680,22 +558,17 @@ fn open_log(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// How reading a file ended.
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum End {
     Eof,
-    /// The caller had seen enough.
     Stopped,
     Time,
     Bytes,
 }
 
 const READ_CHUNK: usize = 1024 * 1024;
-/// A "line" longer than this is handed on in pieces.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 
-/// Hand `r` to `f` in pieces that end at a line end, until it ends, `f`
-/// returns false, `deadline` passes or `bytes_left` is used up.
 fn read_parts(
     r: &mut dyn Read,
     deadline: Instant,
@@ -741,8 +614,6 @@ fn read_parts(
     }
 }
 
-/// Read one log file (through `gzip -dc` when it is compressed; the file is
-/// gzip's standard input, its name never an argument).
 fn read_log(
     file: &LogFile,
     deadline: Instant,
@@ -788,11 +659,9 @@ struct FileHits {
     count: u64,
     samples: Vec<String>,
     truncated: bool,
-    /// What could not be read, and why a search stopped early.
     problems: Vec<String>,
 }
 
-/// Count the lines of `files` (newest first) that hold the subject.
 fn search_files(files: &[LogFile], subj: &Subject, deadline: Instant, max_bytes: u64) -> FileHits {
     let mut hits = FileHits::default();
     let mut bytes_left = max_bytes;
@@ -805,7 +674,6 @@ fn search_files(files: &[LogFile], subj: &Subject, deadline: Instant, max_bytes:
     }
     let files = &files[..files.len().min(MAX_LOG_FILES)];
     for (i, file) in files.iter().enumerate() {
-        // The last matching lines of this file are its newest.
         let room = MAX_SAMPLES - hits.samples.len();
         let mut newest: VecDeque<String> = VecDeque::with_capacity(room);
         let mut count = 0u64;
@@ -848,27 +716,16 @@ fn search_files(files: &[LogFile], subj: &Subject, deadline: Instant, max_bytes:
     hits
 }
 
-// ---------------------------------------------------------------------------
-// Erasing inside log files
-// ---------------------------------------------------------------------------
-
-/// What happened to the log files of one source.
 #[derive(Default, Debug)]
 struct ErasedFiles {
-    /// Lines rewritten.
     changed: u64,
-    /// Files that had such lines.
     files: u64,
-    /// Files that were left as they are, and why.
     problems: Vec<String>,
-    /// Things to know about files that were rewritten.
     notes: Vec<String>,
 }
 
 struct EraseLimits {
-    /// No new file is started after this.
     soft: Instant,
-    /// The file in work is given up after this.
     hard: Instant,
     reopen_wait: Duration,
 }
@@ -882,9 +739,6 @@ impl EraseLimits {
 
 fn erase_in_files(dir: &Path, files: &[LogFile], subj: &Subject, limits: &EraseLimits) -> ErasedFiles {
     let mut done = ErasedFiles::default();
-    // Files are created and renamed in `dir`: only in a real directory that
-    // is root's own (or the agent's, where it does not run as root). In one
-    // another user can write to, a name could be swapped under the rename.
     let trusted = std::fs::symlink_metadata(dir).is_ok_and(|m| {
         m.is_dir() && (m.uid() == 0 || m.uid() == nix::unistd::geteuid().as_raw()) && m.mode() & 0o022 == 0
     });
@@ -934,26 +788,6 @@ mod inplace {
     }
 }
 
-/// Rewriting a log file that a server may be writing to.
-///
-/// nginx holds its logs open and appends to them. Writing a corrected copy
-/// and renaming it over the log would lose every line nginx writes to the old
-/// file afterwards, and truncating the log in place loses the lines written
-/// between the copy and the truncation. So this does what logrotate's
-/// `create` mode does, without losing the tail:
-///
-/// 1. write the corrected copy next to the log, with the log's owner, mode
-///    and times;
-/// 2. swap the two names in one step (RENAME_EXCHANGE): the log's name is
-///    the copy now, and the old file, which nginx still writes to, has the
-///    temporary name;
-/// 3. tell nginx to reopen its logs (USR1, as logrotate's postrotate does)
-///    and wait until no process has the old file open for writing;
-/// 4. append what was written to the old file in the meantime to the new
-///    one, and delete the old file.
-///
-/// A rotated file nobody writes to takes the same path; steps 3 and 4 then
-/// find nothing to do. A `.gz` is unpacked, corrected and packed again.
 #[cfg(target_os = "linux")]
 mod inplace {
     use super::*;
@@ -967,19 +801,13 @@ mod inplace {
         pub note: Option<String>,
     }
 
-    /// Part of the temporary name of a copy (and, after the swap, of the old
-    /// file).
     const COPY_MARK: &str = ".vps-panel-erase.";
 
-    /// Old files a thread of this process is still following (see `follow`).
     fn followed() -> &'static Mutex<HashSet<PathBuf>> {
         static FOLLOWED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
         FOLLOWED.get_or_init(Default::default)
     }
 
-    /// Copies an agent that was stopped mid-erase left behind. One erase
-    /// runs at a time, so anything with the mark that is not being followed
-    /// is such a leftover; it holds log lines and must not stay.
     pub(super) fn remove_stale_copies(dir: &Path) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         let followed = followed().lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -991,8 +819,6 @@ mod inplace {
         }
     }
 
-    /// Device and inode, read the same way for our own files and for the
-    /// ones other processes hold (through /proc), so the two always compare.
     type FileId = (u64, u64);
 
     fn id_of_fd(pid: &str, fd: &str) -> Option<FileId> {
@@ -1026,7 +852,6 @@ mod inplace {
             .unwrap_or_default()
     }
 
-    /// The processes that have the file open for writing.
     pub(super) fn writers_of(id: FileId) -> Vec<Writer> {
         let mut out: Vec<Writer> = Vec::new();
         let me = std::process::id().to_string();
@@ -1042,15 +867,12 @@ mod inplace {
                 if id_of_fd(&pid, &fd) != Some(id) {
                     continue;
                 }
-                // "flags:\t0102001": octal open flags; the last digit is the
-                // access mode (1 write only, 2 read and write).
                 let writes = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))
                     .ok()
                     .and_then(|info| {
                         let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?.trim().to_string();
                         u32::from_str_radix(&flags, 8).ok()
                     })
-                    // Unreadable: assume it writes rather than lose its lines.
                     .is_none_or(|flags| flags & 3 != 0);
                 if writes {
                     if let Ok(pid) = pid.parse::<i32>() {
@@ -1063,17 +885,13 @@ mod inplace {
         out
     }
 
-    /// The only writer this knows how to ask to reopen its logs.
     fn can_reopen(w: &Writer) -> bool {
         w.comm == "nginx"
     }
 
-    /// USR1 to the nginx master of every writer: it reopens its logs and
-    /// tells its workers to (what `nginx -s reopen` and logrotate do).
     fn ask_to_reopen(writers: &[Writer]) {
         let mut masters: Vec<i32> = Vec::new();
         for w in writers.iter().filter(|w| can_reopen(w)) {
-            // "<pid> (<comm>) <state> <ppid> ...": the fields follow the last ')'.
             let parent = std::fs::read_to_string(format!("/proc/{}/stat", w.pid)).ok().and_then(|stat| {
                 stat.rsplit(')').next()?.split_whitespace().nth(1)?.parse::<i32>().ok()
             });
@@ -1090,15 +908,11 @@ mod inplace {
         }
     }
 
-    /// Swap two names in one step. Neither name is ever missing, so a server
-    /// reopening its log at that moment finds one of the two files.
     fn exchange(a: &Path, b: &Path) -> io::Result<()> {
         nix::fcntl::renameat2(None, a, None, b, nix::fcntl::RenameFlags::RENAME_EXCHANGE)
             .map_err(io::Error::from)
     }
 
-    /// The corrected copy while it is written; after the swap, the name of
-    /// the old file. Removed when it goes out of scope, unless kept.
     struct Copy {
         path: PathBuf,
         file: std::fs::File,
@@ -1124,8 +938,6 @@ mod inplace {
             Ok(copy)
         }
 
-        /// Give the copy the mode and times of the file it replaces and make
-        /// sure it is on disk.
         fn finish(&self, like: &std::fs::Metadata) -> io::Result<()> {
             self.file.set_permissions(std::fs::Permissions::from_mode(like.mode() & 0o7777))?;
             self.file.sync_data()?;
@@ -1147,7 +959,6 @@ mod inplace {
         let dir = file.path.parent().unwrap_or(Path::new("."));
         match nix::sys::statvfs::statvfs(dir) {
             Ok(vfs) => {
-                // The two are not u64 on every Linux.
                 #[allow(clippy::unnecessary_cast)]
                 let free = (vfs.blocks_available() as u64).saturating_mul(vfs.fragment_size() as u64);
                 if free < size.saturating_add(REWRITE_HEADROOM) {
@@ -1160,7 +971,6 @@ mod inplace {
                 }
                 Ok(())
             }
-            // Not knowing is no reason to refuse; a full disk fails the copy.
             Err(_) => Ok(()),
         }
     }
@@ -1177,14 +987,12 @@ mod inplace {
         }
         let src = match open_log(&file.path) {
             Ok(f) => f,
-            // Rotated away or deleted since the directory was listed.
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Rewritten { changed: 0, note: None }),
             Err(e) => return Err(fail(e)),
         };
         let meta = src.metadata().map_err(fail)?;
         let id = id_of(&src).map_err(fail)?;
 
-        // Most files hold nothing about the subject and are only read.
         let mut found = false;
         let mut unlimited = u64::MAX;
         let scanned = read_opened(src.try_clone().map_err(fail)?, file.packed, limits.hard, &mut unlimited, &mut |part| {
@@ -1237,8 +1045,6 @@ mod inplace {
             return Err(timed_out(name));
         }
         copy.file.sync_data().map_err(fail)?;
-        // What arrived during the copy and the sync, so the swap leaves
-        // little behind. The rest follows after the swap.
         let now = src.metadata().map_err(fail)?;
         if !copy_from(&src, &mut copied, now.len(), &mut &copy.file, subj, &mut changed, false, limits.hard)
             .map_err(fail)?
@@ -1252,12 +1058,8 @@ mod inplace {
             return Err(rotated(name));
         }
         exchange(&copy.path, &file.path).map_err(fail)?;
-        // From here on `copy.path` is the name of the old file.
 
         if id_of_path(&copy.path) != Some(id) {
-            // The log was rotated in the instant before the swap: what has
-            // the temporary name now was never read. Put it back; anything a
-            // server appended to the copy in between follows it there.
             if let Err(e) = exchange(&copy.path, &file.path) {
                 copy.keep = true;
                 return Err(format!(
@@ -1286,17 +1088,10 @@ mod inplace {
                 follow(src, id, copied, copy.path.clone(), file.path.clone(), subj.clone());
                 Ok(Rewritten { changed, note: Some(note) })
             }
-            // The old file goes with `copy`; what was copied is in place.
             Err(e) => Err(format!("{name}: the lines written during the rewrite could not all be carried over: {e}")),
         }
     }
 
-    /// Copy `src` from `*offset` up to `upto` to `out` with the subject
-    /// replaced: whole lines only, and the unfinished last one too when
-    /// `last`. `*offset` moves past what was copied. `upto` is the size the
-    /// file had when the caller looked: a server can append faster than this
-    /// copies, and a copy that chased the end would never finish.
-    /// Ok(false): the deadline passed.
     #[allow(clippy::too_many_arguments)]
     fn copy_from(
         src: &std::fs::File,
@@ -1327,7 +1122,6 @@ mod inplace {
                 Err(e) => return Err(e),
             };
             buf.truncate(old + n);
-            // `upto` reached, or the file is shorter than it was.
             let ended = n == 0;
             let cut = if ended {
                 if !last || buf.is_empty() {
@@ -1343,8 +1137,6 @@ mod inplace {
             };
             fixed.clear();
             *changed += subj.rewrite(&buf[..cut], &mut fixed);
-            // One write per piece: appended to a log that a server appends
-            // to as well, the lines of the two never mix.
             out.write_all(&fixed)?;
             *offset += cut as u64;
             buf.drain(..cut);
@@ -1354,7 +1146,6 @@ mod inplace {
         }
     }
 
-    /// Append what `old` has from `*offset` on to the log at `live`.
     fn carry_over(
         old: &std::fs::File,
         offset: &mut u64,
@@ -1365,7 +1156,6 @@ mod inplace {
     ) -> io::Result<()> {
         let meta = old.metadata()?;
         if meta.len() <= *offset {
-            // Nothing new: the log is not even opened, and keeps its times.
             return Ok(());
         }
         let opened = std::fs::OpenOptions::new()
@@ -1374,7 +1164,6 @@ mod inplace {
             .open(live);
         let mut out = match opened {
             Ok(f) => f,
-            // logrotate is between its rename and its create.
             Err(e) if e.kind() == io::ErrorKind::NotFound && !last => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let f = std::fs::OpenOptions::new()
@@ -1392,9 +1181,6 @@ mod inplace {
         copy_from(old, offset, meta.len(), &mut out, subj, changed, last, far).map(|_| ())
     }
 
-    /// The old file after the swap: ask its writers to reopen, carry over
-    /// what they still write to it, until nobody has it open for writing.
-    /// Ok(None) when that is so; Ok(Some(writer)) when `wait` passed first.
     fn retire(
         old: &std::fs::File,
         id: FileId,
@@ -1418,8 +1204,6 @@ mod inplace {
                     asked = Some(Instant::now());
                 }
             }
-            // Twice in a row: a process forked while /proc was being read
-            // is in the second reading.
             let last = quiet >= 2;
             carry_over(old, offset, live, subj, changed, last)?;
             if last {
@@ -1440,10 +1224,6 @@ mod inplace {
         }
     }
 
-    /// A writer that did not reopen in time: keep carrying its lines over on
-    /// a thread of its own, then delete the old file. What was already
-    /// copied is freed right away, so the erased lines are gone from the
-    /// disk even while the old file still has a name.
     fn follow(old: std::fs::File, id: FileId, mut offset: u64, old_path: PathBuf, live: PathBuf, subj: Subject) {
         if let Ok(len) = nix::libc::off_t::try_from(offset) {
             let _ = nix::fcntl::fallocate(
@@ -1462,8 +1242,6 @@ mod inplace {
             let _ = std::fs::remove_file(&old_path);
             followed().lock().unwrap_or_else(|e| e.into_inner()).remove(&old_path);
         };
-        // No thread to be had: the old file goes now, with what is still
-        // written to it.
         if let Err(e) = std::thread::Builder::new().name("log-follow".into()).spawn(work) {
             tracing::warn!("could not start a thread to follow a replaced log: {e}");
             let _ = std::fs::remove_file(&name);
@@ -1537,7 +1315,6 @@ mod inplace {
         }
         exchange(&copy.path, &file.path).map_err(fail)?;
         if id_of_path(&copy.path) != Some(id) {
-            // Rotated in the instant before the swap: put the other file back.
             if let Err(e) = exchange(&copy.path, &file.path) {
                 copy.keep = true;
                 return Err(format!(
@@ -1551,8 +1328,6 @@ mod inplace {
     }
 }
 
-/// One erase at a time. Held on the blocking thread that does the work, so
-/// a caller that gives up waiting does not let a second one start under it.
 static ERASE_RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn erased_files_outcome(id: &str, subj: &Subject, done: ErasedFiles) -> EraseOutcome {
@@ -1575,13 +1350,11 @@ fn erased_files_outcome(id: &str, subj: &Subject, done: ErasedFiles) -> EraseOut
     EraseOutcome { id: id.into(), ok: done.problems.is_empty(), changed: done.changed, detail }
 }
 
-/// `text` as a sentence: a capital first, a full stop last.
 fn sentence(text: &str) -> String {
     let text = text.trim();
     let mut out = String::with_capacity(text.len() + 1);
     let mut chars = text.chars();
     if let Some(first) = chars.next() {
-        // A file name keeps its case.
         if text.split_whitespace().next().is_some_and(|w| w.contains('.')) {
             out.push(first);
         } else {
@@ -1595,10 +1368,6 @@ fn sentence(text: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// The system journal
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum JournalClass {
     Mail,
@@ -1606,9 +1375,6 @@ enum JournalClass {
     Other,
 }
 
-/// Which service wrote a `journalctl -o short-iso` line
-/// (`<time> <host> <ident>[<pid>]: <text>`); None for the continuation of a
-/// message of several lines.
 fn journal_class(line: &str) -> Option<JournalClass> {
     if !line.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
@@ -1636,12 +1402,10 @@ struct JournalHits {
     ssh: Bucket,
     other: Bucket,
     truncated: bool,
-    /// Why the journal could not be read (to the end).
     problem: Option<String>,
 }
 
 impl JournalHits {
-    /// One line of journalctl's output, newest first.
     fn take(&mut self, line: &[u8], subj: &Subject, last_class: &mut JournalClass) {
         let text = String::from_utf8_lossy(line);
         let class = journal_class(&text).unwrap_or(*last_class);
@@ -1661,17 +1425,12 @@ impl JournalHits {
     }
 }
 
-/// How a streamed command ended.
 struct Streamed {
-    /// None: it was stopped (the deadline, or the caller had enough).
     exit: Option<i32>,
     timed_out: bool,
     stderr: String,
 }
 
-/// Run `cmd` and hand its output to `on_line` a line at a time (each cut at
-/// JOURNAL_MAX_LINE_BYTES) until it ends, `on_line` returns false or
-/// `deadline` passes. Err: it could not be started.
 async fn stream_lines(
     cmd: &str,
     args: &[String],
@@ -1746,13 +1505,8 @@ async fn stream_lines(
     Ok(Streamed { exit, timed_out, stderr })
 }
 
-/// Every journal line that holds the subject, newest first, sorted by the
-/// service that wrote it. `extra` selects another journal (tests).
 async fn search_journal(subj: &Subject, deadline: tokio::time::Instant, extra: &[&str]) -> JournalHits {
     let mut hits = JournalHits::default();
-    // With --grep journalctl itself leaves out every entry that cannot
-    // match; the lines it prints are still checked here. A journalctl built
-    // without pattern matching prints its newest lines instead.
     for grep in [true, false] {
         hits = JournalHits::default();
         let mut args: Vec<String> =
@@ -1784,7 +1538,6 @@ async fn search_journal(subj: &Subject, deadline: tokio::time::Instant, extra: &
         }
         match ran.exit {
             Some(0) => {}
-            // With --grep, 1 and no message is "no entry matched".
             Some(1) if ran.stderr.trim().is_empty() => {}
             Some(_) => {
                 let why = ran.stderr.lines().next().unwrap_or("").replace(&subj.value, "the value");
@@ -1825,8 +1578,6 @@ fn journal_sources(subj: &Subject, hits: JournalHits) -> Vec<SubjectSource> {
     add("journal_mail", "Mail server log (journal)", "Postfix and Dovecot lines in the system journal.", mail);
     match subj.kind {
         Kind::Ip => add("journal_ssh", "SSH log (journal)", "SSH server lines in the system journal.", ssh),
-        // An SSH line can only hold an email address by accident (a login
-        // name); it is listed with the rest.
         Kind::Email => {
             other.count += ssh.count;
             other.samples.extend(ssh.samples);
@@ -1842,11 +1593,6 @@ fn journal_sources(subj: &Subject, hits: JournalHits) -> Vec<SubjectSource> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// fail2ban
-// ---------------------------------------------------------------------------
-
-/// The jails of `fail2ban-client status` (firewall.rs reads the same line).
 fn fail2ban_jails(status: &str) -> Vec<String> {
     status
         .lines()
@@ -1861,7 +1607,6 @@ fn fail2ban_jails(status: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether `fail2ban-client status <jail>` lists the address as banned.
 fn fail2ban_bans(status: &str, ip: IpAddr) -> bool {
     status
         .lines()
@@ -1871,7 +1616,6 @@ fn fail2ban_bans(status: &str, ip: IpAddr) -> bool {
         })
 }
 
-/// One line per jail that holds the address in fail2ban's database.
 fn fail2ban_records(db: &Path, ip: &str) -> rusqlite::Result<Vec<(String, String)>> {
     use rusqlite::OpenFlags;
     let conn = rusqlite::Connection::open_with_flags(
@@ -1971,19 +1715,11 @@ async fn search_fail2ban(subj: &Subject) -> SubjectSource {
     s
 }
 
-// ---------------------------------------------------------------------------
-// Mail: mailbox, forwarders, stored mail, the trash, the queue
-// ---------------------------------------------------------------------------
-
-/// The maildir of an address (Dovecot's `%d/%n` under /var/vmail), when the
-/// address is one a mailbox here can have.
 fn maildir_of(email: &str) -> Option<PathBuf> {
     let (_, local, domain) = crate::handlers::mail::mailbox_parts(email).ok()?;
     Some(PathBuf::from(format!("/var/vmail/{domain}/{local}")))
 }
 
-/// Files and bytes under `dir`, without following links. The bool is false
-/// when the walk stopped at `deadline` or after `max_entries`.
 fn folder_usage(dir: &Path, deadline: Instant, max_entries: u64) -> (u64, u64, bool) {
     let (mut files, mut bytes, mut seen) = (0u64, 0u64, 0u64);
     let mut todo = vec![dir.to_path_buf()];
@@ -2105,8 +1841,6 @@ fn search_maildir(subj: &Subject, deadline: Instant) -> SubjectSource {
     s
 }
 
-/// Trash entries that are the maildir of this address (a deleted mailbox's
-/// mail is kept there, see mail.rs::delete_mailbox).
 fn search_trash(trash: &Path, subj: &Subject) -> SubjectSource {
     let days = crate::handlers::files::TRASH_RETENTION_DAYS;
     let mut s = source(
@@ -2138,8 +1872,6 @@ fn search_trash(trash: &Path, subj: &Subject) -> SubjectSource {
     s
 }
 
-/// One line of `postqueue -j`: a description of the message when the
-/// address is its sender or one of its recipients.
 fn queue_line(line: &[u8], email: &str) -> Option<String> {
     let msg: serde_json::Value = serde_json::from_slice(line).ok()?;
     let is = |v: Option<&serde_json::Value>| v.and_then(|a| a.as_str()).is_some_and(|a| a.eq_ignore_ascii_case(email));
@@ -2201,10 +1933,6 @@ async fn search_mail_queue(subj: &Subject) -> SubjectSource {
     s
 }
 
-// ---------------------------------------------------------------------------
-// Task logs (the `tasks` table of panel.db, which the agent writes)
-// ---------------------------------------------------------------------------
-
 fn task_logs_source(subj: &Subject) -> SubjectSource {
     source(
         "task_logs",
@@ -2223,8 +1951,6 @@ fn task_logs_source(subj: &Subject) -> SubjectSource {
     )
 }
 
-/// A connection of its own, so a long read does not hold the one the task
-/// tracker writes through.
 fn open_panel_db(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
     use rusqlite::OpenFlags;
     let conn = rusqlite::Connection::open_with_flags(
@@ -2304,15 +2030,11 @@ fn erase_tasks(db: &Path, subj: &Subject, deadline: Instant) -> EraseOutcome {
             if lines == 0 {
                 continue;
             }
-            // A running task writes its whole log again every two seconds.
             if status == "pending" || status == "running" {
                 *running += 1;
                 continue;
             }
-            // The replacement is ASCII put where ASCII was.
             let Ok(fixed) = String::from_utf8(fixed) else { continue };
-            // Only if the log is still what was read (a self-update's row
-            // gets a last line appended after it has ended).
             let n = conn.execute(
                 "UPDATE tasks SET log_blob = ?1 WHERE id = ?2 AND log_blob = ?3",
                 rusqlite::params![fixed, id, log],
@@ -2355,12 +2077,6 @@ fn erase_tasks(db: &Path, subj: &Subject, deadline: Instant) -> EraseOutcome {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Putting a report together
-// ---------------------------------------------------------------------------
-
-/// Whether the panel is set to mask addresses in new log lines
-/// (`privacy.log_ip`, which the privacy module applies to nginx).
 fn masking_is_on(state: &AppState) -> bool {
     state
         .panel_db
@@ -2409,7 +2125,6 @@ fn file_source(mut s: SubjectSource, dir: Option<&Path>, listed: io::Result<Vec<
     s
 }
 
-/// The two nginx sources for the logs in `dir`.
 fn search_nginx(dir: &Path, subj: &Subject, masking: bool, deadline: Instant) -> Vec<SubjectSource> {
     let mut out = Vec::new();
     for errors in [false, true] {
@@ -2478,14 +2193,11 @@ fn unread(id: &str, label: &str, erasable: bool) -> SubjectSource {
     s
 }
 
-/// POST /privacy/subject/search
 pub async fn search(
     State(state): State<AppState>,
     Json(req): Json<SubjectReq>,
 ) -> AgentResult<Json<SubjectReport>> {
     let subj = Subject::parse(&req.kind, &req.value)?;
-    // Each source stops SEARCH_SOURCE_LIMIT after it started, and all of
-    // them at `overall` (a source can wait for a free thread first).
     let overall = Instant::now() + SEARCH_TOTAL_LIMIT;
     let limit = move |each: Duration| overall.min(Instant::now() + each);
     let masking = masking_is_on(&state);
@@ -2535,7 +2247,6 @@ pub async fn search(
     match subj.kind {
         Kind::Ip => sources.extend(by_kind),
         Kind::Email => {
-            // mailboxes, forwarders, then what is on disk, then the queue.
             sources.extend(by_kind.by_ref().take(2));
             sources.extend(on_disk.unwrap_or_else(|_| {
                 vec![
@@ -2550,7 +2261,6 @@ pub async fn search(
     Ok(Json(SubjectReport { kind: subj.kind_str(), value: subj.value.clone(), sources }))
 }
 
-/// POST /privacy/subject/erase
 pub async fn erase(
     State(state): State<AppState>,
     Json(req): Json<EraseReq>,
@@ -2578,7 +2288,6 @@ pub async fn erase(
         .await
         .map_err(|e| AgentError::Other(anyhow::anyhow!("erase task: {e}")))?
         .ok_or_else(|| AgentError::Conflict("Another erase is still running. Try again when it has finished.".into()))?;
-    // Without the value: this line goes to the journal.
     tracing::info!(
         kind = %req.kind,
         sources = results.len(),
@@ -2686,8 +2395,6 @@ mod tests {
 
     const NO_DB: &str = "/nonexistent/panel.db";
 
-    // --- validation ---------------------------------------------------------
-
     #[test]
     fn one_email_address_is_accepted_and_lowercased() {
         assert_eq!(email("jane@example.com").value, "jane@example.com");
@@ -2728,7 +2435,6 @@ mod tests {
         assert_eq!(ip("2001:DB8::1").value, "2001:db8::1");
         assert_eq!(ip("2001:0db8:0000:0000:0000:0000:0000:0001").value, "2001:db8::1");
         assert_eq!(ip("2001:db8:0:0:0:0:0:1").value, "2001:db8::1");
-        // An IPv4 address in IPv6 clothes is searched as the IPv4 address.
         assert_eq!(ip("::ffff:203.0.113.5").value, "203.0.113.5");
         assert_eq!(ip("::FFFF:CB00:7105").value, "203.0.113.5");
         assert_eq!(ip("127.0.0.1").value, "127.0.0.1");
@@ -2752,7 +2458,6 @@ mod tests {
         }
         assert!(matches!(Subject::parse("phone", "203.0.113.5"), Err(AgentError::Invalid(_))));
         assert!(matches!(Subject::parse("", "jane@example.com"), Err(AgentError::Invalid(_))));
-        // The kind decides: an address of the other kind is not guessed at.
         assert!(Subject::parse("ip", "jane@example.com").is_err());
         assert!(Subject::parse("email", "203.0.113.5").is_err());
     }
@@ -2761,8 +2466,6 @@ mod tests {
     fn the_masked_form_is_the_one_of_the_contract() {
         assert_eq!(ip("203.0.113.87").replacement, "203.0.113.0");
         assert_eq!(ip("2001:db8:85a3:8d3::7").replacement, "2001:db8:85a3::");
-        // Parsed, the last five groups zeroed, printed in the shortest form
-        // (as the panel does it), not cut out of the text.
         assert_eq!(ip("2001:0:0:1::5").replacement, "2001::");
         assert_eq!(ip("2001:0db8:85A3:08d3:0000:0000:0000:0007").replacement, "2001:db8:85a3::");
         assert_eq!(ip("2001:db8::1").replacement, "2001:db8::");
@@ -2775,8 +2478,6 @@ mod tests {
         assert!(ip("2001:db8:85a3::").is_its_own_replacement());
         assert!(!ip("203.0.113.87").is_its_own_replacement());
     }
-
-    // --- exact matching -----------------------------------------------------
 
     #[test]
     fn an_ipv4_address_is_found_where_it_stands_as_an_address() {
@@ -2814,12 +2515,10 @@ mod tests {
         ] {
             assert!(!found(&s, line), "{line:?}");
         }
-        // Every one of these is another address; the dot is not "any character".
         let s = ip("203.0.113.5");
         for line in ["203.0.113.55", "203.0.113.50", "1203.0.113.5", "203.0.113.5.7", "203a0b113c5", "20300113050"] {
             assert!(!found(&s, line), "{line:?}");
         }
-        // A rejected hit does not hide a real one later in the line.
         assert!(found(&ip("1.2.3.4"), "11.2.3.4 then 1.2.3.45 then 1.2.3.4"));
         assert_eq!(erased(&ip("1.2.3.4"), "11.2.3.4 1.2.3.45 1.2.3.4\n").0, "11.2.3.4 1.2.3.45 1.2.3.0\n");
     }
@@ -2850,7 +2549,6 @@ mod tests {
         }
         assert!(found(&ip("2001:db8:85a3::"), "prefix 2001:db8:85a3:: seen"));
         assert!(found(&ip("::1"), "client: ::1, server"));
-        // An address with an IPv4 tail, as inet_ntop prints some of them.
         assert!(found(&ip("64:ff9b::cb00:7105"), "from 64:ff9b::203.0.113.5 port 1"));
     }
 
@@ -2869,14 +2567,12 @@ mod tests {
         assert!(!found(&ip("::1"), "10:00:01"));
     }
 
-    /// nginx on a dual-stack socket logs an IPv4 visitor as `::ffff:a.b.c.d`.
     #[test]
     fn an_ipv4_mapped_address_is_the_ipv4_address() {
         let s = ip("203.0.113.87");
         let line = "::ffff:203.0.113.87 - - [24/Nov/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 5\n";
         assert!(found(&s, line));
         assert_eq!(erased(&s, line).0, "::ffff:203.0.113.0 - - [24/Nov/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 5\n");
-        // Asked for in its IPv6 form, it is the same subject.
         let mapped = ip("::ffff:203.0.113.87");
         assert_eq!(mapped.value, "203.0.113.87");
         assert!(found(&mapped, line) && found(&mapped, "203.0.113.87 - -"));
@@ -2923,7 +2619,6 @@ mod tests {
         ] {
             assert!(!found(&s, line), "{line:?}");
         }
-        // The dots of the address are dots.
         assert!(!found(&email("j.ne@example.com"), "jane@example.com"));
         assert!(!found(&email("jane@example.com"), "jane@exampleXcom"));
         assert!(found(&s, "maryjane@example.com and jane@example.com"));
@@ -2946,10 +2641,8 @@ mod tests {
              ::ffff:203.0.113.0 - - [t] \"GET /b HTTP/1.1\" 200 5\n\
              203.0.113.870 - - [t]\n"
         );
-        // Lines, not occurrences.
         assert_eq!(lines, 3);
         assert_eq!(out.lines().count(), log.lines().count());
-        // Twice is harmless.
         assert_eq!(erased(&s, &out), (out.clone(), 0));
 
         let s = ip("2001:db8:85a3:8d3::7");
@@ -2974,7 +2667,6 @@ mod tests {
         );
         assert_eq!(lines, 1);
         assert_eq!(erased(&s, &out), (out.clone(), 0));
-        // Bytes that are not UTF-8 pass through untouched.
         let raw = b"\xff\xfe 203.0.113.87 \xc3\x28\n".to_vec();
         let mut out = Vec::new();
         assert_eq!(ip("203.0.113.87").rewrite(&raw, &mut out), 1);
@@ -2990,8 +2682,6 @@ mod tests {
         assert_eq!(lines, vec![&b"a 203.0.113.87 b 203.0.113.87"[..], b"203.0.113.87", b"last 203.0.113.87"]);
     }
 
-    // --- escaping -----------------------------------------------------------
-
     #[test]
     fn the_journal_pattern_is_escaped() {
         assert_eq!(pcre_escape("jane.doe+x@example.com"), r"jane\.doe\+x\@example\.com");
@@ -3006,7 +2696,6 @@ mod tests {
             email("jane+x@example.com").journal_pattern(),
             r"(?:jane\+x\@example\.com|jane\+x\%40example\.com|jane\%2Bx\%40example\.com)"
         );
-        // Every character a validated value can have, escaped or alphanumeric.
         let all = email("a!#%&'*+/=?^_{}~-.z@example.com").journal_pattern();
         let inner = &all[3..all.len() - 1];
         let mut chars = inner.chars();
@@ -3029,8 +2718,6 @@ mod tests {
         assert_eq!(v6_expanded(&"2001:db8::1".parse().unwrap()), "2001:0db8:0000:0000:0000:0000:0000:0001");
     }
 
-    // --- samples ------------------------------------------------------------
-
     #[test]
     fn samples_are_one_clean_line_of_at_most_500_characters() {
         assert_eq!(clean_sample(b"a\tb\x1b[31mc\r\n\0d\x7f"), "a b[31mcd");
@@ -3046,13 +2733,10 @@ mod tests {
         assert!(wide.ends_with('…'));
         let huge = clean_sample(&vec![b'a'; 8 * 1024 * 1024]);
         assert_eq!(huge.chars().count(), 500);
-        // Control characters do not count towards the limit.
         let mut noisy = "\x07".repeat(300);
         noisy.push_str(&"y".repeat(400));
         assert_eq!(clean_sample(noisy.as_bytes()), "y".repeat(400));
     }
-
-    // --- log files ----------------------------------------------------------
 
     #[test]
     fn log_names_and_their_rotations() {
@@ -3085,7 +2769,6 @@ mod tests {
     fn reading_stops_at_the_byte_limit_and_at_the_deadline() {
         let line = b"0123456789 0123456789 0123456789\n";
         let data: Vec<u8> = line.iter().copied().cycle().take(line.len() * 200_000).collect();
-        // All of it, in pieces that end at a line end.
         let (mut seen, mut left) = (0usize, u64::MAX);
         let end = read_parts(&mut &data[..], far(), &mut left, &mut |part| {
             assert_eq!(part.last(), Some(&b'\n'));
@@ -3094,7 +2777,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!((end, seen), (End::Eof, data.len()));
-        // The byte limit.
         let (mut seen, mut left) = (0usize, 1_000_000u64);
         let end = read_parts(&mut &data[..], far(), &mut left, &mut |part| {
             seen += part.len();
@@ -3103,14 +2785,11 @@ mod tests {
         .unwrap();
         assert_eq!(end, End::Bytes);
         assert!(seen <= 1_000_000 && seen > 900_000, "{seen}");
-        // The deadline.
         let mut left = u64::MAX;
         let end = read_parts(&mut &data[..], Instant::now(), &mut left, &mut |_| Ok(true)).unwrap();
         assert_eq!(end, End::Time);
-        // The caller has seen enough.
         let mut left = u64::MAX;
         assert_eq!(read_parts(&mut &data[..], far(), &mut left, &mut |_| Ok(false)).unwrap(), End::Stopped);
-        // A last line without a line end, and a "line" longer than MAX_LINE.
         let mut got = Vec::new();
         let mut left = u64::MAX;
         read_parts(&mut &b"one\ntwo"[..], far(), &mut left, &mut |p| {
@@ -3129,9 +2808,6 @@ mod tests {
         assert_eq!(seen, blob.len());
     }
 
-    /// access.log (newest), access.log.1, access.log.2.gz, error.log, and
-    /// things that are not logs. Every access log has `per_file` lines of the
-    /// subject among others.
     fn nginx_dir(name: &str, per_file: usize) -> PathBuf {
         let dir = scratch(name);
         let body = |tag: &str| {
@@ -3173,16 +2849,13 @@ mod tests {
         assert_eq!(hits.count, 90);
         assert!(!hits.truncated && hits.problems.is_empty(), "{:?}", hits.problems);
         assert_eq!(hits.samples.len(), MAX_SAMPLES);
-        // The newest file's last line first.
         assert_eq!(hits.samples[0], "203.0.113.87 - - [t] \"GET /live/29 HTTP/1.1\" 200 1 \"-\" \"UA\"");
         assert!(hits.samples[19].contains("/live/10 "));
-        // The neighbour address is not this one.
         assert_eq!(search_files(&files, &ip("203.0.113.8"), far(), u64::MAX).count, 90);
         assert_eq!(search_files(&files, &ip("203.0.113.9"), far(), u64::MAX).count, 0);
         assert_eq!(search_files(&files, &email("jane@example.com"), far(), u64::MAX).count, 90);
         assert_eq!(search_files(&files, &email("ane@example.com"), far(), u64::MAX).count, 0);
 
-        // With fewer than twenty in the newest file, older files fill up.
         let dir2 = nginx_dir("search-few", 3);
         let files2 = nginx_logs(&dir2, false).unwrap();
         let hits = search_files(&files2, &ip("203.0.113.87"), far(), u64::MAX);
@@ -3199,16 +2872,13 @@ mod tests {
         let dir = nginx_dir("limits", 2000);
         let files = nginx_logs(&dir, false).unwrap();
         let s = ip("203.0.113.87");
-        // The byte limit ends it inside the first file.
         let hits = search_files(&files, &s, far(), 20_000);
         assert!(hits.truncated);
         assert!(hits.count > 0 && hits.count < 2000, "{}", hits.count);
         assert!(hits.problems[0].contains("3 older files not read to the end"), "{:?}", hits.problems);
-        // The deadline.
         let hits = search_files(&files, &s, Instant::now(), u64::MAX);
         assert!(hits.truncated && hits.count == 0);
         assert!(hits.problems[0].contains("time limit"), "{:?}", hits.problems);
-        // A broken archive and a format that is not read: the rest still is.
         std::fs::write(dir.join("access.log.3.gz"), b"\x1f\x8b\x08\x00 not gzip at all").unwrap();
         std::fs::write(dir.join("access.log.4.zst"), b"203.0.113.87\n").unwrap();
         let files = nginx_logs(&dir, false).unwrap();
@@ -3218,11 +2888,9 @@ mod tests {
         let all = hits.problems.join(" | ");
         assert!(all.contains("access.log.3.gz is not a complete gzip file"), "{all}");
         assert!(all.contains("access.log.4.zst is compressed in a format that is not read here"), "{all}");
-        // A directory that is not there is an empty source with a note.
         let gone = search_nginx(&dir.join("missing"), &s, false, far());
         assert_eq!(gone.len(), 2);
         assert!(gone.iter().all(|g| g.count == 0 && !g.truncated && g.note.contains("There is no ")));
-        // Masking in new lines is mentioned where it matters.
         let masked = search_nginx(&dir, &s, true, far());
         assert!(masked[0].note.contains("mask addresses in new log lines, which then show 203.0.113.0"), "{}", masked[0].note);
         assert!(!search_nginx(&dir, &s, false, far())[0].note.contains("mask addresses in new"));
@@ -3292,26 +2960,22 @@ mod tests {
                 }
             }
         }
-        // Nothing else in the directory was touched.
         assert_eq!(file_id(&dir.join("error.log")), error_id);
         assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), notes);
         assert_eq!(std::fs::read(dir.join(".access.log.swp")).unwrap(), b"203.0.113.87\n");
         no_copies_left(&dir);
         assert_eq!(search_files(&nginx_logs(&dir, false).unwrap(), &s, far(), u64::MAX).count, 0);
 
-        // A second time finds nothing and rewrites nothing.
         let ids: Vec<(u64, u64)> = before.iter().map(|b| file_id(&b.0)).collect();
         let again = erase_source("nginx_access", &s, &dir, Path::new(NO_DB));
         assert_eq!((again.ok, again.changed, again.detail.as_str()), (true, 0, "No line holds it."));
         assert_eq!(before.iter().map(|b| file_id(&b.0)).collect::<Vec<_>>(), ids);
 
-        // The error log is its own source.
         let out = erase_source("nginx_error", &s, &dir, Path::new(NO_DB));
         assert_eq!((out.ok, out.changed), (true, 1), "{}", out.detail);
         let errors = std::fs::read_to_string(dir.join("error.log")).unwrap();
         assert!(errors.contains("client: 203.0.113.0, server") && errors.contains("client: 198.51.100.7,"));
 
-        // An email in the query string, in all three files.
         let out = erase_source("nginx_access", &email("jane@example.com"), &dir, Path::new(NO_DB));
         assert_eq!((out.ok, out.changed), (true, 1500), "{}", out.detail);
         assert!(std::fs::read_to_string(dir.join("access.log")).unwrap().contains("?e=[erased] HTTP/1.1"));
@@ -3323,10 +2987,8 @@ mod tests {
     fn erase_leaves_alone_what_it_cannot_rewrite_safely() {
         let dir = nginx_dir("erase-refuse", 5);
         let s = ip("203.0.113.87");
-        // A process that is not nginx has the live log open for writing.
         let log = std::fs::OpenOptions::new().append(true).open(dir.join("access.log")).unwrap();
         let mut holder = Kid(std::process::Command::new("sleep").arg("60").stdout(log).spawn().unwrap());
-        // Broken and unsupported archives.
         std::fs::write(dir.join("access.log.3.gz"), b"\x1f\x8b\x08\x00 not gzip at all").unwrap();
         std::fs::write(dir.join("access.log.4.zst"), b"203.0.113.87\n").unwrap();
         let live = std::fs::read(dir.join("access.log")).unwrap();
@@ -3334,7 +2996,6 @@ mod tests {
 
         let out = erase_source("nginx_access", &s, &dir, Path::new(NO_DB));
         assert!(!out.ok);
-        // The two files that could be rewritten were.
         assert_eq!(out.changed, 10, "{}", out.detail);
         assert!(out.detail.contains("access.log is open for writing by sleep (pid "), "{}", out.detail);
         assert!(out.detail.contains("access.log.3.gz is not a complete gzip file"), "{}", out.detail);
@@ -3343,7 +3004,6 @@ mod tests {
         assert_eq!(file_id(&dir.join("access.log")), live_id);
         no_copies_left(&dir);
 
-        // Once the writer is gone the same call finishes the job.
         let _ = holder.0.kill();
         let _ = holder.0.wait();
         std::fs::remove_file(dir.join("access.log.3.gz")).unwrap();
@@ -3351,7 +3011,6 @@ mod tests {
         let out = erase_source("nginx_access", &s, &dir, Path::new(NO_DB));
         assert_eq!((out.ok, out.changed), (true, 5), "{}", out.detail);
 
-        // Sources that are not erasable, unknown ones, and a masked address.
         for id in ["journal_mail", "journal_ssh", "fail2ban", "mailboxes", "forwarders", "maildir", "system_logs"] {
             let out = erase_source(id, &s, &dir, Path::new(NO_DB));
             assert_eq!((out.ok, out.changed), (false, 0), "{id}");
@@ -3363,11 +3022,9 @@ mod tests {
         let out = erase_source("nginx_access", &ip("203.0.113.0"), &dir, Path::new(NO_DB));
         assert_eq!((out.ok, out.changed), (true, 0));
         assert!(out.detail.contains("already a masked address"));
-        // A leftover copy from an agent that was stopped mid-erase goes.
         std::fs::write(dir.join(".access.log.vps-panel-erase.0123456789ab"), "203.0.113.87\n").unwrap();
         erase_source("nginx_access", &s, &dir, Path::new(NO_DB));
         no_copies_left(&dir);
-        // In a directory others can write to, nothing is rewritten.
         std::fs::write(dir.join("access.log"), "203.0.113.87 - -\n").unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         let out = erase_source("nginx_access", &s, &dir, Path::new(NO_DB));
@@ -3380,9 +3037,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A stand-in for nginx: a shell under the name `nginx` that appends
-    /// numbered lines to `log`, some ten thousand a second, until it is
-    /// stopped, and reopens the log by name on USR1 unless `stubborn`.
     #[cfg(target_os = "linux")]
     fn fake_nginx(dir: &Path, log: &Path, stubborn: bool) -> Kid {
         let bin = dir.join("nginx");
@@ -3406,8 +3060,6 @@ mod tests {
         assert!(writer.0.wait().unwrap().success());
     }
 
-    /// The request numbers in the log, and how many lines have the masked
-    /// address. Every number from 1 to the last must be there exactly once.
     #[cfg(target_os = "linux")]
     fn requests_logged(log: &Path) -> (u32, u64) {
         let text = std::fs::read_to_string(log).unwrap();
@@ -3438,7 +3090,6 @@ mod tests {
         let log = logs.join("access.log");
         std::fs::write(&log, "198.51.100.7 - - old\n203.0.113.87 - - old\n").unwrap();
         let mut writer = fake_nginx(&dir, &log, false);
-        // Let it get going, then erase under it, three times.
         let s = ip("203.0.113.87");
         let mut changed = 0;
         for _ in 0..3 {
@@ -3453,8 +3104,6 @@ mod tests {
         stop(&mut writer);
         let (last, masked) = requests_logged(&log);
         assert!(last > 1000 && masked > 100 && masked < u64::from(last), "{last} lines, {masked} masked");
-        // `changed` is exactly the lines that now have the masked address
-        // (the one old line and the requests).
         assert_eq!(changed, masked + 1);
         assert!(std::fs::read_to_string(&log).unwrap().starts_with("198.51.100.7 - - old\n203.0.113.0 - - old\n"));
         no_copies_left(&logs);
@@ -3482,7 +3131,6 @@ mod tests {
         let out = erased_files_outcome("nginx_access", &ip("203.0.113.87"), done);
         assert!(out.ok && out.changed > 0);
 
-        // The writer still writes to the old file; its lines keep arriving.
         let at_erase = std::fs::read_to_string(&log).unwrap().lines().count();
         std::thread::sleep(Duration::from_millis(400));
         assert!(std::fs::read_to_string(&log).unwrap().lines().count() > at_erase);
@@ -3495,14 +3143,10 @@ mod tests {
         }
         let (last, masked) = requests_logged(&log);
         assert_eq!(u64::from(last), masked);
-        // Everything that went through the erase or the follower is masked.
         assert!(!std::fs::read_to_string(&log).unwrap().contains("203.0.113.87"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    // --- the journal --------------------------------------------------------
-
-    /// `journalctl -o short-iso -r` output as a server has it, newest first.
     const JOURNAL: &str = "\
 2026-11-24T12:10:00+0100 vps sshd[4321]: Disconnected from authenticating user root 203.0.113.5 port 40022 [preauth]
 2026-11-24T12:09:58+0100 vps sshd[4321]: Failed password for root from 203.0.113.5 port 40022 ssh2
@@ -3539,11 +3183,9 @@ mod tests {
         assert_eq!(journal_class(""), None);
 
         let hits = journal_hits(&ip("203.0.113.5"));
-        // .55 and .50 are other addresses.
         assert_eq!((hits.mail.count, hits.ssh.count, hits.other.count), (2, 2, 3));
         assert!(hits.ssh.samples[0].contains("Disconnected from authenticating user root 203.0.113.5"));
         assert!(hits.mail.samples[0].contains("imap-login"));
-        // The second line of an app's message belongs to that app.
         assert_eq!(hits.other.samples[2], "    at handler (203.0.113.5)");
         let sources = journal_sources(&ip("203.0.113.5"), hits);
         let ids: Vec<&str> = sources.iter().map(|s| s.id.as_str()).collect();
@@ -3558,7 +3200,6 @@ mod tests {
         assert_eq!(ids, ["journal_mail", "journal_other"]);
         assert!(sources[1].samples[0].contains("vps-panel-agent"));
 
-        // A journal that could not be read to the end says so on each source.
         let cut = JournalHits { truncated: true, problem: Some("the search stopped at its time limit".into()), ..Default::default() };
         let sources = journal_sources(&ip("203.0.113.5"), cut);
         assert!(sources.iter().all(|s| s.truncated && s.count == 0 && s.note.ends_with("The search stopped at its time limit.")));
@@ -3566,7 +3207,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_is_read_line_by_line_within_its_limits() {
-        // Long lines are cut, the count is honoured, the rest is not waited for.
         let args = ["-c".to_string(), "head -c 200000 /dev/zero | tr '\\0' x; echo; echo two; echo three; sleep 30".to_string()];
         let mut lines: Vec<usize> = Vec::new();
         let started = Instant::now();
@@ -3579,7 +3219,6 @@ mod tests {
         assert_eq!(lines, [JOURNAL_MAX_LINE_BYTES, 3]);
         assert!(ran.exit.is_none() && !ran.timed_out);
         assert!(started.elapsed() < Duration::from_secs(10));
-        // The deadline.
         let args = ["-c".to_string(), "echo one; sleep 30".to_string()];
         let mut n = 0;
         let ran = stream_lines("sh", &args, tokio::time::Instant::now() + Duration::from_millis(300), |_| {
@@ -3590,14 +3229,11 @@ mod tests {
         .unwrap();
         assert!(ran.timed_out && ran.exit.is_none() && n == 1);
         assert!(started.elapsed() < Duration::from_secs(10));
-        // An exit code and what it said.
         let args = ["-c".to_string(), "echo out; echo why >&2; exit 3".to_string()];
         let ran = stream_lines("sh", &args, tokio::time::Instant::now() + Duration::from_secs(20), |_| true).await.unwrap();
         assert_eq!((ran.exit, ran.stderr.trim()), (Some(3), "why"));
         assert!(stream_lines("/nonexistent/journalctl", &[], tokio::time::Instant::now(), |_| true).await.is_err());
     }
-
-    // --- fail2ban, mail, tasks ---------------------------------------------
 
     #[test]
     fn fail2ban_status_output_is_read_for_one_address() {
@@ -3618,7 +3254,6 @@ mod tests {
         let dir = scratch("f2b");
         let db = dir.join("fail2ban.sqlite3");
         let conn = rusqlite::Connection::open(&db).unwrap();
-        // The tables as fail2ban 1.0 creates them (server/database.py).
         conn.execute_batch(
             "CREATE TABLE bans(jail TEXT NOT NULL, ip TEXT, timeofban INTEGER NOT NULL, bantime INTEGER NOT NULL, bancount INTEGER NOT NULL default 1, data JSON);
              CREATE TABLE bips(ip TEXT NOT NULL, jail TEXT NOT NULL, timeofban INTEGER NOT NULL, bantime INTEGER NOT NULL, bancount INTEGER NOT NULL default 1, data JSON, PRIMARY KEY(ip, jail));
@@ -3659,7 +3294,6 @@ mod tests {
     #[test]
     fn a_maildir_and_its_trash_entry_are_found_by_address() {
         assert_eq!(maildir_of("jane.doe@example.com"), Some(PathBuf::from("/var/vmail/example.com/jane.doe")));
-        // An address no mailbox here can have has no maildir to look for.
         assert_eq!(maildir_of("o'brien@example.com"), None);
         assert_eq!(maildir_of("a/b@example.com"), None);
 
@@ -3732,7 +3366,6 @@ mod tests {
         let s = ip("203.0.113.87");
         let found = search_tasks(&db, &s, far());
         assert_eq!((found.id.as_str(), found.count, found.erasable, found.truncated), ("task_logs", 3, true, false));
-        // Newest task first, and within a task its last line first.
         assert_eq!(found.samples[0], "apps.deploy:blog (2026-11-24T10:00:00+00:00): peer 203.0.113.87 connected");
         assert!(found.samples[1].ends_with("done for jane@example.com and 203.0.113.87"));
         assert_eq!(search_tasks(&db, &email("jane@example.com"), far()).count, 2);
@@ -3751,7 +3384,6 @@ mod tests {
         );
         assert_eq!(log("t2"), "peer 203.0.113.87 connected");
         assert_eq!(log("t3"), "nothing here\n203.0.113.870 is another address");
-        // Again: only the running task still has it.
         let out = erase_tasks(&db, &s, far());
         assert_eq!((out.ok, out.changed), (false, 0));
         conn.execute("UPDATE tasks SET status = 'failed' WHERE id = 't2'", []).unwrap();
@@ -3764,7 +3396,6 @@ mod tests {
         let out = erase_tasks(&db, &s, far());
         assert_eq!((out.ok, out.changed, out.detail.as_str()), (true, 0, "No finished task's log holds it."));
 
-        // A database that is not there is a note, not an error.
         let missing = search_tasks(&dir.join("missing.db"), &s, far());
         assert!(missing.count == 0 && missing.truncated && missing.note.ends_with("The task logs could not be read."));
         assert!(!erase_tasks(&dir.join("missing.db"), &s, far()).ok);
@@ -3780,12 +3411,9 @@ mod tests {
         let out = erased_files_outcome("nginx_access", &email("jane@example.com"), done);
         assert_eq!((out.ok, out.changed), (false, 1));
         assert_eq!(out.detail, "Replaced with [erased] in 1 line of 1 file. x.log: no.");
-        // The erasable sources are the ones erase handles.
         let erasable: Vec<&str> = SOURCES.iter().filter(|s| s.1).map(|s| s.0).collect();
         assert_eq!(erasable, ["nginx_access", "nginx_error", "task_logs"]);
     }
-
-    // --- the handlers -------------------------------------------------------
 
     fn state(dir: &Path) -> AppState {
         let db = tasks_db(dir);
@@ -3793,7 +3421,6 @@ mod tests {
             socket_path: dir.join("agent.sock"),
             agent_token: "t".repeat(40),
             panel_db_path: db.clone(),
-            // Nothing listens there: the mail database cannot be read.
             mariadb_url: "mysql://root@127.0.0.1:1/".into(),
             restic_password: String::new(),
             restic_repository: String::new(),
@@ -3814,8 +3441,6 @@ mod tests {
         }
     }
 
-    /// On a machine with no mail database, no journal, no fail2ban and
-    /// whatever /var/log holds: every source still answers.
     #[tokio::test]
     async fn a_search_answers_for_every_source_whatever_the_server_has() {
         let dir = scratch("handler");
@@ -3839,7 +3464,6 @@ mod tests {
         }
         let tasks = report.sources.last().unwrap();
         assert_eq!(tasks.count, 3);
-        // privacy.log_ip is `masked` in this panel.db.
         assert!(masking_is_on(&state));
         assert!(report.sources[0].note.contains("only lines written before that can be found under the full address"));
         state.panel_db.with(|c| c.execute("UPDATE settings SET value = 'full'", [])).unwrap();
@@ -3864,13 +3488,11 @@ mod tests {
         );
         let boxes = report.sources.iter().find(|s| s.id == "mailboxes").unwrap();
         assert!(boxes.count == 0 && boxes.truncated && boxes.note.contains("could not be read"), "{}", boxes.note);
-        // The JSON has exactly the fields of the contract.
         let json = serde_json::to_value(&report.sources[0]).unwrap();
         let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(|k| k.as_str()).collect();
         keys.sort_unstable();
         assert_eq!(keys, ["count", "erasable", "id", "label", "note", "samples", "truncated"]);
 
-        // A value that is not one address is a 400 before anything is read.
         for (kind, value) in [("ip", "203.0.113.0/24"), ("email", "a@b.example, c@d.example"), ("name", "jane")] {
             let err = search(State(state.clone()), Json(SubjectReq { kind: kind.into(), value: value.into() })).await;
             assert!(matches!(err, Err(AgentError::Invalid(_))), "{kind} {value}");
@@ -3882,7 +3504,6 @@ mod tests {
             assert!(matches!(err, Err(AgentError::Invalid(_))), "{kind} {value}");
         }
 
-        // Erase acts on the sources it is given and on nothing else.
         let Json(done) = erase(
             State(state.clone()),
             Json(EraseReq {
@@ -3905,10 +3526,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    // --- against the real thing (cargo test -- --ignored) --------------------
-
-    /// `lines` access log lines of about a hundred bytes; every fourth is
-    /// from `from`.
     fn access_lines(tag: &str, lines: usize, from: &str) -> Vec<u8> {
         let mut out = Vec::with_capacity(lines * 110);
         for i in 0..lines {
@@ -3988,9 +3605,6 @@ mod tests {
         answer.split(' ').nth(1)?.parse().ok()
     }
 
-    /// nginx as these tests run it. When a test fails with it still running,
-    /// the master is asked to stop first: killed outright, it would leave
-    /// its workers behind.
     #[cfg(target_os = "linux")]
     struct Nginx(std::process::Child);
 
@@ -4013,8 +3627,6 @@ mod tests {
         }
     }
 
-    /// A real nginx (a master and two workers that are not root) with its
-    /// logs in `<dir>/logs`, which already hold three files of old lines.
     #[cfg(target_os = "linux")]
     fn start_nginx(dir: &Path, old: usize) -> (Nginx, u16, PathBuf) {
         let logs = dir.join("logs");
@@ -4025,7 +3637,6 @@ mod tests {
         std::fs::write(logs.join("access.log"), access_lines("old", old, "127.0.0.1")).unwrap();
         std::fs::write(logs.join("access.log.1"), access_lines("older", old, "127.0.0.1")).unwrap();
         gzip(&logs.join("access.log.2.gz"), &access_lines("oldest", old, "127.0.0.1"));
-        // As Ubuntu's nginx and logrotate leave them.
         for name in ["access.log", "access.log.1", "access.log.2.gz"] {
             std::os::unix::fs::chown(logs.join(name), Some(33), Some(4)).unwrap();
             std::fs::set_permissions(logs.join(name), std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -4067,8 +3678,6 @@ mod tests {
         (nginx, port, logs)
     }
 
-    /// Four clients that ask for /hit/<id>, and every tenth time for
-    /// /missing/<id> (a 404 and an error log line), until `stop` is set.
     #[cfg(target_os = "linux")]
     struct Clients {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -4103,8 +3712,6 @@ mod tests {
             Clients { stop, threads }
         }
 
-        /// The ids nginx answered for, sorted: /hit/ and /missing/. Every
-        /// request must have been answered.
         fn finish(self) -> (Vec<String>, Vec<String>) {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let (mut hits, mut missing, mut asked) = (Vec::new(), Vec::new(), 0);
@@ -4122,14 +3729,12 @@ mod tests {
         }
     }
 
-    /// QUIT: nginx finishes what it is doing and writes its last lines.
     #[cfg(target_os = "linux")]
     fn quit(nginx: &mut Nginx) {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(nginx.0.id() as i32), nix::sys::signal::Signal::SIGQUIT).unwrap();
         assert!(nginx.0.wait().unwrap().success());
     }
 
-    /// The text of every log in `logs` whose name `errors` selects.
     #[cfg(target_os = "linux")]
     fn all_text(logs: &Path, errors: bool) -> String {
         let mut text = String::new();
@@ -4140,7 +3745,6 @@ mod tests {
         text
     }
 
-    /// The ids after `marker` in the lines of `text`, sorted.
     #[cfg(target_os = "linux")]
     fn ids_after(text: &str, marker: &str, end: char) -> Vec<String> {
         let mut ids: Vec<String> = text
@@ -4153,9 +3757,6 @@ mod tests {
         ids
     }
 
-    /// A real nginx serves requests while its access log and its error log
-    /// are rewritten under it. Every request it answered is in the log
-    /// afterwards, once, and erase reports exactly the lines it changed.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs nginx and root: a running nginx keeps logging through an erase (cargo test --release -- --ignored)"]
@@ -4181,7 +3782,6 @@ mod tests {
             assert!(out.ok && !out.detail.contains("had not reopened"), "{}", out.detail);
             changed.1 += out.changed;
         }
-        // No nginx process is left writing to a file that has no name.
         for proc in std::fs::read_dir("/proc").unwrap().flatten() {
             let pid = proc.file_name().to_string_lossy().into_owned();
             if std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| c.trim() == "nginx").unwrap_or(false) {
@@ -4204,18 +3804,15 @@ mod tests {
         assert!(ids_after(&access, "\"GET /hit/", ' ') == hits, "access log lines were lost or doubled");
         assert!(ids_after(&access, "\"GET /missing/", ' ') == missing, "access log lines were lost or doubled");
         assert_eq!(access.lines().filter(|l| l.contains("\"GET /old/")).count(), OLD);
-        // The old lines are at the top, in their order, the address masked.
         assert!(access.starts_with("127.0.0.0 - - [24/Nov/2026:10:00:00 +0000] \"GET /old/0?"));
         assert!(!access.lines().take(OLD).any(|l| l.starts_with("127.0.0.1 ")));
         let errors = std::fs::read_to_string(logs.join("error.log")).unwrap();
         assert!(ids_after(&errors, "open() \"/nonexistent/missing/", '"') == missing, "error log lines were lost or doubled");
-        // What erase reports is what the files show.
         let masked = |text: &str| text.lines().filter(|l| l.contains("127.0.0.0")).count() as u64;
         let rotated = OLD as u64 / 4 * 2;
         assert_eq!(changed.0, masked(&access) + rotated);
         assert_eq!(changed.1, masked(&errors));
         assert!(changed.1 > 0, "no error log line was written before an erase");
-        // Owner and mode as before, for nginx's workers and for logrotate.
         let after = std::fs::metadata(logs.join("access.log")).unwrap();
         assert_eq!((after.uid(), after.gid(), after.mode()), (before.uid(), before.gid(), before.mode()));
         assert_eq!(gunzip(&logs.join("access.log.2.gz")).iter().filter(|&&b| b == b'\n').count(), OLD);
@@ -4223,10 +3820,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The same with logrotate rotating the logs (create, delaycompress,
-    /// USR1 in postrotate, as Ubuntu's nginx package has it) while they are
-    /// rewritten. An erase may find a file rotated away under it and say so;
-    /// no line may be lost.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs nginx, logrotate and root: rotation during an erase loses no line (cargo test --release -- --ignored)"]
@@ -4293,7 +3886,6 @@ mod tests {
         let errors = all_text(&logs, true);
         assert!(ids_after(&errors, "open() \"/nonexistent/missing/", '"') == missing, "error log lines were lost or doubled");
         no_copies_left(&logs);
-        // With nothing rotating any more, one more erase leaves no trace of the address.
         for id in ["nginx_access", "nginx_error"] {
             let out = erase_source(id, &s, &logs, Path::new(NO_DB));
             assert!(out.ok, "{}", out.detail);
@@ -4302,27 +3894,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// PRIVACY_TEST_JOURNAL names a journal directory that a real journald
-    /// wrote (one started by hand in `unshare -m`, with a tmpfs on /run and
-    /// the directory bound on /var/log/journal), fed with `systemd-cat -t`:
-    ///
-    ///   sshd           Failed password for root from 203.0.113.5 port 40022 ssh2
-    ///   sshd           Failed password for root from 203.0.113.55 port 40023 ssh2
-    ///   sshd           Disconnected from authenticating user root 203.0.113.5 port 40022 [preauth]
-    ///   sshd           Failed password for root from 2001:db8::1 port 40022 ssh2
-    ///   sshd           Failed password for root from 2001:db8::12 port 40022 ssh2
-    ///   kernel         [UFW BLOCK] IN=eth0 OUT= SRC=2001:0db8:0000:0000:0000:0000:0000:0001 DST=2001:0db8:0000:0000:0000:0000:0000:0002 LEN=40
-    ///   kernel         [UFW BLOCK] IN=eth0 OUT= SRC=203.0.113.5 DST=198.51.100.1 LEN=40 PROTO=TCP SPT=4 DPT=23
-    ///   postfix/smtpd  connect from unknown[203.0.113.5]
-    ///   postfix/smtpd  connect from unknown[203a0b113c5]
-    ///   postfix/lmtp   4AB12C3D4E: to=<jane@example.com>, orig_to=<sales@example.com>, status=sent (250 2.0.0 <jane@example.com> Saved)
-    ///   postfix/lmtp   4AB12C3D4F: to=<maryjane@example.com>, status=sent
-    ///   postfix/lmtp   4AB12C3D50: to=<Jane+News@Example.com>, status=sent
-    ///   postfix/lmtp   4AB12C3D51: to=<janeXexample.com>, status=sent
-    ///   dovecot        imap-login: Login: user=<JANE@example.com>, method=PLAIN, rip=203.0.113.5, lip=198.51.100.1, TLS
-    ///   myapp          GET /unsubscribe?email=jane%40example.com from 203.0.113.5
-    ///   myapp          GET /unsubscribe?email=jane%2Bnews%40example.com
-    ///   myapp          nothing to see
     #[tokio::test]
     #[ignore = "needs a journal directory in PRIVACY_TEST_JOURNAL: journalctl --grep with the escaped pattern"]
     async fn a_real_journal_is_searched_through_journalctl() {
@@ -4330,35 +3901,27 @@ mod tests {
         let limit = || tokio::time::Instant::now() + Duration::from_secs(20);
         let counts = |h: &JournalHits| (h.mail.count, h.ssh.count, h.other.count);
 
-        // 203.0.113.55 and "203a0b113c5" are in the journal too.
         let hits = search_journal(&ip("203.0.113.5"), limit(), &["-D", &dir]).await;
         assert!(hits.problem.is_none() && !hits.truncated, "{:?}", hits.problem);
         assert_eq!(counts(&hits), (2, 2, 2));
         assert!(hits.ssh.samples[0].contains("Disconnected from authenticating user root 203.0.113.5 port"));
-        // The compressed and the kernel's spelling; 2001:db8::12 is another address.
         let hits = search_journal(&ip("2001:db8::1"), limit(), &["-D", &dir]).await;
         assert_eq!(counts(&hits), (0, 1, 1), "{:?}", hits.problem);
         assert!(hits.other.samples[0].contains("SRC=2001:0db8:0000:0000:0000:0000:0000:0001"));
-        // Any case, percent-encoded; not maryjane@, jane+news@ or janeXexample.com.
         let hits = search_journal(&email("jane@example.com"), limit(), &["-D", &dir]).await;
         assert_eq!(counts(&hits), (2, 0, 1), "{:?}", hits.problem);
         let hits = search_journal(&email("jane+news@example.com"), limit(), &["-D", &dir]).await;
         assert_eq!(counts(&hits), (1, 0, 1), "{:?}", hits.problem);
-        // Nothing found is not an error.
         let hits = search_journal(&ip("198.18.0.1"), limit(), &["-D", &dir]).await;
         assert!(hits.problem.is_none() && !hits.truncated && counts(&hits) == (0, 0, 0), "{:?}", hits.problem);
-        // A journal that is not there is a note on the sources.
         let hits = search_journal(&ip("203.0.113.5"), limit(), &["-D", "/nonexistent/journal"]).await;
         assert!(hits.truncated && hits.problem.as_deref().is_some_and(|p| p.starts_with("the journal could not be read: ")), "{:?}", hits.problem);
         let sources = journal_sources(&ip("203.0.113.5"), hits);
         assert!(sources.iter().all(|s| s.count == 0 && s.truncated && s.note.contains("The journal could not be read: ")));
-        // The deadline.
         let hits = search_journal(&ip("203.0.113.5"), tokio::time::Instant::now(), &["-D", &dir]).await;
         assert!(hits.truncated && hits.problem.as_deref().is_some_and(|p| p.contains("time limit")), "{:?}", hits.problem);
     }
 
-    /// PRIVACY_TEST_QUEUE: Postfix's queue holds a message from
-    /// jane@example.com to bob@slow.example (sendmail -f, Postfix stopped).
     #[tokio::test]
     #[ignore = "needs a queued message and PRIVACY_TEST_QUEUE=1: the real postqueue -j"]
     async fn the_real_mail_queue_is_searched_through_postqueue() {
@@ -4371,9 +3934,6 @@ mod tests {
         assert_eq!(search_mail_queue(&email("ob@slow.example")).await.count, 0);
     }
 
-    /// PRIVACY_TEST_MARIADB_URL: a MariaDB that is only this test's (a
-    /// scratch data directory and socket). The `mail` database is created
-    /// the way the agent creates it.
     #[tokio::test]
     #[ignore = "needs a scratch MariaDB in PRIVACY_TEST_MARIADB_URL: the mailbox and forwarder rows"]
     async fn mailboxes_and_forwarders_are_found_in_a_real_mail_database() {
@@ -4407,15 +3967,12 @@ mod tests {
             fwd.samples,
             ["@example.com -> jane@example.com", "jane@example.com -> jane@gmail.example", "sales@example.com -> jane@example.com"]
         );
-        // A forwarder's target that has no mailbox here.
         let (boxes, fwd) = search_mail_rows(&state, &email("jane@gmail.example")).await;
         assert_eq!((boxes.count, fwd.count), (0, 1));
-        // SQL wildcards and quotes in an address are only characters.
         for odd in ["%@example.com", "_ane@example.com", "x'or'1'='1@example.com"] {
             let (boxes, fwd) = search_mail_rows(&state, &email(odd)).await;
             assert_eq!((boxes.count, fwd.count, boxes.truncated), (0, 0, false), "{odd}");
         }
-        // The whole report, with the database there.
         let Json(report) = search(
             State(state.clone()),
             Json(SubjectReq { kind: "email".into(), value: "jane@example.com".into() }),

@@ -1,13 +1,3 @@
-/**
- * The rule a server snapshot passphrase must meet, as the agent checks it
- * (agent/src/snapshot/format.rs check_passphrase): at least 12 characters
- * with three kinds of characters, or at least 20 of any kind. The file holds
- * every secret of the server and can be copied anywhere; the passphrase is
- * all that protects it.
- *
- * Pure: the snapshot form checks as the operator types, the server action
- * before anything is sent.
- */
 export function passphraseProblem(p: string): string | null {
   const len = [...p].length;
   if (len < 12) return "At least 12 characters.";
@@ -19,8 +9,6 @@ export function passphraseProblem(p: string): string | null {
   return null;
 }
 
-/** 30 random characters in dash-separated groups (no 0/O/1/l look-alikes):
- *  easy to copy, far past the 20-character rule. */
 export function generatePassphrase(): string {
   const alphabet = "abcdefghijkmnpqrstuvwxyz23456789";
   const bytes = new Uint8Array(30);

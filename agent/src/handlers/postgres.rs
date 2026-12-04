@@ -7,15 +7,10 @@ use axum::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-// ─── Inputs / outputs ───────────────────────────────────────────────────
-
 #[derive(Deserialize)]
 pub struct CreateRole {
     pub user: String,
-    /// Optional. Omitted → server-generated random password.
     pub password: Option<String>,
-    /// When true, the role is created with the SUPERUSER attribute. Default
-    /// false — operators creating an app user almost never want this.
     #[serde(default)]
     pub superuser: bool,
 }
@@ -23,21 +18,12 @@ pub struct CreateRole {
 #[derive(Deserialize)]
 pub struct CreateDatabase {
     pub name: String,
-    /// Optional role to set as the database owner. Recommended — without
-    /// this the database is owned by `postgres` and the application role
-    /// can't create tables in it without extra grants. If omitted, the
-    /// owner defaults to `postgres`.
     pub owner: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct UpdateDatabase {
-    /// New database name. When present and different from the current name,
-    /// the database is renamed. Omitted/empty → name unchanged.
     pub new_name: Option<String>,
-    /// New owner role. When present and non-empty, the database-level owner
-    /// is changed (ALTER DATABASE … OWNER TO). DB-level only — existing
-    /// tables keep their owner, matching pgAdmin's "Properties → owner".
     pub owner: Option<String>,
 }
 
@@ -45,8 +31,6 @@ pub struct UpdateDatabase {
 pub struct Grant {
     pub user: String,
     pub database: String,
-    /// One of the keys in `is_valid_priv` below. Defaults to
-    /// "ALL PRIVILEGES" for parity with the MariaDB endpoint.
     #[serde(default = "default_priv")]
     pub privileges: String,
 }
@@ -54,8 +38,6 @@ pub struct Grant {
 #[derive(Serialize)]
 pub struct RoleRow {
     pub user: String,
-    /// True when the role has the SUPERUSER attribute. Surfaced so the UI
-    /// can mark admin roles, similar to the `sudo` flag on system users.
     pub superuser: bool,
 }
 
@@ -73,24 +55,17 @@ pub struct CreateRoleResp {
 
 #[derive(Deserialize)]
 pub struct PgvectorReq {
-    /// Database to enable/disable the `vector` extension on. CREATE/DROP
-    /// EXTENSION is per-database, so this targets one DB at a time.
     pub database: String,
 }
 
 #[derive(Serialize)]
 pub struct PgvectorStatus {
-    /// True when the pgvector package is installed on the server (the
-    /// `vector.control` file exists). When false the UI disables the
-    /// per-database control and points the operator at the install card.
     pub available: bool,
-    /// Names of databases that currently have the `vector` extension enabled.
     pub enabled: Vec<String>,
 }
 
 #[derive(Deserialize)]
 pub struct SetRolePassword {
-    /// Omitted → server-generated random password.
     pub password: Option<String>,
 }
 
@@ -104,17 +79,10 @@ fn default_priv() -> String {
     "ALL PRIVILEGES".into()
 }
 
-// ─── Reserved names ─────────────────────────────────────────────────────
-//
-// We refuse to create, drop, or grant against PostgreSQL's built-in
-// roles + system databases. `pg_*` is the prefix Postgres reserves for
-// its own roles (pg_monitor, pg_read_all_settings, etc.) — covered by a
-// prefix check below so we don't have to enumerate every version.
-
 const RESERVED_USERS: &[&str] = &[
     "",
     "postgres",
-    "rdsadmin", // RDS-style hosted-Postgres superuser; harmless to block
+    "rdsadmin",
 ];
 
 const RESERVED_DBS: &[&str] = &["postgres", "template0", "template1"];
@@ -127,21 +95,6 @@ pub(crate) fn is_reserved_db(s: &str) -> bool {
     RESERVED_DBS.iter().any(|r| r.eq_ignore_ascii_case(s))
 }
 
-// ─── psql plumbing ──────────────────────────────────────────────────────
-//
-// All operations run via `sudo -u postgres psql` using Unix peer
-// authentication — that's the default `pg_hba.conf` on a fresh Debian
-// install, no password needed since the agent runs as root.
-//
-// SQL is always passed via stdin; we never construct a shell command line
-// from operator input. Combined with strict identifier validation
-// (`validate_ident`) and double-quote wrapping for identifiers, that
-// closes the obvious injection paths.
-//
-// `-X` skips the user's .psqlrc (forensic safety + reproducibility),
-// `-v ON_ERROR_STOP=1` makes the process exit non-zero on the first error
-// instead of silently continuing past it.
-
 async fn psql_exec(sql: &str) -> AgentResult<()> {
     exec::run_with_input(
         "sudo",
@@ -152,9 +105,6 @@ async fn psql_exec(sql: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// Run a SELECT and return its stdout. `-tA` produces tuple-only output
-/// without column headers, `-F<tab>` sets the field separator so we can
-/// parse rows with `split('\t')`.
 async fn psql_query(sql: &str) -> AgentResult<String> {
     let out = exec::run_with_input(
         "sudo",
@@ -175,10 +125,6 @@ async fn psql_query(sql: &str) -> AgentResult<String> {
     Ok(out.stdout)
 }
 
-/// Like `psql_exec`, but connects to a specific database (`-d <db>`) instead
-/// of the default `postgres` DB. Needed for per-database operations such as
-/// `CREATE EXTENSION`. `db` is passed as its own argv element (never
-/// interpolated into SQL), so it can't smuggle SQL; callers still validate it.
 async fn psql_exec_on_db(db: &str, sql: &str) -> AgentResult<()> {
     exec::run_with_input(
         "sudo",
@@ -191,8 +137,6 @@ async fn psql_exec_on_db(db: &str, sql: &str) -> AgentResult<()> {
     Ok(())
 }
 
-/// `psql_query` against a specific database (`-d <db>`). Same parsing
-/// conventions (`-tA`, tab field separator).
 async fn psql_query_on_db(db: &str, sql: &str) -> AgentResult<String> {
     let out = exec::run_with_input(
         "sudo",
@@ -206,12 +150,7 @@ async fn psql_query_on_db(db: &str, sql: &str) -> AgentResult<String> {
     Ok(out.stdout)
 }
 
-// ─── Handlers ───────────────────────────────────────────────────────────
-
 pub async fn list_users() -> AgentResult<Json<Vec<RoleRow>>> {
-    // pg_roles surfaces every login + non-login role. We filter to login
-    // roles (rolcanlogin) because the panel only manages "users" in the
-    // app-level sense; pure group roles aren't useful to expose here.
     let sql = "SELECT rolname, rolsuper FROM pg_roles WHERE rolcanlogin ORDER BY rolname";
     let out = psql_query(sql).await?;
     let mut rows = Vec::new();
@@ -227,7 +166,6 @@ pub async fn list_users() -> AgentResult<Json<Vec<RoleRow>>> {
         }
         rows.push(RoleRow {
             user,
-            // psql renders bool as `t` / `f` with `-tA`.
             superuser: super_str.eq_ignore_ascii_case("t"),
         });
     }
@@ -235,8 +173,6 @@ pub async fn list_users() -> AgentResult<Json<Vec<RoleRow>>> {
 }
 
 pub async fn list_databases() -> AgentResult<Json<Vec<DatabaseRow>>> {
-    // pg_database is the canonical list. We join pg_authid (visible to
-    // postgres superuser) to get the owner role name instead of an OID.
     let sql = "SELECT d.datname, r.rolname \
                FROM pg_database d \
                JOIN pg_authid r ON r.oid = d.datdba \
@@ -317,11 +253,6 @@ pub async fn create_database(
         )));
     }
 
-    // Owner is optional but recommended: a database owned by `postgres`
-    // means an application role can't create tables in it without an
-    // extra schema-level grant. If the operator passes an owner we set
-    // it on creation; otherwise the DB ends up owned by `postgres` and
-    // they'll need a follow-up grant.
     let owner_clause = if let Some(owner) = req.owner.as_deref() {
         let owner = owner.trim();
         if owner.is_empty() {
@@ -360,14 +291,6 @@ pub async fn create_database(
     }))
 }
 
-/// CREATE DATABASE for a UTF8 database. A cluster made while the server's
-/// locale was C or POSIX has an SQL_ASCII template1, and a copy of it cannot
-/// be given another encoding ("new encoding (UTF8) is incompatible with the
-/// encoding of the template database"): every create failed there. template0
-/// can, but its locale has to fit UTF8 as well, so it is named: C.UTF-8,
-/// which glibc always has. Extensions the operator put into template1 are
-/// not in a database made this way. LC_COLLATE / LC_CTYPE and not LOCALE,
-/// which only PostgreSQL 13 and later know.
 fn create_database_sql(name: &str, owner_clause: &str, template1_encoding: &str) -> String {
     let template = if template1_encoding == "UTF8" {
         "TEMPLATE template1"
@@ -388,12 +311,6 @@ pub async fn update_database(
         )));
     }
 
-    // Build the statement list. Rename FIRST, then set the owner on the
-    // resulting name: a rename blocked by active connections aborts (under
-    // ON_ERROR_STOP) before any owner change lands, so the operation never
-    // leaves a half-applied owner on the old name. Both run in one
-    // transaction: an owner that no longer exists used to leave the database
-    // renamed under an error, and the next save failed on the old name.
     let mut sql = String::new();
     let mut target = name.clone();
 
@@ -428,9 +345,6 @@ pub async fn update_database(
         }
     }
 
-    // Nothing actually changed (empty request, or new_name == current) — no
-    // SQL to run. Treat as a successful no-op so the UI can save without a
-    // diff without surfacing a spurious error.
     if !sql.is_empty() {
         psql_exec(&format!("BEGIN;\n{sql}COMMIT;\n")).await?;
     }
@@ -456,27 +370,6 @@ pub async fn grant(Json(req): Json<Grant>) -> AgentResult<Json<crate::ipc::OkRes
         return Err(AgentError::Invalid("invalid privileges spec".into()));
     }
 
-    // Postgres permission model is more layered than MariaDB:
-    //   1. GRANT on the database (CREATE/CONNECT/TEMP)
-    //   2. GRANT on the schema (USAGE/CREATE — needed to create tables)
-    //   3. GRANT on objects (tables/sequences/functions — for existing)
-    //   4. ALTER DEFAULT PRIVILEGES — for future objects
-    //
-    // Doing only (1) is the trap operators hit: GRANT ALL on the database
-    // doesn't actually let the user create tables, because tables live in
-    // schemas (default `public`) which the database grant doesn't cover.
-    // We do (1) + (2) here so the panel grant matches operator
-    // expectation. For ALL PRIVILEGES we also do (3) + (4) so existing
-    // and future tables are reachable. Operators can use psql for finer
-    // grants.
-    //
-    // The schema/object grants run inside the target database via
-    // `\connect`, since they're per-database.
-    // Database-level privileges are only CONNECT / CREATE / TEMPORARY;
-    // SELECT / INSERT / UPDATE / DELETE apply to tables. Those options were
-    // sent as `GRANT SELECT ON DATABASE`, which Postgres rejects, so they
-    // always failed. They now become CONNECT on the database plus table (and,
-    // for INSERT, sequence) grants in its public schema, existing and future.
     let all = req.privileges == "ALL PRIVILEGES";
     let requested: Vec<&str> = req.privileges.split(',').map(str::trim).collect();
     let table_privs: Vec<&str> = requested
@@ -527,7 +420,6 @@ pub async fn grant(Json(req): Json<Grant>) -> AgentResult<Json<crate::ipc::OkRes
         ));
         sql.push_str(&default_privileges(&t, "TABLES", &req.user));
         if table_privs.contains(&"INSERT") {
-            // serial / identity columns draw from sequences.
             sql.push_str(&format!(
                 "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO \"{}\";\n",
                 req.user
@@ -539,12 +431,6 @@ pub async fn grant(Json(req): Json<Grant>) -> AgentResult<Json<crate::ipc::OkRes
     Ok(Json(crate::ipc::OkResponse::default()))
 }
 
-/// `ALTER DEFAULT PRIVILEGES` for what is made in schema public later, run
-/// inside the target database. Without FOR ROLE it covers only objects the
-/// role running it (postgres) creates. An app's tables are made by the
-/// database's owner, so a table added after the grant stayed out of reach of
-/// the granted role ("permission denied for table"); the second statement
-/// covers the owner.
 fn default_privileges(privs: &str, objects: &str, user: &str) -> String {
     format!(
         "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT {privs} ON {objects} TO \"{user}\";\n\
@@ -561,16 +447,6 @@ pub async fn delete_role(Path(user): Path<String>) -> AgentResult<Json<crate::ip
             "'{user}' is a reserved system role — refusing to drop"
         )));
     }
-    // REASSIGN OWNED first: Postgres refuses DROP ROLE while the role
-    // still owns objects (tables, sequences, schemas) anywhere. We hand
-    // ownership to `postgres` so the drop succeeds; the operator can
-    // re-own afterwards if needed. DROP OWNED clears default-privilege
-    // grants the role held.
-    //
-    // REASSIGN OWNED / DROP OWNED only act on the database they run in. Run
-    // only in `postgres`, they left the role owning objects in its app
-    // database, so DROP ROLE failed for exactly the roles apps use. Run them
-    // in every database that accepts connections.
     let exists = psql_query(&format!(
         "SELECT 1 FROM pg_roles WHERE rolname = '{}'",
         escape_string(&user)
@@ -601,21 +477,10 @@ pub async fn delete_database(
             "'{name}' is a reserved system database — refusing to drop"
         )));
     }
-    // WITH (FORCE) terminates active connections so the drop doesn't
-    // fail with "database is being accessed by other users" when a stray
-    // psql shell or app is still attached. Available since Postgres 13;
-    // Debian stable ships ≥ 13 so this is safe to assume.
     let sql = format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE);");
     psql_exec(&sql).await?;
     Ok(Json(crate::ipc::OkResponse::default()))
 }
-
-// ─── pgvector extension ─────────────────────────────────────────────────
-//
-// pgvector is two layers: the system package (installed once per server from
-// the Quick Install strip) and a per-database `CREATE EXTENSION vector`. These
-// handlers cover the per-database layer plus a status probe the databases page
-// uses to render each row's Enable/Enabled control.
 
 pub async fn enable_pgvector(
     Json(req): Json<PgvectorReq>,
@@ -627,9 +492,6 @@ pub async fn enable_pgvector(
             req.database
         )));
     }
-    // IF NOT EXISTS makes re-enabling a no-op success. Fails cleanly with
-    // "could not open extension control file" when the package isn't installed
-    // yet — the panel maps that to a friendly "install pgvector first" message.
     psql_exec_on_db(&req.database, "CREATE EXTENSION IF NOT EXISTS vector;").await?;
     Ok(Json(crate::ipc::OkResponse::default()))
 }
@@ -644,16 +506,11 @@ pub async fn disable_pgvector(
             req.database
         )));
     }
-    // No CASCADE on purpose: if tables still use vector columns the DROP fails
-    // with a dependency error the UI surfaces, instead of silently destroying
-    // those columns and their data.
     psql_exec_on_db(&req.database, "DROP EXTENSION IF EXISTS vector;").await?;
     Ok(Json(crate::ipc::OkResponse::default()))
 }
 
 pub async fn pgvector_status() -> AgentResult<Json<PgvectorStatus>> {
-    // Reuse the same control-file scan the Quick Install card uses, so
-    // "available" here and the card's "installed" badge can never disagree.
     let available = crate::handlers::quick_install::pg_extension_available("vector").await;
     if !available {
         return Ok(Json(PgvectorStatus {
@@ -662,8 +519,6 @@ pub async fn pgvector_status() -> AgentResult<Json<PgvectorStatus>> {
         }));
     }
 
-    // Extensions are per-database catalog entries, so probe each managed DB.
-    // Same DB set the page lists (non-template, non-reserved).
     let list_sql = "SELECT d.datname \
                     FROM pg_database d \
                     JOIN pg_authid r ON r.oid = d.datdba \
@@ -676,8 +531,6 @@ pub async fn pgvector_status() -> AgentResult<Json<PgvectorStatus>> {
         if name.is_empty() || is_reserved_db(name) {
             continue;
         }
-        // Per-DB probe; on any error (e.g. a DB that refuses the connection)
-        // skip it rather than failing the whole status call.
         if let Ok(res) =
             psql_query_on_db(name, "SELECT 1 FROM pg_extension WHERE extname='vector'").await
         {
@@ -692,13 +545,7 @@ pub async fn pgvector_status() -> AgentResult<Json<PgvectorStatus>> {
     }))
 }
 
-// ─── Validation helpers ─────────────────────────────────────────────────
-
 fn validate_ident(s: &str) -> AgentResult<()> {
-    // Conservative: unquoted Postgres identifiers, ASCII-only, starting
-    // with a letter or underscore. Anything outside this would require
-    // proper double-quote escaping of the input which we don't bother
-    // with since the panel UI only exposes a normal text input.
     let re = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$").unwrap();
     if !re.is_match(s) {
         return Err(AgentError::Invalid(format!("invalid identifier: {s}")));
@@ -707,9 +554,6 @@ fn validate_ident(s: &str) -> AgentResult<()> {
 }
 
 fn is_valid_priv(s: &str) -> bool {
-    // Mirrors the MariaDB endpoint's allowlist (with the synonyms that
-    // make sense in Postgres). Anything outside this is rejected so a
-    // typoed privilege can't smuggle additional SQL through the format!.
     let allowed = [
         "ALL PRIVILEGES",
         "SELECT",
@@ -725,16 +569,9 @@ fn is_valid_priv(s: &str) -> bool {
 }
 
 fn escape_string(s: &str) -> String {
-    // SQL string literal escape — double up single quotes. Backslashes
-    // don't need escaping in standard_conforming_strings mode (default
-    // since Postgres 9.1) which is what every supported Debian release
-    // ships with.
     s.replace('\'', "''")
 }
 
-/// The caller's password, or a generated one. An empty string counts as none:
-/// `PASSWORD ''` leaves the role without a password (it cannot log in with
-/// one) while the response said the password was "".
 fn password_or_random(given: Option<String>) -> String {
     given.filter(|p| !p.is_empty()).unwrap_or_else(random_password)
 }
@@ -758,8 +595,6 @@ mod tests {
             lines.next(),
             Some("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO \"reporter\";")
         );
-        // psql runs each row of this query as a statement (\gexec): one for
-        // the owner, none when postgres or the granted role owns the database.
         let owner = lines.next().unwrap();
         assert!(owner.starts_with(
             "SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO \"reporter\"', r.rolname) FROM pg_database d"
@@ -779,7 +614,6 @@ mod tests {
             "CREATE DATABASE \"shop\" ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8' TEMPLATE template0;";
         assert_eq!(create_database_sql("shop", "", "SQL_ASCII"), from_template0);
         assert_eq!(create_database_sql("shop", "", "LATIN1"), from_template0);
-        // No template1 at all (the query came back empty).
         assert_eq!(create_database_sql("shop", "", ""), from_template0);
     }
 

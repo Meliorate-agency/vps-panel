@@ -9,9 +9,7 @@ import type { GenerateResult } from "@/server-actions/mcpToken";
 type Result = { ok: true } | { ok: false; error: string };
 
 type Props = {
-  /** The active token's metadata; null when MCP is off. Never the token. */
   info: McpTokenInfo | null;
-  /** Whether MCP_TOKEN is set in .env (takes over when the panel's is cleared). */
   envFallbackAvailable: boolean;
   generateAction: (scope: McpScope) => Promise<GenerateResult>;
   setScopeAction: (scope: McpScope) => Promise<Result>;
@@ -31,11 +29,6 @@ const SCOPES: { value: McpScope; label: string; help: string }[] = [
   },
 ];
 
-/**
- * Settings → MCP token. Only a hash of the token is stored, so the token is
- * shown once, right after it is generated; the form otherwise shows its
- * last four characters and its scope.
- */
 export default function McpTokenForm({
   info,
   envFallbackAvailable,
@@ -106,7 +99,6 @@ export default function McpTokenForm({
   function copy() {
     if (!fresh) return;
     void copyText(fresh).then((ok) => {
-      // Not copied: the field can still be selected by hand.
       if (ok) setCopied(true);
     });
   }

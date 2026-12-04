@@ -6,15 +6,6 @@ import type { PgDatabase, PgRole } from "@/lib/agent";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * Grant Postgres privileges on a database to a role. The agent's grant
- * handler actually issues a small bundle of statements (database-level
- * grant + schema grant + table/sequence grants + default-privilege
- * grants) because Postgres' permission model is layered — granting on
- * the database alone doesn't let the role create or query tables.
- * Operators just see the top-level privilege choice; the cascade is
- * implicit.
- */
 export default function PgGrantForm({
   action,
   roles,

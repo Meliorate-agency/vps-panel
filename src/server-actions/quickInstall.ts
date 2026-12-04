@@ -47,21 +47,8 @@ export type UpdatePhpMyAdminSettingsResult =
   | { ok: true; data: { taskId: string } }
   | { ok: false; error: string };
 
-/**
- * Per-recipe page-load update probes. The apps-wide toggle
- * (apps.auto_check_updates) only covers panel-managed git apps; each
- * quick-install app with a registry probe gets its own key so the operator
- * pays for exactly the checks they want. Only n8n has a probe today - when
- * another recipe grows one, give it its own key next to this one.
- */
 const N8N_AUTO_CHECK_KEY = "quickinstall.n8n.auto_check_updates";
 
-/** Whether /apps asks Docker Hub for a newer n8nio/n8n image on each load.
- *  Until the operator flips n8n's own switch (no row yet), inherits the
- *  apps-wide toggle (`apps.auto_check_updates`, see server-actions/apps.ts):
- *  before the per-app split that toggle gated this probe too, so an operator
- *  who had opted out of page-load checks must stay opted out - not get the
- *  6s-cap registry call silently re-enabled by a deploy. */
 export async function getN8nAutoCheck(): Promise<boolean> {
   await requireSession();
   const own = getSetting(N8N_AUTO_CHECK_KEY, "");
@@ -115,12 +102,6 @@ export async function quickInstallAction(
   }
 }
 
-/**
- * Read the current Roundcube container env (mail host, IMAP/SMTP ports) so
- * the panel UI can show them as editable fields. Wraps as a result so the
- * client can surface "Roundcube isn't installed yet" gracefully instead of
- * throwing.
- */
 export async function getRoundcubeSettingsAction(): Promise<GetRoundcubeSettingsResult> {
   await requireSession();
   try {
@@ -132,13 +113,6 @@ export async function getRoundcubeSettingsAction(): Promise<GetRoundcubeSettings
   }
 }
 
-/**
- * Apply edited Roundcube settings — tears down + recreates the container
- * with the new IMAP/SMTP target. The agent task wipes the cached
- * config.inc.php in the roundcube_config volume so the new values
- * actually take effect (the docker image's entrypoint only regenerates
- * config on first run). User prefs in roundcube_db are preserved.
- */
 export async function updateRoundcubeSettingsAction(
   _prev: UpdateRoundcubeSettingsResult | null,
   fd: FormData,
@@ -185,9 +159,6 @@ export async function updateRoundcubeSettingsAction(
   }
 }
 
-/** Read current n8n container env (host / protocol / webhook_url) + the
- *  domain suggestions the agent extracted from /domains. Wrapped as a
- *  Result so the client can render "n8n not installed yet" gracefully. */
 export async function getN8nSettingsAction(): Promise<GetN8nSettingsResult> {
   await requireSession();
   try {
@@ -199,9 +170,6 @@ export async function getN8nSettingsAction(): Promise<GetN8nSettingsResult> {
   }
 }
 
-/** Apply edited n8n public-URL settings. Recreates the container with
- *  the new env vars; n8n_data volume (workflows, credentials, sqlite DB)
- *  is left untouched so the operator doesn't lose anything. */
 export async function updateN8nSettingsAction(
   _prev: UpdateN8nSettingsResult | null,
   fd: FormData,
@@ -246,11 +214,6 @@ export async function updateN8nSettingsAction(
   }
 }
 
-/** Pull the latest n8nio/n8n image and recreate the container on it.
- *  Preserves the operator's public-URL env + port bind + the n8n_data
- *  volume (workflows, credentials, sqlite DB). Returns a task id so the
- *  card can stream the docker update log. Shaped for useActionState so the
- *  N8nUpdateButton can dispatch it like the other card actions. */
 export async function updateN8nAction(
   _prev: UpdateN8nResult | null,
   _fd: FormData,
@@ -279,10 +242,6 @@ export async function updateN8nAction(
   }
 }
 
-/** Read the phpMyAdmin container's current PMA_ABSOLUTE_URI + suggested
- *  domains from /domains (port-mode sites mapped to port 8081). Wrapped
- *  as a Result so the UI can render "phpMyAdmin not installed yet"
- *  gracefully instead of throwing. */
 export async function getPhpMyAdminSettingsAction(): Promise<GetPhpMyAdminSettingsResult> {
   await requireSession();
   try {
@@ -294,18 +253,12 @@ export async function getPhpMyAdminSettingsAction(): Promise<GetPhpMyAdminSettin
   }
 }
 
-/** Apply edited phpMyAdmin PMA_ABSOLUTE_URI — recreates the container
- *  with the new env so the cookie-secure detection picks it up.
- *  Preserves the current bind. No persistent state is touched (phpMyAdmin
- *  has no data volume in this recipe — every login is independent). */
 export async function updatePhpMyAdminSettingsAction(
   _prev: UpdatePhpMyAdminSettingsResult | null,
   fd: FormData,
 ): Promise<UpdatePhpMyAdminSettingsResult> {
   const s = await requireAdmin();
   const absoluteUri = String(fd.get("absolute_uri") ?? "").trim();
-  // Empty is allowed — means "clear the env" (revert to default). Any
-  // non-empty value must look like a URL; the agent re-validates.
   if (absoluteUri.length > 0) {
     if (
       !absoluteUri.startsWith("http://") &&

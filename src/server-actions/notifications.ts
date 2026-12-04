@@ -12,9 +12,7 @@ import { agentErrorMessage } from "@/lib/redirects";
 export type ActionResult = { ok: true } | { ok: false; error: string };
 
 const EMAIL_RE = /^[^\s@,<>]+@[^\s@,<>]+\.[^\s@,<>]+$/;
-/** A numeric Telegram user ID (negative for a group). */
 const CHAT_ID_RE = /^-?\d{1,20}$/;
-/** `<digits>:<key>`, the form @BotFather hands out. */
 const BOT_TOKEN_RE = /^\d+:[A-Za-z0-9_-]{20,}$/;
 
 function validTarget(channel: string, target: string): string | null {
@@ -56,9 +54,6 @@ export async function addNotificationAction(
       return { ok: false, error: "the bot token looks like 123456789:AAH... (from @BotFather)" };
     }
   }
-  // Email is sent from this server, which keeps the logs anyway, and always
-  // has them. A webhook or a Telegram chat is somewhere else: log lines (they
-  // can hold email and IP addresses) go there only when asked for.
   const logLines = channel === "email" || fd.get("log_lines") === "on" ? 1 : 0;
   db()
     .prepare(`INSERT INTO notifications (channel, target, events, secret, log_lines) VALUES (?, ?, ?, ?, ?)`)
@@ -82,8 +77,6 @@ export async function testNotificationAction(id: number): Promise<ActionResult> 
     .get(id) as { channel: string; target: string; secret: string | null } | undefined;
   if (!row) return { ok: false, error: "channel not found" };
   try {
-    // With the id the agent reads the channel from panel.db as a real event
-    // does (its log line choice included) and records the result on it.
     await agentRequest({
       method: "POST",
       path: "/notifications/test",
@@ -100,16 +93,13 @@ export async function testNotificationAction(id: number): Promise<ActionResult> 
       result: "error",
       message: msg,
     });
-    // A bot can only message someone who has started a chat with it.
     const hint = /chat not found/i.test(msg) ? ". Open the bot in Telegram, press Start, then test again." : "";
     return { ok: false, error: msg + hint };
   } finally {
-    // The agent wrote the result on the row: the page shows it.
     revalidatePath("/notifications");
   }
 }
 
-/** Whether a webhook or Telegram channel gets the log lines of a failure. */
 export async function setLogLinesAction(id: number, on: boolean): Promise<void> {
   const s = await requireAdmin();
   const row = db().prepare(`SELECT channel, target FROM notifications WHERE id = ?`).get(id) as
@@ -127,12 +117,6 @@ export async function setLogLinesAction(id: number, on: boolean): Promise<void> 
   revalidatePath("/notifications");
 }
 
-/**
- * `notifications.email_from`: the mailbox notification email is sent as.
- * Only an existing mailbox is accepted, so its domain's SPF and DKIM cover
- * the message and bounces have somewhere to land. (Unset, the agent falls
- * back to Postfix's root@<server hostname>, but that is never offered.)
- */
 export async function setEmailFromAction(
   _prev: ActionResult | null,
   fd: FormData,

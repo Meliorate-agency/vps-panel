@@ -10,7 +10,6 @@ export default function MailServerInfo({
   mailIp,
 }: {
   server: string;
-  /** null when the agent could not say; the line is left out then. */
   mailIp: MailIpSettings | null;
 }) {
   if (!server) return null;
@@ -61,7 +60,6 @@ export default function MailServerInfo({
   );
 }
 
-/** One line: which protocol outgoing mail uses, and where to change it. */
 function OutgoingProtocol({ settings }: { settings: MailIpSettings }) {
   const first = settings.default_protocol;
   const other = first === "ipv4" ? "ipv6" : "ipv4";
@@ -72,7 +70,6 @@ function OutgoingProtocol({ settings }: { settings: MailIpSettings }) {
       {noV6 ? (
         <>Outgoing mail goes out over IPv4; this server has no public IPv6 address. </>
       ) : settings.ipv6_active === false ? (
-        // IPv6 has not passed its check yet: IPv4 only, whatever is chosen.
         <>Outgoing mail goes out over IPv4 only; IPv6 is not switched on yet. </>
       ) : (
         <>

@@ -22,7 +22,6 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-/** "3 audit log entries, 1 sign-in record and 2 finished tasks", or "". */
 function prunedText(p: PrivacyPruned | null): string {
   if (!p) return "";
   const parts = [
@@ -35,11 +34,6 @@ function prunedText(p: PrivacyPruned | null): string {
   return parts.length > 0 ? `${parts.join(", ")} and ${last}` : `${last}`;
 }
 
-/**
- * Settings > Privacy > Log retention: "Keep logs for N days" or no limit.
- * A shorter time than the stored one deletes data, so it asks first and only
- * then sends the save with `confirmed`.
- */
 export default function PrivacyRetentionForm({ days, action }: { days: number | null; action: Action }) {
   const { status } = usePrivacyStatus();
   const stored = days === null ? "" : String(days);
@@ -49,7 +43,6 @@ export default function PrivacyRetentionForm({ days, action }: { days: number | 
   const [confirming, setConfirming] = useState(false);
   const seq = useRef(0);
 
-  // A save re-renders the page with the stored value; follow it.
   const seen = useRef(stored);
   useEffect(() => {
     if (seen.current === stored) return;
@@ -60,7 +53,6 @@ export default function PrivacyRetentionForm({ days, action }: { days: number | 
   const unavailable = "error" in status;
   const next = choice === "" ? null : Number(choice);
   const lower = next !== null && (days === null || next < days);
-  // A stored value that is none of the presets (set over MCP) stays selectable.
   const options = [...new Set([...PRESETS, ...(days === null ? [] : [days])])].sort((a, b) => a - b);
 
   const submit = (confirmed: boolean) => {
@@ -74,7 +66,6 @@ export default function PrivacyRetentionForm({ days, action }: { days: number | 
         r = { ok: false, error: errorText(e) };
       }
       if (id !== seq.current) return;
-      // In the transition too, so the message and the re-rendered page show together.
       start(() => {
         if (r.ok) {
           const mine = pickParts(r.status, { ids: RETENTION_PART_IDS });
@@ -85,7 +76,6 @@ export default function PrivacyRetentionForm({ days, action }: { days: number | 
             pruned: r.pruned ?? null,
           });
         } else if (r.needsConfirm) {
-          // The stored value changed since this page was loaded: ask now.
           setConfirming(true);
         } else {
           setOutcome({ kind: "error", error: r.error });
@@ -130,7 +120,6 @@ export default function PrivacyRetentionForm({ days, action }: { days: number | 
             <option value="">No limit</option>
           </select>
         </label>
-        {/* Enabled with an unchanged choice too: saving again applies it once more. */}
         <button type="submit" className={styles.btn}>
           {pending ? "Saving..." : choice === stored ? "Save again" : "Save"}
         </button>

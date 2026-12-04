@@ -26,8 +26,6 @@ export type ActionResult = { ok: true; message?: string } | { ok: false; error: 
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** This server's address, after checking it answers there with its own key:
- *  the other servers will use it. */
 async function reachableSelf(): Promise<string> {
   const own = ownUrl();
   if (own.url === null) throw new Error(own.problem);
@@ -43,8 +41,6 @@ async function reachableSelf(): Promise<string> {
   return own.url;
 }
 
-/** The name other servers see; the page saves it as the operator types.
- *  Empty goes back to the host name. */
 export async function saveNodeNameAction(raw: string): Promise<ActionResult> {
   const s = await requireAdmin();
   try {
@@ -85,7 +81,6 @@ function usableInvite(code: string): Invite {
   return invite;
 }
 
-/** What a join code leads to, shown before joining. Nothing is sent yet. */
 export async function previewInviteAction(
   code: string,
 ): Promise<{ ok: true; invite: InvitePreview } | { ok: false; error: string }> {
@@ -111,7 +106,6 @@ export async function joinNetworkAction(code: string): Promise<ActionResult> {
         path: "/api/peer/join",
         to: invite.owner,
         body: { network: invite.network, invite: invite.id, secret: invite.secret, name: ownName(), url },
-        // The owner calls back this server's address before it answers.
         timeoutMs: 25_000,
       }));
     } catch (e) {
@@ -190,7 +184,6 @@ export async function removeMemberAction(networkId: string, key: string): Promis
   if (!member) return { ok: false, error: "that server is not in the network" };
   removeMember(net.id, key);
   const roster = publishRoster(net.id);
-  // The removed server hears it too, so it stops pinging.
   await pushRoster(net.id, roster, [...membersExcept(net.id), { key, url: member.url }]);
   writeAudit({
     actorId: s.userId,
@@ -219,7 +212,6 @@ export async function leaveNetworkAction(networkId: string): Promise<ActionResul
   deleteNetworkLocal(net.id);
   writeAudit({ actorId: s.userId, action: "networks.leave", target: net.name, result: "ok", message: note || undefined });
   revalidatePath("/networks");
-  // A message only when there is more to say than the card disappearing.
   return note ? { ok: true, message: note } : { ok: true };
 }
 
@@ -227,9 +219,6 @@ export async function deleteNetworkAction(networkId: string): Promise<ActionResu
   const s = await requireAdmin();
   const net = getNetwork(networkId);
   if (!net || !isOwner(net)) return { ok: false, error: "only the network's owner deletes it" };
-  // Every member is told right away and drops the network when the signed
-  // final list arrives. One that cannot be reached now gets the same list in
-  // answer to its next ping (the owner keeps it, dissolveNetwork).
   const members = membersExcept(net.id);
   const last = dissolveNetwork(net.id);
   if (!last) return { ok: false, error: "only the network's owner deletes it" };

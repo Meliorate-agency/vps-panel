@@ -17,8 +17,6 @@ export const dynamic = "force-dynamic";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function formatLongDate(day: string, tz: string): string {
-  // Day is "YYYY-MM-DD" in the configured tz. Render at noon UTC of the same
-  // calendar day to dodge DST edge cases when extracting the weekday.
   const d = new Date(`${day}T12:00:00Z`);
   if (Number.isNaN(d.getTime())) return day;
   return d.toLocaleDateString(undefined, {
@@ -35,9 +33,6 @@ export default async function AuditPage({
 }: {
   searchParams: Promise<{ day?: string }>;
 }) {
-  // Every Terminal command is in here word for word (passwords typed on a
-  // command line included), with targets and error text: admins only, like
-  // the logs and task logs.
   const s = await requireSession();
   if (s.role !== "admin") {
     return (
@@ -54,19 +49,13 @@ export default async function AuditPage({
   const today = todayInTz();
   const requestedDay = sp.day && DATE_RE.test(sp.day) ? sp.day : null;
 
-  const days = listAuditDays(); // newest -> oldest
+  const days = listAuditDays();
   const newestWithLogs = days[0] ?? null;
   const oldestWithLogs = days[days.length - 1] ?? null;
 
-  // Default: newest day that has logs (or today if the log is empty entirely).
-  // Clamp future requests to today so a copy-pasted URL with day=2099-01-01
-  // doesn't pretend there's a future day.
   let currentDay = requestedDay ?? newestWithLogs ?? today;
   if (currentDay > today) currentDay = today;
 
-  // Prev = older day. If the current day has logs and is in the list, the
-  // next index is the prev day. Otherwise, find the first day in the list
-  // that's strictly older than currentDay.
   let prevDay: string | null = null;
   for (const d of days) {
     if (d < currentDay) {
@@ -75,9 +64,6 @@ export default async function AuditPage({
     }
   }
 
-  // Next = newer day. Walk the list backwards (oldest -> newest) and find
-  // the first one strictly newer than currentDay. Don't allow going beyond
-  // today even if the log somehow has future entries.
   let nextDay: string | null = null;
   for (let i = days.length - 1; i >= 0; i--) {
     if (days[i] > currentDay) {
@@ -204,15 +190,6 @@ export default async function AuditPage({
   );
 }
 
-/**
- * Render the Actor cell. We have three states:
- *  - actor_email present → the user who performed the action; show email.
- *  - actor_id present but no email → user row was deleted; show "#<id>"
- *    so log forensics still have something to grep for.
- *  - both null → system-driven event (e.g. a failed login that didn't
- *    match any user, where writeAudit is called with actorId: null);
- *    show "system" in muted text.
- */
 function renderActor(actorEmail: string | null, actorId: number | null): React.ReactNode {
   if (actorEmail) return <span className={styles.muted}>{actorEmail}</span>;
   if (actorId != null) {

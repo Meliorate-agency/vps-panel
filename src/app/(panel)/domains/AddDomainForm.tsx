@@ -13,12 +13,6 @@ type Result =
 
 type Action = (prev: Result | null, fd: FormData) => Promise<Result>;
 
-/**
- * Walk up the labels of `domain` and return the first one that's already a
- * managed zone. Same logic as findParentManagedZone in src/server-actions/sites.ts
- * — duplicated here because that file is "use server" and can't be imported
- * into a client component.
- */
 function findParentManagedZone(
   domain: string,
   managedZones: string[],
@@ -46,34 +40,10 @@ export default function AddDomainForm({
   action: Action;
   enableRecovery?: boolean;
   lockedDomain?: string;
-  /**
-   * If set, initializes the Domain input with this value (editable). Used
-   * by the "Set up HTTPS site" CTA on a dnsSubdomain row in /domains: it
-   * links here with ?prefill=<subdomain> so the operator lands on a
-   * one-click-ready form. Ignored if `lockedDomain` is also set (lock wins).
-   */
   prefillDomain?: string;
-  /**
-   * If set, initializes Mode = "Reverse proxy to port" and the Upstream
-   * port input. Used by the "Route subdomain" link on
-   * QuickInstallStrip cards (e.g. phpMyAdmin → 8081) so the operator
-   * lands on a form that only needs the subdomain typed before submit.
-   */
   prefillUpstreamPort?: number;
   submitLabel?: string;
-  /**
-   * List of PowerDNS zone names already managed by the panel. Used to detect
-   * when the user is entering a subdomain of an existing zone, so we can hint
-   * that we'll add an A record in the parent zone instead of creating a new
-   * one.
-   */
   managedZones?: string[];
-  /**
-   * The IPv6 choice for a zone this form creates: `available` = the server
-   * has an IPv6 address, `defaultOn` = Settings > DNS & SSL > IPv6 gives new
-   * domains IPv6. Left out (an agent without IPv6 settings, or it could not
-   * be asked), there is no checkbox and the agent applies its default.
-   */
   ipv6?: { available: boolean; defaultOn: boolean } | null;
 }) {
   const router = useRouter();
@@ -87,19 +57,12 @@ export default function AddDomainForm({
   const [domain, setDomain] = useState(lockedDomain ?? prefillDomain ?? "");
   const formRef = useRef<HTMLFormElement>(null);
 
-  // When the page was loaded with ?prefill, gently scroll the form into view
-  // so the operator sees the pre-filled value without hunting for it. Runs
-  // once on mount.
   useEffect(() => {
     if (prefillDomain && !lockedDomain) {
       formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  // Sync the input with the URL prefill so soft-navigation between rows
-  // (`/domains?prefill=foo` -> `/domains?prefill=bar`) actually updates the
-  // field. Without this, the form's useState initializer runs once and the
-  // input stays stuck at whatever the first mount value was.
   useEffect(() => {
     if (lockedDomain) return;
     setDomain(prefillDomain ?? "");
@@ -113,7 +76,6 @@ export default function AddDomainForm({
   const [createDnsZone, setCreateDnsZone] = useState(true);
   const [configureMail, setConfigureMail] = useState(true);
   const [ipv6On, setIpv6On] = useState(ipv6?.defaultOn ?? false);
-  // The default changed in Settings since this form was rendered.
   const ipv6Default = ipv6?.defaultOn ?? false;
   useEffect(() => {
     setIpv6On(ipv6Default);
@@ -127,8 +89,6 @@ export default function AddDomainForm({
     ? domain.slice(0, domain.length - parentZone.length - 1)
     : null;
   const isSubdomain = useMemo(() => isSubdomainName(domain), [domain]);
-  // Only a zone created here takes the choice: a name in a managed parent
-  // zone follows the parent, an existing zone keeps its own.
   const offerIpv6 =
     ipv6 != null && createDnsZone && !parentZone && !managedZones.includes(domain);
 
@@ -137,11 +97,6 @@ export default function AddDomainForm({
       ? state
       : null;
 
-  // Submitted by hand rather than through <form action>: React resets a form
-  // after its action ran, which put the Mode select back on "Static folder"
-  // and the checkboxes back to checked while the fields below (and the
-  // state) still said otherwise, so the next submit - a retry after an error,
-  // or the next domain - sent a folder site the operator never picked.
   const [, startTransition] = useTransition();
   function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -264,8 +219,6 @@ export default function AddDomainForm({
               disabled={!ipv6.available}
               onChange={(e) => setIpv6On(e.target.checked)}
             />
-            {/* What the box shows is what is sent: off while the server
-                has no address. */}
             <input type="hidden" name="ipv6" value={ipv6.available && ipv6On ? "on" : "off"} />
             IPv6 (AAAA records)
             {!ipv6.available ? (
@@ -381,18 +334,10 @@ export default function AddDomainForm({
             SSL badge once the cert lands (or to a Retry button with the
             failure reason if pre-flight or ACME refuses).
           </div>
-          {/* Keyed by task: the next domain's log starts empty instead of
-              continuing the previous domain's. */}
           <TaskProgress
             key={state.taskId}
             taskId={state.taskId}
             onComplete={(status) => {
-              // Trigger a soft refresh so the row in the list table re-renders
-              // with the fresh `sites` + cert status. Without this the badge
-              // is stuck on "issuing..." even though the task succeeded and
-              // the cert is already on disk. sslReconciler also revalidates
-              // server-side, but the operator is currently sitting on this
-              // page — we need a client-side nudge to actually re-fetch.
               router.refresh();
               void status;
             }}

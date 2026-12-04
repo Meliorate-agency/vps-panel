@@ -12,36 +12,6 @@ export const runtime = "nodejs";
 
 type Relayed = { code: number; body: string };
 
-/**
- * Streams an upload through to the agent.
- *
- * The request body is the file's raw bytes — the client sends the File object
- * directly, no multipart wrapper. That keeps the bytes flowing browser →
- * panel → agent → disk without any hop calling `formData()` and buffering a
- * multi-GB file in memory. The filename rides in the query string.
- *
- * src/proxy.ts does not match this route (it would keep only the first 10 MB
- * of the body), so the Origin check is made here.
- *
- * The size limit is the operator's (Settings > Panel > Uploads, lib/uploadLimit)
- * and is enforced here: up front from Content-Length, and by counting the
- * bytes as they pass. An upload stopped midway reaches the agent as a broken
- * stream, which it discards instead of saving what arrived. Free-space checks
- * and the temp-file-then-rename dance are the agent's job (`files::upload`).
- *
- * The agent refuses an upload it will not take (the name exists, the disk is
- * nearly full, a protected folder) before it reads any of the body. The body
- * is therefore announced with `Expect: 100-continue` and sent only once the
- * agent asks for it. Sent straight away, the bytes written after such an
- * answer failed with EPIPE, and that error could win the race against the
- * answer: the operator read "upload stream failed: write EPIPE" in place of
- * the reason.
- *
- * Once the body is on its way the agent can still stop (the disk fills up,
- * the agent restarts). Its answer is shown when one arrives. When the
- * connection just breaks, the operator gets a sentence that says so and
- * names the likely causes.
- */
 export async function POST(req: NextRequest) {
   const refused = originRefusal(req.headers);
   if (refused) return new Response(refused.message, { status: refused.status });
@@ -82,12 +52,8 @@ export async function POST(req: NextRequest) {
     declared !== null && declared > limit
       ? tooLarge
       : await new Promise<Relayed>((resolve) => {
-          // Why the panel stopped the relay, when it did: that is the answer,
-          // not the error the broken stream then causes on the agent side.
           let stopped: Relayed | null = null;
           const finish = (r: Relayed) => resolve(stopped ?? r);
-          // The agent has started to answer: its answer is the result, not
-          // the error of the body still being written to it.
           let answering = false;
           let sending = false;
 
@@ -102,8 +68,6 @@ export async function POST(req: NextRequest) {
               cb(null, chunk);
             },
             flush(cb) {
-              // A body that ends before its Content-Length must not be saved
-              // as the whole file.
               if (declared !== null && received !== declared) {
                 stopped = {
                   code: 400,
@@ -138,14 +102,11 @@ export async function POST(req: NextRequest) {
                   code: res.statusCode ?? 500,
                   body: Buffer.concat(chunks).toString("utf8"),
                 });
-                // Refused before the body was asked for: nothing was sent, so
-                // let go of the agent connection and of the browser's upload.
                 if (!sending) {
                   upstream.destroy();
                   req.body?.cancel().catch(() => {});
                 }
               });
-              // An answer that breaks off still carries the agent's status.
               res.on("error", () => {
                 const code = res.statusCode ?? 502;
                 finish({
@@ -155,10 +116,6 @@ export async function POST(req: NextRequest) {
               });
             },
           );
-          // The relay broke while the file was on its way and the agent gave
-          // no answer of its own (when it does, that answer is shown). Which
-          // side broke decides what to say; the socket error ("write EPIPE",
-          // "socket hang up") says nothing an operator can act on.
           let browserFailed = false;
           const mb = () => `${(received / (1024 * 1024)).toFixed(received < 10 * 1024 * 1024 ? 1 : 0)} MB`;
           const broken = (): Relayed =>
@@ -183,9 +140,6 @@ export async function POST(req: NextRequest) {
             if (answering && !stopped) return;
             finish(sending ? broken() : { code: 502, body: `agent unreachable: ${e.message}` });
           });
-          // Readable.fromWeb bridges the web ReadableStream to a node stream so
-          // it can be piped without ever being fully realised. On any error
-          // pipeline destroys the agent request mid-body.
           const send = () => {
             if (sending || answering) return;
             sending = true;
@@ -200,12 +154,9 @@ export async function POST(req: NextRequest) {
             });
           };
           upstream.once("continue", send);
-          // The agent asks within milliseconds. Should the Expect go
-          // unanswered, the body is sent anyway, as it always was.
           const unasked = setTimeout(send, 3000);
         });
 
-  // Audit the path, never the contents — an uploaded file may be anything.
   writeAudit({
     actorId: session.userId,
     action: "files.upload",

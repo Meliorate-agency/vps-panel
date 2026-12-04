@@ -26,8 +26,6 @@ import { requireSession } from "@/lib/auth";
 export const dynamic = "force-dynamic";
 
 export default async function FirewallPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const [status, jails, fail2banPolicy] = await Promise.all([
     agent.firewall.status().catch(() => null),
@@ -46,12 +44,9 @@ export default async function FirewallPage() {
 
       <div className={styles.section}>
         <h2 className={styles.sectionTitle}>UFW</h2>
-        {/* A div, not a p: the Enable button below is a form, and a form inside a
-            paragraph is invalid HTML that broke hydration of this page. */}
         <div style={{ margin: "0 0 12px", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <span>
             Status:{" "}
-            {/* No answer from the agent is not "inactive". */}
             <StatusBadge
               text={!status ? "unknown" : status.ufw_enabled ? "active" : "inactive"}
               tone={!status ? "muted" : status.ufw_enabled ? "ok" : "danger"}
@@ -92,10 +87,6 @@ export default async function FirewallPage() {
           scrollX="always"
           maxRows={12}
           columns={[
-            // All columns get explicit widths so the table has a real
-            // intrinsic width (~870px) and triggers horizontal scroll
-            // inside its purple card on mobile instead of squeezing
-            // the bound-address / process strings.
             { key: "port", label: "Port", width: "90px" },
             { key: "proto", label: "Proto", width: "80px" },
             { key: "address", label: "Bound to", width: "220px" },
@@ -104,8 +95,6 @@ export default async function FirewallPage() {
           ]}
           rows={[...(status?.listening_ports ?? [])]
             .sort((a, b) => {
-              // Smallest port first; same port → tcp before udp for a
-              // stable visual order across renders.
               if (a.port !== b.port) return a.port - b.port;
               return a.proto.localeCompare(b.proto);
             })
@@ -249,10 +238,6 @@ function RulesByProto({ rules }: { rules: string[] }) {
     const p = parseRule(r);
     buckets[p.proto].push(p);
   }
-  // Sort each bucket numerically ascending by port (or by the start of a
-  // range like "8000:9000"). Falls back to a lexicographic tiebreak so
-  // entries that aren't pure numbers (e.g. "from 1.2.3.4 to any port 22")
-  // still land in a stable order.
   const byPort = (a: ParsedRule, b: ParsedRule) => {
     const pa = portKey(a.display);
     const pb = portKey(b.display);
@@ -272,10 +257,6 @@ function RulesByProto({ rules }: { rules: string[] }) {
 }
 
 function portKey(display: string): number {
-  // Pull the first integer out of the display string. Handles "22", "80",
-  // "8000:9000" (sorts by 8000), and odd forms like "to any port 22"
-  // (sorts by 22). Non-port entries land at +Infinity so they cluster at
-  // the end of their bucket rather than at port 0.
   const m = display.match(/(\d{1,5})/);
   return m ? Number(m[1]) : Number.POSITIVE_INFINITY;
 }

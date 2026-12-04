@@ -8,11 +8,6 @@ import { requireSession } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
-/**
- * True while this panel hosts nothing yet: the only time an import can run
- * (the agent checks it properly before importing; this only decides
- * whether the Import buttons are shown).
- */
 function panelIsFresh(): boolean {
   const count = (table: string) => {
     try {
@@ -25,8 +20,6 @@ function panelIsFresh(): boolean {
 }
 
 export default async function ServerSnapshotsPage() {
-  // Checked here, not only in the (panel) layout: a client-side navigation
-  // renders the page without re-running the layout.
   await requireSession();
   const list = await agent.serverSnapshots.list().catch(() => ({ snapshots: [], free_bytes: null }));
   const fresh = panelIsFresh();

@@ -177,9 +177,6 @@
   border-color: var(--danger);
 }
 
-/* Matches .btn and .btnGhost, which have always had this. Without it a
-   disabled destructive button looked identical to a live one — and still lit
-   up on hover — so "Delete" read as clickable with nothing selected. */
 .btnDanger:disabled {
   opacity: 0.5;
   cursor: not-allowed;

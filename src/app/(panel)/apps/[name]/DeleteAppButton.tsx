@@ -4,13 +4,6 @@ import { useState, useTransition } from "react";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import styles from "@/components/page.module.css";
 
-/**
- * Styled replacement for the old window.confirm() delete prompt. Adds a
- * "wipe source directory" checkbox so the operator can pick whether
- * /srv/apps/<name> stays on disk (default — useful for re-deploys that
- * keep node_modules / .git) or gets `rm -rf`'d. For a Docker app the same
- * checkbox deletes its data volumes instead.
- */
 export default function DeleteAppButton({
   appName,
   sourceDir,
@@ -23,8 +16,6 @@ export default function DeleteAppButton({
     name: string,
     opts?: { wipe?: boolean },
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
-  /** Set for a Docker app: its image and data volume names, and the Git
-   *  checkout it is built from (null for an image from a registry). */
   docker?: { image: string; volumes: string[]; checkout?: string | null };
 }) {
   const [open, setOpen] = useState(false);
@@ -36,8 +27,6 @@ export default function DeleteAppButton({
     setError(null);
     startTransition(async () => {
       try {
-        // deleteAppAction redirects to /apps once the app is gone; what comes
-        // back here is the agent's refusal.
         const res = await deleteAction(appName, { wipe });
         if (!res.ok) {
           setError(res.error);
@@ -45,8 +34,6 @@ export default function DeleteAppButton({
         }
         setOpen(false);
       } catch (e) {
-        // redirect() throws a special "NEXT_REDIRECT" error to navigate.
-        // Don't treat that as a UI error — it's expected on success.
         const msg = e instanceof Error ? e.message : String(e);
         if (msg.includes("NEXT_REDIRECT")) {
           return;

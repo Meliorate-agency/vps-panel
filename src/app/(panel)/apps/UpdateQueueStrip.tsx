@@ -20,13 +20,6 @@ const RESULT_TEXT: Record<AppUpdateOutcome["result"], string> = {
   skipped: "skipped",
 };
 
-/**
- * The Update all queue on /apps: which app is being checked or updated,
- * which wait, and what happened to the ones done. Follows the agent every
- * 2 s while the queue runs and refreshes the page when it ends, so the
- * Updates column shows the new state. The last run's result stays until it
- * is dismissed (remembered in panel.db) or the next run starts.
- */
 export default function UpdateQueueStrip({
   initial,
   dismissedTaskId,
@@ -43,8 +36,6 @@ export default function UpdateQueueStrip({
   const [error, setError] = useState<string | null>(null);
   const [stopping, startStop] = useTransition();
 
-  // A page refresh (Update all started, or the run ended) hands a newer
-  // queue down.
   if (initial !== seenInitial) {
     setSeenInitial(initial);
     setQueue(initial);
@@ -95,7 +86,6 @@ export default function UpdateQueueStrip({
   const count = (r: AppUpdateOutcome["result"]) => queue.done.filter((o) => o.result === r).length;
   const failed = count("failed");
   const total = queue.done.length + queue.waiting.length + (queue.current ? 1 : 0);
-  // Up-to-date apps are only counted; the rest get a line each.
   const notable = queue.done.filter((o) => o.result !== "up_to_date");
   const tone = running ? styles.running : failed > 0 ? styles.failed : styles.finished;
 

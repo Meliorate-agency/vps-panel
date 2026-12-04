@@ -1,8 +1,3 @@
-/** Events the agent sends (agent/src/notify.rs, EVENTS: a test there checks
- *  that this list has the same ids; the network.* ones come from the panel's
- *  My Networks heartbeat through the agent). Each label says when it fires.
- *  A channel with none selected gets all of them, including events added by
- *  later updates. */
 export const NOTIFICATION_EVENTS = [
   {
     id: "ssl.fail",

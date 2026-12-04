@@ -28,11 +28,6 @@ function formatTs(iso: string): string {
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
 }
 
-/**
- * Restore puts an item back at its original absolute path and fails loudly if
- * something already occupies it — a restore must never silently overwrite the
- * thing that replaced it.
- */
 export default function TrashTable({ rows }: { rows: TrashRow[] }) {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);

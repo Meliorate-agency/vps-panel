@@ -15,7 +15,6 @@ export default async function TaskDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  // Task logs can include env values and build output with secrets.
   const s = await requireSession();
   if (s.role !== "admin") {
     return (
@@ -58,7 +57,6 @@ export default async function TaskDetailPage({
           </h1>
           <div className={styles.subtitle}>
             <StatusBadge text={task.status} />{" "}
-            {/* In the panel's time zone, like the task list, not raw UTC. */}
             <span>started {formatTaskTs(task.started_at)}</span>
             {task.finished_at && <span> &middot; finished {formatTaskTs(task.finished_at)}</span>}
           </div>

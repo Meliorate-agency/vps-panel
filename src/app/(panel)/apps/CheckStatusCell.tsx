@@ -34,12 +34,6 @@ function Spinner() {
   );
 }
 
-/**
- * The Updates cell when the page-load auto-check is off: a Check button that
- * asks about this one app (git fetch, or the registry for an image app) and
- * then shows the badge the auto-check would have, update popover included.
- * Checking changes nothing on the server; updating stays a separate click.
- */
 export default function CheckStatusCell({
   appName,
   imageApp,
@@ -49,9 +43,7 @@ export default function CheckStatusCell({
   refreshImageAction,
 }: {
   appName: string;
-  /** A Docker app pulled from a registry: no checkout, ask the registry. */
   imageApp: boolean;
-  /** A Docker app built from Git (an update runs docker build). */
   docker: boolean;
   updateAction: (name: string) => Promise<UpdateResult>;
   refreshGitAction: (name: string) => Promise<GitResult>;

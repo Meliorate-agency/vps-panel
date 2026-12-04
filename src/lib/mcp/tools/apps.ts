@@ -11,8 +11,6 @@ import {
   type Tool,
 } from "../types";
 
-// Hard-coded mirror of agent's APPS_BASE_DIR. We construct source_dir
-// from the app name here so the AI doesn't have to know the convention.
 const APPS_BASE_DIR = "/srv/apps";
 
 export const TOOLS: Tool[] = [
@@ -190,9 +188,6 @@ export const TOOLS: Tool[] = [
       const runtime =
         optionalString(args, "runtime") ??
         (image || buildGiven ? "docker" : (recorded?.runtime ?? "node"));
-      // A build: no image, but build settings, or a repository for an app
-      // that is not a Docker app yet (a re-run without settings keeps the
-      // saved ones instead of resetting them to the defaults).
       const build =
         runtime === "docker" && !image && (buildGiven || (repoUrl && recorded?.runtime !== "docker"))
           ? {
@@ -215,8 +210,6 @@ export const TOOLS: Tool[] = [
         : undefined;
       const body: CreateApp = {
         name,
-        // A build's checkout is where a Node app's is; an image has none; a
-        // re-run on saved Docker settings keeps what panel.db recorded.
         source_dir:
           runtime !== "docker" || build
             ? `${APPS_BASE_DIR}/${name}`
@@ -227,8 +220,6 @@ export const TOOLS: Tool[] = [
         port: requireNumber(args, "port"),
         runtime,
         docker,
-        // Omitted = keep what the app already has (a re-run used to reset a
-        // custom entrypoint and wipe the env file).
         exec_start: optionalString(args, "exec_start"),
         env: Array.isArray(args.env)
           ? (args.env as { key: string; value: string }[]).filter(

@@ -17,8 +17,6 @@ export default function NotificationForm({
 }: {
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
 }) {
-  // A refused add keeps the fields; an added one clears them, while the
-  // channel stays on the last pick.
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
   const [channel, setChannel] = useState("email");
   return (
@@ -82,7 +80,6 @@ export default function NotificationForm({
       )}
       {channel !== "email" && (
         <label style={{ display: "flex", gap: 6, alignItems: "flex-start", fontSize: 13, margin: "0 0 12px" }}>
-          {/* Keyed on the channel: switching it starts from off again. */}
           <input key={channel} type="checkbox" name="log_lines" style={{ marginTop: 3 }} />
           <span>
             Include log lines: the last lines of a failed task or a service&apos;s journal. They

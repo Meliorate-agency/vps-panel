@@ -8,7 +8,6 @@ import {
   type Tool,
 } from "../types";
 
-/** The route does not enforce a schema's enum, so check it here. */
 function requireOneOf<T extends string>(
   args: Record<string, unknown>,
   key: string,

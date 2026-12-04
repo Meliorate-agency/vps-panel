@@ -13,10 +13,6 @@ import {
 } from "@/lib/privacy";
 import { optionalBoolean, optionalString, requireString, type Tool } from "../types";
 
-// Settings > Privacy over MCP. The same code as the panel's forms
-// (lib/privacy.ts), with no panel user as the actor. Messages thrown here go
-// to the audit log, so none of them repeats an email address or IP address.
-
 export const TOOLS: Tool[] = [
   {
     page: "Settings",
@@ -85,7 +81,6 @@ export const TOOLS: Tool[] = [
       if (!saved.ok) throw new Error(saved.error);
 
       const deleted = change.retention_days !== undefined ? pruneByRetention() : null;
-      // server_geo is the panel's alone; the other three are the agent's to apply.
       const forAgent =
         change.log_ip !== undefined || change.log_query !== undefined || change.retention_days !== undefined;
       const applied = forAgent ? await applyPrivacy(null) : null;

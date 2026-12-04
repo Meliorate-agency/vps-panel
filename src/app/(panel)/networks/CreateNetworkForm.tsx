@@ -12,7 +12,6 @@ export default function CreateNetworkForm({
 }: {
   action: (prev: ActionResult | null, fd: FormData) => Promise<ActionResult>;
   disabled: boolean;
-  /** Called after the network was created (it shows up below). */
   onDone?: () => void;
 }) {
   const [state, formAction, pending, formRef] = useFormActionState<ActionResult | null>(action, null);

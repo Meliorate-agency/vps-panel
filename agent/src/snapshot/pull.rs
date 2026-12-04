@@ -1,13 +1,3 @@
-//! Pulling a server snapshot from another server's one-time link into
-//! `incoming/`, on the server that will import it.
-//!
-//! curl does the transfer: resumable (`-C -` with If-Range on the file's
-//! ETag, so a changed file is never stitched onto an old part), no
-//! redirects, http(s) only. The link's secret reaches curl on stdin (`-K -`),
-//! never on its command line, and is not kept on disk: a pull interrupted by
-//! an agent restart resumes when the same link is pulled again (the part
-//! file and the client id stay in `incoming/<link id>.pull.json`).
-
 use super::format::{self, Sidecar};
 use crate::error::{AgentError, AgentResult};
 use crate::ipc::tasks::TaskHandle;
@@ -20,13 +10,10 @@ use tokio::io::AsyncWriteExt;
 
 #[derive(Deserialize)]
 pub struct PullReq {
-    /// The link without its fragment.
     pub url: String,
-    /// The fragment: the link's secret.
     pub secret: String,
 }
 
-/// What the pull keeps between attempts (and agent restarts). No secret.
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 struct PullState {
@@ -38,9 +25,6 @@ struct PullState {
     etag: String,
 }
 
-/// The link's id when `url` is a snapshot link: http(s), a host, the exact
-/// path, nothing else. Limits what a pasted address can make this server
-/// fetch.
 pub fn link_id(url: &str) -> Result<String, String> {
     let u = url::Url::parse(url).map_err(|_| "that is not a link".to_string())?;
     if !matches!(u.scheme(), "https" | "http") {
@@ -130,7 +114,6 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
     if tokio::fs::metadata(&final_path).await.is_ok() {
         return Err(AgentError::Conflict(format!("{name} is here already; delete it first to pull it again")));
     }
-    // A different file behind the same link (or a first attempt): start over.
     if st.name != name || st.size != size || st.sha256 != sha256 || st.etag != etag {
         let _ = tokio::fs::remove_file(&part).await;
         st.name = name.clone();
@@ -189,7 +172,6 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
     )
     .await?;
     let _ = tokio::fs::remove_file(state_path(id)).await;
-    // Tell the other server the link is used up (best effort).
     if let Err(e) = curl_simple(req, &st.client_id, "DELETE").await {
         task.log(format!("note: the other server was not told the pull is done ({e}); its link expires on its own"));
     }
@@ -199,7 +181,6 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
 
 const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Attempts before giving up, and the longest wait between two.
 const MAX_ATTEMPTS: u32 = 40;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -210,8 +191,6 @@ async fn download(req: &PullReq, st: &PullState, part: &Path, task: &TaskHandle)
         let outcome = curl_get(req, st, part, task).await?;
         match outcome {
             Get::Done => return Ok(()),
-            // The server answered the whole file instead of the rest: the
-            // part held here is of another version. Once, start over.
             Get::NoResume if !restarted => {
                 restarted = true;
                 task.log("the other server sent the whole file again; starting over");
@@ -245,19 +224,13 @@ async fn download(req: &PullReq, st: &PullState, part: &Path, task: &TaskHandle)
 
 enum Get {
     Done,
-    /// curl exit 33: a range was asked for and the whole file came back.
     NoResume,
-    /// 4xx the pull cannot get past (expired, revoked, taken).
     Refused(u16, String),
-    /// 429.
     Busy,
-    /// Network trouble; worth another attempt.
     Broken(String),
 }
 
 fn curl_config(req: &PullReq, client_id: &str) -> String {
-    // curl config syntax: a quoted value with \" and \\ escaped. The secret
-    // and client id are base64url, so nothing needs escaping.
     format!(
         "header = \"Authorization: Bearer {}\"\nheader = \"X-Snapshot-Client: {}\"\n",
         req.secret, client_id
@@ -300,8 +273,6 @@ async fn run_curl(mut cmd: tokio::process::Command, config: String) -> std::io::
 
 async fn curl_get(req: &PullReq, st: &PullState, part: &Path, task: &TaskHandle) -> AgentResult<Get> {
     let mut cmd = curl_base();
-    // --fail: an error answer (410 and the like) must never be written into
-    // the part file, which a later attempt would resume from.
     cmd.args(["--fail", "--speed-limit", "1024", "--speed-time", "120", "-C", "-", "-w", "%{http_code}", "-o"]);
     cmd.arg(part);
     if !st.etag.is_empty() {
@@ -314,7 +285,6 @@ async fn curl_get(req: &PullReq, st: &PullState, part: &Path, task: &TaskHandle)
         stdin.write_all(curl_config(req, &st.client_id).as_bytes()).await?;
         drop(stdin);
     }
-    // Progress from the part file's size while curl runs.
     let started = std::time::Instant::now();
     let start_size = tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0);
     let mut tick = tokio::time::interval(Duration::from_secs(10));
@@ -343,7 +313,6 @@ async fn curl_get(req: &PullReq, st: &PullState, part: &Path, task: &TaskHandle)
     if code == 33 {
         return Ok(Get::NoResume);
     }
-    // -C - on a part that is already whole: the server answers 416.
     if http == 416 {
         let have = tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0);
         return Ok(if have == st.size { Get::Done } else { Get::NoResume });
@@ -426,8 +395,6 @@ fn host_of(url: &str) -> String {
     url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
 }
 
-/// The time in a snapshot's name, as RFC 3339 (the manifest's own time is
-/// inside the encrypted file).
 fn created_at_of(stem: &str) -> String {
     let Some(stamp) = stem.strip_suffix('Z').and_then(|s| s.get(s.len().saturating_sub(15)..)) else {
         return String::new();
@@ -437,8 +404,6 @@ fn created_at_of(stem: &str) -> String {
         .unwrap_or_default()
 }
 
-/// True when the panel's source has `commit` (so it is at that commit or
-/// newer, or knows it from another branch).
 pub async fn knows_commit(commit: &str) -> bool {
     if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;

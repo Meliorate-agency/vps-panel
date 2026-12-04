@@ -1,7 +1,3 @@
-/* Settings > Privacy. The choice cards, rows, notes and warning box are the
- * Mail tab's (mailIp.module.css); this file only adds what that one does not
- * have. Colours come from the theme variables only. */
-
 .intro {
   font-size: 13px;
   color: var(--text-dim);
@@ -9,7 +5,6 @@
   overflow-wrap: anywhere;
 }
 
-/* What the server does now: one row per part the agent reports. */
 .parts {
   list-style: none;
   display: flex;
@@ -66,7 +61,6 @@
   margin: 0;
 }
 
-/* A fieldset only there to disable what is in it. */
 .plain {
   border: none;
   padding: 0;
@@ -74,7 +68,6 @@
   min-width: 0;
 }
 
-/* "Keep logs for" and its Save button on one line, wrapping on a phone. */
 .inline {
   display: flex;
   flex-wrap: wrap;
@@ -86,7 +79,6 @@
   min-width: 220px;
 }
 
-/* Personal data request. */
 .kinds {
   border: none;
   padding: 0;
@@ -207,7 +199,6 @@
   overflow-y: auto;
 }
 
-/* In the erase confirmation: a tick box per source that will be changed. */
 .pickList {
   display: flex;
   flex-direction: column;

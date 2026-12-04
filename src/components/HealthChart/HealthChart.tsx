@@ -5,15 +5,6 @@ import styles from "./HealthChart.module.css";
 
 type Sample = { ts: number; v: number };
 
-/**
- * Live line for one number, sampled every `intervalMs`.
- *
- * The top of the chart is `scaleMax` when given (memory: 0..100%), else a
- * round number a bit above the highest sample so far. It used to scale to
- * the highest sample exactly, which pinned that sample to the very top: a
- * steady value (memory sitting at 35%) drew a straight line along the top
- * edge and looked like a pegged meter.
- */
 export default function HealthChart({
   fetchValue,
   label,
@@ -27,9 +18,7 @@ export default function HealthChart({
   label: string;
   color?: string;
   intervalMs?: number;
-  /** How many samples to keep. */
   max?: number;
-  /** Fixed top of the chart. Left out: a round number above the peak. */
   scaleMax?: number;
   unit?: string;
 }) {
@@ -38,11 +27,6 @@ export default function HealthChart({
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    // The next sample is asked for only after the last one came back. Server
-    // actions run one at a time, so a fixed interval queued a call every
-    // tick while a slow one (or the dashboard's folder measurement) was
-    // running, and the backlog kept delaying every other action, also on
-    // the next page after leaving this one.
     async function tick() {
       try {
         const v = await fetchValue();
@@ -52,7 +36,6 @@ export default function HealthChart({
           return next.slice(-max);
         });
       } catch {
-        // skip
       }
       if (!cancelled) timer = setTimeout(tick, intervalMs);
     }
@@ -83,7 +66,6 @@ export default function HealthChart({
         </span>
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className={styles.svg}>
-        {/* Half-scale line, so the height of the line means something. */}
         <line x1="0" y1={y(top / 2)} x2={w} y2={y(top / 2)} className={styles.grid} />
         {samples.length > 1 && (
           <>
@@ -111,7 +93,6 @@ export default function HealthChart({
   );
 }
 
-/** 1, 2 or 5 times a power of ten, at or above `v` with a little headroom. */
 function niceMax(v: number): number {
   if (!Number.isFinite(v) || v <= 0) return 1;
   const target = v * 1.15;

@@ -48,17 +48,12 @@ type Props = {
   nsPair: string;
   policy: Policy;
   catalog: CatalogEntry[];
-  /** Quick-install slugs already installed when the wizard loaded. */
   installedApps: string[];
   initialServices: CoreServiceState[];
   managedZones: string[];
-  /** Live sshd settings; null when they could not be read. */
   sshConfig: SshServerConfig | null;
-  /** SSH keys in root's authorized_keys. */
   rootKeyCount: number;
-  /** Tailscale's phase and tailnet IP while it is installed, else null. */
   tailscale: TailscaleCard | null;
-  /** This admin already changed their password (an ok audit row). */
   passwordChanged: boolean;
 };
 
@@ -87,7 +82,6 @@ export default function Wizard(props: Props) {
   const idx = props.steps.indexOf(step);
   const next = (): SetupStep | null =>
     idx >= 0 && idx < props.steps.length - 1 ? props.steps[idx + 1] : null;
-  // Back follows SETUP_STEPS, so reordering the steps there is enough.
   const prev = (): SetupStep => props.steps[Math.max(idx - 1, 0)];
 
   return (
@@ -302,17 +296,11 @@ function ServicesStep({
     }
   }
 
-  // The repair task whose end TaskProgress has reported. Until then the
-  // task counts as running: the action returns as soon as the agent accepts
-  // it, and a second Install meanwhile ran a second apt alongside it.
   const [repairDone, setRepairDone] = useState<string | null>(null);
   const repairTask = installState?.ok ? (installState.data?.taskId ?? null) : null;
   const repairRunning = repairTask !== null && repairDone !== repairTask;
 
   useEffect(() => {
-    // Auto-refresh while a repair task is in flight so freshly installed
-    // services flip to healthy without the operator having to hit the button.
-    // It used to keep polling for as long as the step stayed open.
     if (!repairRunning) return;
     const t = setInterval(refresh, 4000);
     return () => clearInterval(t);
@@ -532,7 +520,6 @@ function SecurityStep({
     });
   };
 
-  // Mirrors KNOWN_JAILS in agent/src/handlers/firewall.rs.
   const allJails = ["sshd", "postfix-sasl", "dovecot"];
 
   return (
@@ -659,12 +646,6 @@ function SecurityStep({
   );
 }
 
-/**
- * SSH login in the wizard. The install leaves password and root login on
- * (servers are often provisioned without a key); here the suggested setting
- * is off: password login off, root by key only. Nothing changes until the
- * operator applies it, and Settings > SSH server can turn it back on.
- */
 function SshLoginSetup({
   config,
   rootKeyCount,
@@ -745,19 +726,13 @@ function AppsStep({
   onNext: () => void;
 }) {
   const router = useRouter();
-  // Installed from this step, Tailscale has no card from the server until
-  // the refresh below lands; a fresh install waits for its login.
   const ts: TailscaleCard = tailscale ?? { phase: "needs_login", ip: null };
   const tsTone = phaseTone(ts.phase);
   const [installState, installFormAction, installPending] = useActionState<
     QuickInstallResult | null,
     FormData
   >(quickInstallAction, null);
-  // Installed = already installed when the step loaded, or an install task
-  // from this step that finished successfully. Those rows show "Installed"
-  // instead of an Install button.
   const [installed, setInstalled] = useState<Set<string>>(() => new Set(installedApps));
-  // Outcome per install task id, filled in when TaskProgress reports the end.
   const [finished, setFinished] = useState<Record<string, "succeeded" | "failed">>({});
   const current = installState?.ok ? installState.data : undefined;
   const runningSlug =
@@ -766,7 +741,6 @@ function AppsStep({
     current?.taskId && current.slug && finished[current.taskId] === "failed"
       ? current.slug
       : null;
-  // One install at a time: they share apt/docker and would trip over each other.
   const busy = installPending || runningSlug !== null;
 
   const onInstallDone = (status: "succeeded" | "failed") => {
@@ -775,7 +749,6 @@ function AppsStep({
     setFinished((f) => ({ ...f, [taskId]: status }));
     if (status === "succeeded") {
       setInstalled((s) => new Set(s).add(slug));
-      // Tailscale's phase comes from the server (setup page).
       if (slug === "tailscale") router.refresh();
     }
   };
@@ -878,7 +851,6 @@ function PasswordStep({
   alreadyChanged: boolean;
   onBack: () => void;
 }) {
-  // From the server, so a reload after the change still lets Finish through.
   const [changed, setChanged] = useState(alreadyChanged);
   const [finishing, startFinish] = useTransition();
 

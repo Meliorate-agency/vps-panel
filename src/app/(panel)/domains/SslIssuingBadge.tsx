@@ -4,21 +4,6 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 
-/**
- * "issuing..." badge that keeps the row honest without a manual reload.
- *
- * The cert is issued by an agent task; the panel's sslReconciler flips the
- * `sites` row when that task settles and revalidates /domains, but nothing
- * pushes that to an already-open tab. So while this badge is mounted the
- * page is re-rendered every few seconds. As soon as the server renders a
- * real badge (or a Retry button) this component unmounts. Each badge gives
- * up after the reconciler's own 15 minute window so a stuck task can never
- * keep a tab refreshing forever.
- *
- * All badges on the page share one timer: one refresh per interval however
- * many rows are issuing. With a timer each, N rows refreshed the page N times
- * per interval, and every refresh asks the agent about every zone.
- */
 const POLL_MS = 5_000;
 const MAX_MS = 15 * 60 * 1000;
 

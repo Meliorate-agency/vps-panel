@@ -31,11 +31,6 @@ import {
 const ADMIN_MACHINES = "https://login.tailscale.com/admin/machines";
 const ADMIN_KEYS = "https://login.tailscale.com/admin/settings/keys";
 
-/**
- * The Tailscale card's button: "Log in" until this server is on a tailnet,
- * "Manage" after. Opens the Tailscale dialog. `className` replaces the
- * card's button style (the setup wizard's Apps step uses its own).
- */
 export default function TailscaleManager({ card, className }: { card: TailscaleCard; className?: string }) {
   const [open, setOpen] = useState(false);
   const login = card.phase === "needs_login" || card.phase === "waiting_login";
@@ -48,7 +43,6 @@ export default function TailscaleManager({ card, className }: { card: TailscaleC
       >
         {login ? "Log in" : "Manage"}
       </button>
-      {/* Mounted only while open, so every open reads the state fresh. */}
       {open && <TailscaleDialog onClose={() => setOpen(false)} />}
     </>
   );
@@ -57,18 +51,12 @@ export default function TailscaleManager({ card, className }: { card: TailscaleC
 type Busy = null | "login" | "save" | "connect" | "disconnect" | "logout";
 type Outcome = { ok: boolean; text: string; steps?: string[] };
 
-/**
- * Everything about Tailscale on this server: state and addresses, log in
- * (a link someone opens, or an auth key), settings, connect / disconnect /
- * log out, the other machines, and a box for any other tailscale command.
- */
 function TailscaleDialog({ onClose }: { onClose: () => void }) {
   const router = useRouter();
   const [status, setStatus] = useState<TailscaleStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
-  // The login task to follow: started here, or found running on open.
   const [loginTask, setLoginTask] = useState<string | null>(null);
   const [keyLogin, setKeyLogin] = useState(false);
   const [confirm, setConfirm] = useState<null | "disconnect" | "logout">(null);
@@ -93,8 +81,6 @@ function TailscaleDialog({ onClose }: { onClose: () => void }) {
   }, [refresh]);
 
   const phase = tailscalePhase(status);
-  // Poll while something happens without a click here: a login waiting for
-  // its link, tailscaled starting, an admin approving the machine.
   const moving = phase === "waiting_login" || phase === "starting" || phase === "needs_approval";
   useEffect(() => {
     if (!moving) return;
@@ -147,8 +133,6 @@ function TailscaleDialog({ onClose }: { onClose: () => void }) {
     router.refresh();
   };
 
-  // "Starting" is a logged-in server connecting; NoState (also shown as
-  // starting) is tailscaled not knowing yet, so it gets no controls.
   const loggedIn =
     phase === "running" ||
     phase === "stopped" ||
@@ -239,7 +223,6 @@ function TailscaleDialog({ onClose }: { onClose: () => void }) {
           )}
 
           {(loggedIn || phase === "needs_approval") && status.prefs && (
-            // Keyed on the saved settings: after a save the form starts from them.
             <SettingsForm
               key={JSON.stringify(status.prefs)}
               status={status}
@@ -335,8 +318,6 @@ function LoginForm({
 }) {
   const [method, setMethod] = useState<"link" | "key">("link");
   const [authKey, setAuthKey] = useState("");
-  // A login sets everything (tailscale up --reset), so the form starts from
-  // the server-friendly defaults rather than whatever tailscaled holds.
   const [opts, setOpts] = useState<TailscaleOptions>({
     hostname: status.prefs?.hostname ?? "",
     ssh: false,
@@ -742,12 +723,6 @@ type Frame =
 
 const EXAMPLES = ["status", "netcheck", "ip -4", "serve status", "version"];
 
-/**
- * A one-line box for any other tailscale command (advertise routes, serve,
- * ping a machine...). It goes through the Terminal's endpoint (admin only,
- * audited, streamed, Stop kills it), but always as `tailscale` with the typed
- * words as plain arguments: see lib/tailscale.ts::tailscaleCommand.
- */
 function CommandBox() {
   const [input, setInput] = useState("");
   const [ran, setRan] = useState<string | null>(null);
@@ -760,7 +735,6 @@ function CommandBox() {
   useEffect(() => {
     outRef.current?.scrollTo(0, outRef.current.scrollHeight);
   }, [lines]);
-  // Closing the dialog stops a command still running.
   useEffect(() => () => abortRef.current?.abort(), []);
 
   const run = async () => {
@@ -789,7 +763,6 @@ function CommandBox() {
         add((await res.text().catch(() => "")) || `request failed (${res.status})`, true);
         return;
       }
-      // NDJSON, one frame per line; a chunk can end mid-frame.
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -885,8 +858,6 @@ function CommandBox() {
   );
 }
 
-/** Output text with its https links clickable (`tailscale up` and `serve`
- *  print the URL to open). */
 function Linkified({ text }: { text: string }) {
   const parts = text.split(/(https:\/\/[^\s"'<>]+)/g);
   return (

@@ -6,11 +6,6 @@ import { SNAPSHOT_NAME, relaySnapshotFile } from "@/lib/serverSnapshots/relay";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-/**
- * Downloads a server snapshot (Backups > Server snapshot). Admins only: the
- * file holds every database, mailbox and secret of the server, encrypted
- * with the passphrase chosen when it was made. Resumable (Range).
- */
 async function handle(req: NextRequest, params: Promise<{ name: string }>, method: "GET" | "HEAD") {
   const session = await getSession();
   if (!session || session.needsTotp) return new Response("unauthorized", { status: 401 });
@@ -20,7 +15,6 @@ async function handle(req: NextRequest, params: Promise<{ name: string }>, metho
 
   const range = req.headers.get("range");
   const res = await relaySnapshotFile({ name, method, range, ifRange: req.headers.get("if-range") });
-  // One audit row per download, not per resumed piece of it.
   const fromStart = !range || /^bytes=0-/.test(range.trim());
   if (method === "GET" && fromStart) {
     writeAudit({

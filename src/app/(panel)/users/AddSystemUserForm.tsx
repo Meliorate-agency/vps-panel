@@ -6,16 +6,6 @@ import { useFormActionState } from "@/lib/useFormActionState";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/**
- * Form for creating a new Linux account on the host. Posts to the server
- * action which calls the agent's `useradd -m` + `chpasswd` (+ optional
- * `usermod -aG sudo`). On success the form resets so the operator can
- * enroll another account without a lingering password value.
- *
- * Mirrors the AddPanelUserForm shape (two-column input rows, reveal toggle,
- * inline notice/error) so the /users page reads consistently across its
- * three sections.
- */
 export default function AddSystemUserForm({
   action,
 }: {

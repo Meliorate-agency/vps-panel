@@ -9,11 +9,6 @@ type Props = {
   groups: { page: string; tools: PreviewTool[] }[];
 };
 
-/**
- * Collapsible per-page browser of every MCP tool the panel exposes. Each
- * page is one `<details>` (defaulting collapsed); expanding it shows a
- * table per tool with name, type, required/optional, and description.
- */
 export default function ToolPreview({ groups }: Props) {
   return (
     <div>
@@ -133,8 +128,6 @@ function PropRow({
   );
 }
 
-/** Produce a compact JSON-Schema-flavoured type description like
- *  `array<{ key, value }>` or `integer (1024..65535)`. */
 function typeDescription(schema: ToolProperty): string {
   if (schema.type === "array") {
     const items = schema.items;

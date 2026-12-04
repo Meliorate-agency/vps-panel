@@ -6,11 +6,6 @@ import { takeRoster } from "@/lib/networks/sync";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/**
- * POST /api/peer/roster - the network's owner hands over a new member list
- * right after a change (a join, a removal, a leave, the network deleted).
- * Taken only when the pinned owner key signed it and it is newer.
- */
 export async function POST(req: NextRequest) {
   const r = await readSignedRequest(req, 120);
   if (r instanceof Response) return r;

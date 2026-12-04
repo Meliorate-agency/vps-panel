@@ -11,13 +11,10 @@ import MailIpDefaultForm from "./MailIpDefaultForm";
 import MailIpCheckPanel from "./MailIpCheckPanel";
 import MailIpDomains from "./MailIpDomains";
 
-/** The settings, or why they could not be read: no made-up defaults, or the
- *  form would save them. */
 export async function loadMailIpSettings(): Promise<MailIpSettings | { error: string }> {
   try {
     return await agent.mail.ipSettings();
   } catch (e: unknown) {
-    // An agent older than this setting answers with a bare 404.
     if (e instanceof AgentError && e.status === 404 && !e.body) {
       return { error: "the agent on this server does not have this setting yet. Update the panel." };
     }
@@ -25,7 +22,6 @@ export async function loadMailIpSettings(): Promise<MailIpSettings | { error: st
   }
 }
 
-/** Settings > Mail: which IP protocol outgoing mail uses, server-wide and per domain. */
 export default function MailIpSection({ settings }: { settings: MailIpSettings | { error: string } }) {
   return (
     <div className={styles.section} id="mail-ip">

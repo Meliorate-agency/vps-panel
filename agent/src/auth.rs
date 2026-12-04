@@ -9,7 +9,6 @@ use subtle::ConstantTimeEq;
 
 use crate::state::AppState;
 
-/// Who is on the other end of the unix socket (SO_PEERCRED).
 #[derive(Clone, Debug)]
 pub struct PeerCred {
     pub uid: Option<u32>,
@@ -31,9 +30,6 @@ pub async fn bearer_auth(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Result<Response, AgentError> {
-    // Only root and the panel's own user may talk to the agent, whatever
-    // else can open the socket or has read the token. www-data used to be in
-    // the socket's group and could read the token.
     if let Some(panel_uid) = state.config.vps_panel_uid {
         let peer = req
             .extensions()

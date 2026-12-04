@@ -1,19 +1,6 @@
 import "server-only";
 import { db } from "./db";
 
-/**
- * Per-folder command history for /terminal.
- *
- * The rule the UI promises: a command never appears twice in a folder, and
- * re-running it moves it to the top. That's an upsert on
- * `(actor_id, path, command)` bumping `last_used_at` — the UNIQUE index does
- * the deduplication, so there's no read-then-write race between two tabs.
- *
- * History is scoped to the exact directory string. `/srv/apps` and
- * `/srv/apps/myapp` are separate lists by design: the whole point is that what
- * you ran in one folder doesn't clutter another.
- */
-
 export type HistoryRow = {
   id: number;
   command: string;
@@ -21,14 +8,10 @@ export type HistoryRow = {
   last_used_at: string;
 };
 
-/** Keep the most recent N commands per folder; older ones are pruned on write. */
 const PER_PATH_LIMIT = 100;
 
-/** Commands longer than this are almost certainly a paste accident. */
 const MAX_COMMAND_LENGTH = 4000;
 
-/** Trailing slashes and whitespace would otherwise fork one folder's history
- *  into several lists that look identical in the UI. */
 export function normalizePath(p: string): string {
   const trimmed = p.trim();
   if (!trimmed) return "/";
@@ -50,8 +33,6 @@ export function recordCommand(actorId: number, path: string, command: string): v
     )
     .run(actorId, dir, cmd);
 
-  // Prune by rank rather than by age: a folder you use twice a year should
-  // keep its history, a folder you hammer shouldn't grow without limit.
   db()
     .prepare(
       `DELETE FROM terminal_history
@@ -78,8 +59,6 @@ export function historyForPath(actorId: number, path: string, limit = 50): Histo
 }
 
 export function deleteHistoryEntry(actorId: number, id: number): void {
-  // actor_id in the WHERE clause, not just the id — one admin must not be able
-  // to delete another's history by guessing a row id.
   db()
     .prepare(`DELETE FROM terminal_history WHERE id = ? AND actor_id = ?`)
     .run(id, actorId);
@@ -91,8 +70,6 @@ export function clearHistoryForPath(actorId: number, path: string): void {
     .run(actorId, normalizePath(path));
 }
 
-/** Folders this user has actually run something in, most recent first. Drives
- *  the "jump back to where you were working" list on the terminal page. */
 export function recentPaths(actorId: number, limit = 12): { path: string; last_used_at: string }[] {
   return db()
     .prepare(

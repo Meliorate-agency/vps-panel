@@ -15,19 +15,6 @@ import { db } from "./db";
 import { agentErrorMessage } from "./redirects";
 import { getSetting } from "./settings";
 
-/**
- * Settings > Privacy, the part both the server actions and the MCP tools
- * use: the four settings, what the agent reports about them, and the
- * personal data request (what the server holds about one email address or IP
- * address, and erasing it).
- *
- * The settings are rows in panel.db. The agent reads the first three itself
- * (also once when it starts); `privacy.server_geo` is the panel's alone.
- * Every default is the behaviour from before these settings existed.
- */
-
-// ─── The settings ────────────────────────────────────────────────────────
-
 export const PRIVACY_LOG_IP_KEY = "privacy.log_ip";
 export const PRIVACY_LOG_QUERY_KEY = "privacy.log_query";
 export const PRIVACY_RETENTION_KEY = "privacy.retention_days";
@@ -39,16 +26,10 @@ export const RETENTION_MAX_DAYS = 3650;
 export type PrivacySettings = {
   log_ip: "full" | "masked";
   log_query: "keep" | "strip";
-  /** null = no limit. */
   retention_days: number | null;
   server_geo: "on" | "off";
 };
 
-/**
- * "Keep logs for N days", or null for no limit. Anything that is not a whole
- * number from 7 to 3650 counts as no limit: a value nobody could have saved
- * here must never delete data.
- */
 export function retentionDays(): number | null {
   const raw = getSetting(PRIVACY_RETENTION_KEY, "").trim();
   if (!/^\d{1,4}$/.test(raw)) return null;
@@ -56,7 +37,6 @@ export function retentionDays(): number | null {
   return n >= RETENTION_MIN_DAYS && n <= RETENTION_MAX_DAYS ? n : null;
 }
 
-/** False only when the operator switched the server-location lookups off. */
 export function serverGeoEnabled(): boolean {
   return getSetting(PRIVACY_SERVER_GEO_KEY, "on") !== "off";
 }
@@ -70,7 +50,6 @@ export function privacySettings(): PrivacySettings {
   };
 }
 
-/** A retention as it comes from a form or a tool: "", null = no limit. */
 export function parseRetention(v: unknown): { days: number | null } | { error: string } {
   if (v === null || v === undefined || v === "") return { days: null };
   const n = typeof v === "number" ? v : typeof v === "string" && /^\d{1,4}$/.test(v.trim()) ? Number(v.trim()) : NaN;
@@ -82,12 +61,10 @@ export function parseRetention(v: unknown): { days: number | null } | { error: s
   return { days: n };
 }
 
-/** Saving `next` deletes data that `current` still keeps. */
 export function retentionIsLower(current: number | null, next: number | null): boolean {
   return next !== null && (current === null || next < current);
 }
 
-/** Only the keys that are present are checked and written. */
 export type PrivacyChange = {
   log_ip?: unknown;
   log_query?: unknown;
@@ -95,11 +72,6 @@ export type PrivacyChange = {
   server_geo?: unknown;
 };
 
-/**
- * Checks every given value against what the setting allows, then writes them
- * together: nothing is stored when one of them is refused. Each written key
- * gets its line in the audit log.
- */
 export function savePrivacySettings(
   change: PrivacyChange,
   actorId: number | null,
@@ -150,12 +122,6 @@ export function savePrivacySettings(
   return { ok: true, settings: privacySettings() };
 }
 
-// ─── What the agent reports ──────────────────────────────────────────────
-
-/**
- * The agent's message without its "invalid input: " style prefix. An agent
- * older than the privacy routes answers them with a bare 404.
- */
 export function privacyAgentError(e: unknown): string {
   if (e instanceof AgentError) {
     if (e.status === 404 && !e.body) {
@@ -174,7 +140,6 @@ function text(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
-/** The agent may add fields; the panel takes the ones it knows. */
 function cleanStatus(raw: unknown): PrivacyStatus {
   if (typeof raw !== "object" || raw === null) throw new Error("The agent's answer was empty.");
   const r = raw as Partial<PrivacyStatus>;
@@ -198,7 +163,6 @@ function cleanStatus(raw: unknown): PrivacyStatus {
   };
 }
 
-/** What holds on the server now, or why it could not be read. */
 export async function loadPrivacyStatus(): Promise<PrivacyStatus | { error: string }> {
   try {
     return cleanStatus(await agent.privacy.status());
@@ -207,10 +171,6 @@ export async function loadPrivacyStatus(): Promise<PrivacyStatus | { error: stri
   }
 }
 
-/**
- * Tells the agent to bring the system to the stored settings. The settings
- * stay saved when this fails; the failure goes to the audit log.
- */
 export async function applyPrivacy(
   actorId: number | null,
 ): Promise<{ ok: true; status: PrivacyStatus } | { ok: false; error: string }> {
@@ -223,21 +183,15 @@ export async function applyPrivacy(
   }
 }
 
-// ─── The person asked about ──────────────────────────────────────────────
-
 export type Subject = {
   kind: SubjectKind;
-  /** Normalised: an email in lower case, an IP in its shortest form. */
   value: string;
-  /** Lower-case spellings to look for: `value`, and an IPv6 address as it was typed. */
   forms: string[];
 };
 
-// One address, nothing around it: no display name, no list, no spaces.
 const EMAIL_RE =
   /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
-/** An IPv6 address the way the URL parser writes it: lower case, zeros collapsed. */
 function shortV6(ip: string): string | null {
   try {
     return new URL(`http://[${ip}]/`).hostname.replace(/^\[|\]$/g, "");
@@ -246,7 +200,6 @@ function shortV6(ip: string): string | null {
   }
 }
 
-/** The error messages never repeat the value: they can end up in the audit log. */
 export function parseSubject(kind: unknown, value: unknown): Subject | { error: string } {
   if (kind !== "email" && kind !== "ip") return { error: "Choose email address or IP address." };
   const v = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -263,11 +216,6 @@ export function parseSubject(kind: unknown, value: unknown): Subject | { error: 
   return { kind, value: short, forms: [...new Set([short, v])] };
 }
 
-/**
- * The masked form the logs use: an IPv4 address with its last number zeroed
- * (203.0.113.87 -> 203.0.113.0), an IPv6 address cut to its first three
- * groups (2001:db8:85a3:8d3::7 -> 2001:db8:85a3::).
- */
 export function maskIp(ip: string): string {
   if (isIP(ip) === 4) return ip.replace(/\.\d+$/, ".0");
   const short = shortV6(ip);
@@ -279,11 +227,7 @@ export function maskIp(ip: string): string {
   return shortV6(`${groups.slice(0, 3).join(":")}::`) ?? ip;
 }
 
-/** For the audit log, which must not hold the value itself. */
 function subjectTag(s: Subject): string {
-  // Keyed with a secret of this server. A plain hash of an IPv4 address can be
-  // found again by hashing all four billion of them, so the audit log would
-  // still have said which address was asked about.
   const key = `privacy-audit:${config.jwtSecret}`;
   return `${s.kind} hmac:${createHmac("sha256", key).update(s.value).digest("hex").slice(0, 12)}`;
 }
@@ -294,12 +238,6 @@ function escapeRe(s: string): string {
 
 const HEX = /[0-9a-f]/i;
 
-/**
- * Whether the match at [start, end) is the subject itself and not a piece
- * of a longer address: 203.0.113.8 inside 203.0.113.87, ann@example.com
- * inside joann@example.com or ann@example.com.au, 2001:db8::1 inside
- * 2001:db8::1:2. An erase replaces what this accepts, so it leans towards no.
- */
 function standsAlone(s: Subject, hay: string, start: number, end: number): boolean {
   const before = hay[start - 1] ?? "";
   const before2 = hay[start - 2] ?? "";
@@ -320,7 +258,6 @@ function standsAlone(s: Subject, hay: string, start: number, end: number): boole
   return !(after === "." && /[0-9]/.test(after2));
 }
 
-/** Finds the subject in free text (any letter case), and replaces it. */
 function subjectMatcher(s: Subject) {
   const pattern = [...s.forms].sort((a, b) => b.length - a.length).map(escapeRe).join("|");
   const replace = (hay: string, by: string): { text: string; n: number } => {
@@ -342,8 +279,6 @@ function subjectMatcher(s: Subject) {
     has: (hay: string | null): boolean => hay !== null && replace(hay, "").n > 0,
   };
 }
-
-// ─── The panel's own records about the subject ───────────────────────────
 
 const SAMPLE_COUNT = 20;
 const SAMPLE_CHARS = 500;
@@ -380,8 +315,7 @@ function usersSource(s: Subject): SubjectSource {
 
 function loginsWhere(s: Subject): { where: string; params: string[] } {
   return s.kind === "email"
-    ? // Two-factor code attempts are stored as `totp:<email>` (server-actions/auth.ts).
-      { where: "lower(email) IN (?, ?)", params: [s.value, `totp:${s.value}`] }
+    ? { where: "lower(email) IN (?, ?)", params: [s.value, `totp:${s.value}`] }
     : { where: `lower(ip) IN (${marks(s.forms.length)})`, params: s.forms };
 }
 
@@ -417,12 +351,6 @@ type AuditHit = {
   message: string | null;
 };
 
-/**
- * Audit entries that name the subject in their target or message, newest
- * first. SQL narrows the table down to rows that contain one of the
- * spellings; `standsAlone` then drops the ones where it is part of a longer
- * address.
- */
 function* auditHits(s: Subject): Generator<AuditHit> {
   const where = s.forms
     .map(() => "instr(lower(coalesce(target, '')), ?) > 0 OR instr(lower(coalesce(message, '')), ?) > 0")
@@ -436,7 +364,6 @@ function* auditHits(s: Subject): Generator<AuditHit> {
   }
 }
 
-/** What an erase writes in place of the subject. */
 function erasedAs(s: Subject): string {
   return s.kind === "email" ? "[erased]" : maskIp(s.value);
 }
@@ -488,7 +415,6 @@ function eraseAudit(s: Subject): SubjectEraseItem {
   const update = conn.prepare(`UPDATE audit_log SET target = ?, message = ? WHERE id = ?`);
   let n = 0;
   conn.transaction(() => {
-    // Collected first: the rows are changed while the same table is read.
     for (const r of [...auditHits(s)]) {
       const target = r.target === null ? null : match.replace(r.target, by).text;
       const message = r.message === null ? null : match.replace(r.message, by).text;
@@ -498,9 +424,6 @@ function eraseAudit(s: Subject): SubjectEraseItem {
   return { id: PANEL_AUDIT, ok: true, changed: n, detail: n === 1 ? "1 entry changed." : `${n} entries changed.` };
 }
 
-// ─── Search and erase, panel and agent together ──────────────────────────
-
-/** The agent may add fields, and a source may come without some: take what the panel knows. */
 function cleanSources(raw: unknown): SubjectSource[] {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -524,19 +447,11 @@ function cleanSources(raw: unknown): SubjectSource[] {
 export type SubjectSearch = {
   kind: SubjectKind;
   value: string;
-  /** The server's sources (from the agent), then the panel's own. */
   sources: SubjectSource[];
-  /** Why the server's sources are missing; null when the agent answered. */
   agent_error: string | null;
-  /** ISO time. */
   searched_at: string;
 };
 
-/**
- * What the server and the panel hold about one email address or IP address.
- * The panel's own records are always searched; when the agent cannot be
- * asked, the result says so instead of failing as a whole.
- */
 export async function searchSubject(
   kind: unknown,
   value: unknown,
@@ -581,12 +496,6 @@ export async function searchSubject(
 
 const SOURCE_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
-/**
- * Erases the subject from the listed sources: the panel's sign-in records
- * (deleted) and audit entries (the value replaced) here, everything else
- * through the agent, which acts on its erasable sources only. Never deletes
- * a panel account. The audit entry names the kind and a hash, not the value.
- */
 export async function eraseSubject(
   kind: unknown,
   value: unknown,
@@ -649,7 +558,6 @@ export async function eraseSubject(
     }
   }
 
-  // Ids, counts and outcomes only: a `detail` may quote the value.
   writeAudit({
     actorId,
     action: "privacy.subject.erase",

@@ -13,11 +13,6 @@ export type HostnameResult =
 
 const LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
-/**
- * Sets the server's own hostname (Settings > Server). The checks mirror the
- * agent's (agent/src/handlers/hostname.rs) so a typo gets its message
- * before the round trip; the agent checks again.
- */
 export async function setServerHostnameAction(
   _prev: HostnameResult | null,
   fd: FormData,

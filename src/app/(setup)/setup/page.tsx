@@ -14,12 +14,6 @@ export const dynamic = "force-dynamic";
 export default async function SetupPage() {
   const session = await requireSession();
   const state = await getSetupState();
-  // The Password step only lets Finish through once the installer's password
-  // was changed. Remembered by the browser alone, a reload forgot it. Every
-  // successful change writes an ok `password.change` audit row for the user
-  // (changePasswordAction; audit rows are never deleted). Comparing the
-  // stored hash with ADMIN_INITIAL_PASSWORD would not do: that only seeds
-  // the first admin, so for anyone else it reads as "changed".
   const passwordChanged =
     db()
       .prepare(
@@ -34,8 +28,6 @@ export default async function SetupPage() {
   const initialServices = await agent.system.services().catch(() => []);
   const pdnsZones = await agent.dns.listZones().catch(() => []);
   const recipes = await agent.quickInstall.list().catch(() => []);
-  // As on /apps, only the phase and the tailnet IP reach the client; the
-  // Tailscale dialog fetches the login link itself, admins only.
   const tailscale = recipes.some((r) => r.slug === "tailscale" && r.installed)
     ? tailscaleCard(await agent.tailscale.status().catch(() => null))
     : null;

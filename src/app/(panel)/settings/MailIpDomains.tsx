@@ -29,11 +29,6 @@ type CheckOutcome =
   | { ok: true; data: MailDomainDnsCheck; at: string }
   | { ok: false; error: string };
 
-/**
- * Settings > Mail, per domain: which protocol mail from that domain goes out
- * over, and a live check of its DNS records. One <tbody> per domain, keyed by
- * name, so a row keeps its own state when the page re-renders after a save.
- */
 export default function MailIpDomains({
   domains,
   defaultProtocol,
@@ -98,7 +93,6 @@ function DomainRow({
   const [check, setCheck] = useState<CheckOutcome | null>(null);
   const checkSeq = useRef(0);
 
-  // After a save the page re-renders with the stored value; follow it.
   const seen = useRef(saved);
   useEffect(() => {
     if (seen.current === saved) return;
@@ -118,7 +112,6 @@ function DomainRow({
         r = { ok: false, error: errorText(e) };
       }
       if (id !== saveSeq.current) return;
-      // In the transition too, so the message and the re-rendered row show together.
       startSave(() => {
         if (r.ok) setSave({ kind: "saved", effective: r.data.effective });
         else if (r.needsForce) setSave({ kind: "force", error: r.error, preference });

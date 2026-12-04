@@ -8,13 +8,6 @@ type Result =
   | { ok: true; data?: { password: string } }
   | { ok: false; error: string };
 
-/**
- * Reset the password of a MariaDB user or a Postgres role from a popup.
- * Engine-agnostic: the page binds the target identity into `action`, so this
- * component only deals with the password string. Leave the field blank to let
- * the server generate one; on success the new password is shown once (the
- * panel never stores it), with a reminder to update the app's DB config.
- */
 export default function ChangePasswordButton({
   identity,
   action,
@@ -37,7 +30,6 @@ export default function ChangePasswordButton({
 
   const onConfirm = () => {
     if (pending) return;
-    // Second click once the new password is shown just closes the dialog.
     if (newPassword) {
       setOpen(false);
       return;

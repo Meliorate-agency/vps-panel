@@ -15,15 +15,6 @@ type Props = {
   ) => Promise<UpdateN8nResult>;
 };
 
-/**
- * "Update available" affordance for the n8n quick-install card. The agent's
- * /quick-install list flags n8n when the registry serves a newer n8nio/n8n
- * image than the running container; this pill renders top-right of the card
- * only then. Click → confirm → pull the latest image + recreate the container
- * (workflows / credentials in the n8n_data volume preserved, public-URL env +
- * bind kept), with the docker log streamed live. On success the page refreshes
- * so the badge disappears.
- */
 export default function N8nUpdateButton({ updateAction }: Props) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
@@ -32,11 +23,6 @@ export default function N8nUpdateButton({ updateAction }: Props) {
     FormData
   >(updateAction, null);
 
-  // useActionState keeps the last result. Reopening after a failed update
-  // showed that task's log and no Confirm, so no retry until a reload: the
-  // dialog now opens past a finished task (and past an error), and a failed
-  // task offers Try again. A task still running stays on show, so a second
-  // click cannot start a second update.
   const [openedWith, setOpenedWith] = useState<UpdateN8nResult | null>(null);
   const [finished, setFinished] = useState<{
     taskId: string;
@@ -45,8 +31,6 @@ export default function N8nUpdateButton({ updateAction }: Props) {
   const result = state !== openedWith ? state : null;
   const taskId = result?.ok ? result.data.taskId : null;
 
-  // Once the task is accepted we hand the dialog over to the streaming log +
-  // our own Close button, so hide ConfirmDialog's built-in action row.
   const started = !!taskId;
 
   return (
@@ -88,8 +72,6 @@ export default function N8nUpdateButton({ updateAction }: Props) {
         pending={pending}
         hideActions={started}
         lockDismiss={pending}
-        // Inside a transition, or pending never turns true and a second
-        // click starts a second update.
         onConfirm={() => startTransition(() => formAction(new FormData()))}
         onCancel={() => {
           if (pending) return;

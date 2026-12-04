@@ -4,20 +4,10 @@ import { useEffect, useRef, useState } from "react";
 
 type Props = { slug: string; size?: number };
 
-// Render priority:
-//   1. Try /public/icons/<slug>.svg — drop the vendor's official logo there
-//      and it gets served instead of the inline stylized mark below.
-//   2. If that 404s (file absent), fall back to the inline geometric icon
-//      defined in this file.
-// No manual registry to keep in sync — adding or removing a file in
-// /public/icons/ flips the icon automatically.
-
 export default function ServiceIcon({ slug, size = 36 }: Props) {
   const [staticFailed, setStaticFailed] = useState(false);
   const imgRef = useRef<HTMLImageElement>(null);
 
-  // A 404 that lands before hydration never reaches onError (React attaches it
-  // too late), which left a broken-image box: check the image once mounted.
   useEffect(() => {
     const img = imgRef.current;
     if (img?.complete && img.naturalWidth === 0) setStaticFailed(true);
@@ -69,7 +59,6 @@ export default function ServiceIcon({ slug, size = 36 }: Props) {
 }
 
 function TailscaleMark({ size }: { size: number }) {
-  // Tailscale's nine dots: the T (top row + middle column) solid, the rest faint.
   const solid = new Set(["0,0", "1,0", "2,0", "1,1", "1,2"]);
   const dots = [0, 1, 2].flatMap((y) => [0, 1, 2].map((x) => [x, y] as const));
   return (
@@ -89,9 +78,6 @@ function TailscaleMark({ size }: { size: number }) {
 }
 
 function PgVectorMark({ size }: { size: number }) {
-  // Postgres blue (matches PostgresMark) + an embedding-vector arrow with
-  // scattered points, so it reads as "Postgres vectors" and stays visually
-  // distinct from Qdrant's magenta VectorField.
   const color = "#6aa1ff";
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true">

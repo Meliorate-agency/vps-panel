@@ -2,12 +2,6 @@ import "server-only";
 import { db } from "./db";
 import { agent, AgentError, type RedirectRuleInput } from "./agent";
 
-/**
- * Redirect rules (301 / 302) live in panel.db and are pushed to the agent as
- * a whole per-domain set - the agent is a renderer, never a store. Every
- * mutation therefore goes: write the row(s), then `syncDomainRedirects`.
- */
-
 export type RedirectCode = 301 | 302;
 export type RedirectMatchMode = "exact" | "prefix";
 
@@ -39,11 +33,6 @@ export function getRedirect(id: number): RedirectRow | null {
   return (db().prepare(`${SELECT} WHERE id = ?`).get(id) as RedirectRow | undefined) ?? null;
 }
 
-/**
- * Push the domain's complete rule set to the agent, which rewrites
- * `/etc/nginx/vps-redirects/<domain>/redirects.conf`, ensures the vhost
- * includes it, tests and reloads nginx. An empty set removes the file.
- */
 export async function syncDomainRedirects(domain: string): Promise<void> {
   const rules: RedirectRuleInput[] = listRedirectsForDomain(domain).map((r) => ({
     id: r.id,
@@ -55,24 +44,17 @@ export async function syncDomainRedirects(domain: string): Promise<void> {
   await agent.redirects.put(domain, rules);
 }
 
-/** The agent answers `{error, code}` JSON; surface the sentence, not the envelope. */
 export function agentErrorMessage(e: unknown): string {
   if (e instanceof AgentError) {
     try {
       const parsed = JSON.parse(e.body) as { error?: string };
       if (parsed.error) return parsed.error;
     } catch {
-      // not JSON - fall through to the raw message
     }
     return e.body || e.message;
   }
   return e instanceof Error ? e.message : String(e);
 }
-
-// ─── Validation ─────────────────────────────────────────────────────────
-// Mirrors agent/src/handlers/redirects.rs so the form gets an immediate,
-// specific message instead of a relayed agent error. The agent re-checks
-// everything; this is UX, not the security boundary.
 
 const DOMAIN_RE =
   /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -89,7 +71,6 @@ export function parseMatchMode(v: string): RedirectMatchMode | null {
   return v === "exact" || v === "prefix" ? v : null;
 }
 
-/** Trim, and for prefix rules drop the trailing slash (`/blog/` == `/blog`). */
 export function normalizeSourcePath(raw: string, mode: RedirectMatchMode): string {
   let p = raw.trim();
   if (mode === "prefix" && p.length > 1) p = p.replace(/\/+$/, "");

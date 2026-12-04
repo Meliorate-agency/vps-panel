@@ -78,9 +78,6 @@ export const TOOLS: Tool[] = [
       const zone = await agent.dns.createZone(requireString(args, "name"), optionalString(args, "seed_ip"), {
         ipv6: optionalBoolean(args, "ipv6"),
       });
-      // Listed as one of the panel's zones, as when it is added on /domains
-      // (it showed there as a foreign zone to adopt, and Add mailbox did not
-      // offer it).
       db().prepare(`INSERT OR IGNORE INTO domains (name) VALUES (?)`).run(zone.name);
       return zone;
     },

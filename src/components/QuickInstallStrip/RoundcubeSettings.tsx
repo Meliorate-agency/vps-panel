@@ -20,14 +20,6 @@ type Props = {
   ) => Promise<UpdateRoundcubeSettingsResult>;
 };
 
-/**
- * Settings button + modal for the Roundcube quick-install card. Opens a
- * dialog that reads the running container's current IMAP/SMTP target,
- * shows the operator both the current value AND postfix's myhostname
- * (so they can spot drift at a glance), and lets them edit + apply new
- * values. Apply spawns an agent task that stops + recreates the container
- * and wipes the cached config volume.
- */
 export default function RoundcubeSettings({ getAction, updateAction }: Props) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
@@ -38,17 +30,10 @@ export default function RoundcubeSettings({ getAction, updateAction }: Props) {
     FormData
   >(updateAction, null);
 
-  // Form-controlled fields prefilled from the loaded settings.
   const [mailHost, setMailHost] = useState("");
   const [imapPort, setImapPort] = useState<number>(993);
   const [smtpPort, setSmtpPort] = useState<number>(587);
 
-  // Fetch the current settings every time the dialog opens so the operator
-  // always sees fresh values, not whatever was cached from the last visit.
-  // Load once per open. The getAction prop gets a new identity whenever the
-  // page refreshes (another action, a finished task, the n8n auto-check
-  // toggle), and depending on it reloaded the settings and wiped what the
-  // operator had typed.
   useEffect(() => {
     if (!open) return;
     setLoaded(null);
@@ -64,13 +49,9 @@ export default function RoundcubeSettings({ getAction, updateAction }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // When the apply task finishes, refresh the parent route so the strip
-  // re-renders with up-to-date container state.
   const onTaskComplete = (s: "succeeded" | "failed") => {
     if (s === "succeeded") {
       router.refresh();
-      // Keep the dialog open so the operator can see the "ok" log; close
-      // is manual.
     }
   };
 

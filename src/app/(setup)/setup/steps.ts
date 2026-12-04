@@ -1,5 +1,3 @@
-// "acme" comes before "hostname": the hostname step can issue the panel's
-// certificate, and Let's Encrypt registers with the SSL contact email.
 export const SETUP_STEPS = [
   "welcome",
   "acme",

@@ -18,7 +18,6 @@ type EraseAction = (
   sources: string[],
 ) => Promise<PrivacyDataResult<SubjectEraseItem[]>>;
 
-/** What an erase did, with the titles the sources had when it was started. */
 type Erased = { items: SubjectEraseItem[]; labels: Record<string, string>; at: string };
 
 const KINDS: { value: SubjectKind; label: string; placeholder: string }[] = [
@@ -35,15 +34,6 @@ function clock(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleTimeString();
 }
 
-/**
- * Settings > Privacy > Personal data request, admins only: search what the
- * server and the panel hold about one email address or IP address, download
- * the result, erase what can be erased, then search again.
- *
- * The value only ever travels in a server action's POST body: never in a
- * link or the page address, which would put it into logs. The searches are
- * not transitions: a Save elsewhere on the page must not wait for them.
- */
 export default function PrivacyRequest({
   searchAction,
   eraseAction,
@@ -59,7 +49,6 @@ export default function PrivacyRequest({
   const [erased, setErased] = useState<Erased | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
-  // Only the newest request may show its result.
   const seq = useRef(0);
 
   const search = async (k: SubjectKind, v: string, id: number) => {
@@ -88,7 +77,6 @@ export default function PrivacyRequest({
       setError(kind === "email" ? "Enter an email address." : "Enter an IP address.");
       return;
     }
-    // The list on screen is about the search before: it goes while this one runs.
     setErased(null);
     setReport(null);
     setError(null);
@@ -123,7 +111,6 @@ export default function PrivacyRequest({
       return;
     }
     setErased({ items: r.data, labels, at: new Date().toISOString() });
-    // The list is from before the erase: search again for what is left now.
     setReport(null);
     await search(k, v, id);
   };
@@ -133,7 +120,6 @@ export default function PrivacyRequest({
     const data = {
       generated_at: report.searched_at,
       subject: { kind: report.kind, value: report.value },
-      // Set when only part of the server could be searched.
       incomplete: report.agent_error,
       about:
         "count is the number of matching records in a source; samples holds up to 20 of them, newest first; truncated means more exist than were counted or sampled.",
@@ -142,7 +128,6 @@ export default function PrivacyRequest({
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
     const a = document.createElement("a");
     a.href = url;
-    // No address in the file name: file names show up in download lists.
     a.download = `personal-data-request-${report.searched_at.slice(0, 19).replace(/[:T]/g, "-")}.json`;
     document.body.appendChild(a);
     a.click();

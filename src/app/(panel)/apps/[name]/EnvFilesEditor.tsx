@@ -24,11 +24,7 @@ const cardStyle: React.CSSProperties = {
 
 type Props = {
   name: string;
-  /** Server-fetched file list (detail page) so there's no load flash. When
-   *  omitted (deploy form), the component fetches on mount. */
   initialData?: AppEnvFilesResp | null;
-  /** Deploy-form context: there may be no systemd unit to restart yet, and
-   *  Deploy restarts the app anyway, so only plain Save / Create show. */
   preDeploy?: boolean;
 };
 
@@ -183,17 +179,12 @@ function FileCard({
 }) {
   const [open, setOpen] = useState(false);
   const [content, setContent] = useState(file.content);
-  // What is on disk as far as this card knows: the listed content, or what
-  // it last saved. The listing is not re-read after a save.
   const [saved, setSaved] = useState(file.content);
   const [status, setStatus] = useState<SaveStatus>({ kind: "idle" });
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [delErr, setDelErr] = useState<string | null>(null);
 
-  // A Rescan (or, on the deploy form, another app name's listing) brings new
-  // content for this path: show it unless there are unsaved edits, so Save
-  // never writes back a stale copy over what is on disk now.
   const [listed, setListed] = useState(file.content);
   if (file.content !== listed) {
     setListed(file.content);
@@ -233,7 +224,6 @@ function FileCard({
 
   return (
     <div style={cardStyle}>
-      {/* Header row: the toggle button (left) + a delete button (right). */}
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
         <button
           type="button"
@@ -435,7 +425,6 @@ function CreateForm({
   name: string;
   sourceDir: string;
   preDeploy: boolean;
-  /** Paths of the files listed above. */
   existing: string[];
   onCreated: () => Promise<void>;
 }) {
@@ -453,8 +442,6 @@ function CreateForm({
       });
       return;
     }
-    // The agent overwrites an existing file: the default ".env" here would
-    // silently replace the app's real one with what was typed below.
     if (existing.includes(trimmed.replace(/^(\.\/)+/, ""))) {
       setStatus({
         kind: "err",
@@ -494,8 +481,6 @@ function CreateForm({
         <span className={styles.code}>apps/web/.env.local</span>).
       </p>
 
-      {/* Fixed source-dir prefix + editable relative path, mirroring the
-          deploy form's source-folder control. */}
       <div
         className={styles.input}
         style={{

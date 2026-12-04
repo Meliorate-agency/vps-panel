@@ -20,8 +20,6 @@ export default function BackupRunner({
     <div>
       <button
         className={styles.btn}
-        // Stays disabled until the backup task ends, not just until the agent
-        // accepted it; the snapshot list refreshes when it does.
         disabled={pending || running}
         onClick={() =>
           start(async () => {

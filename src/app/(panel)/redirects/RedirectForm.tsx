@@ -18,10 +18,6 @@ export default function RedirectForm({
   const [target, setTarget] = useState("");
   const [matchMode, setMatchMode] = useState<"exact" | "prefix">("prefix");
 
-  // Defaults are the whole-domain case (source `/` + prefix), which is what
-  // most people come here for. After a successful add the source goes back
-  // to `/` and the target clears; domain, match and type stay put since the
-  // operator usually adds several rules for one site in a row.
   useEffect(() => {
     if (state?.ok) {
       setSource("/");
@@ -29,10 +25,6 @@ export default function RedirectForm({
     }
   }, [state]);
 
-  // React 19 resets a form after its action, which put the Domain and Type
-  // pickers back on the first domain and 301 (after an error too): the next
-  // rule went to the first domain unless the operator noticed. The reset is
-  // cancelled; the effect above clears what should be cleared.
   const formRef = useRef<HTMLFormElement>(null);
   useEffect(() => {
     const form = formRef.current;

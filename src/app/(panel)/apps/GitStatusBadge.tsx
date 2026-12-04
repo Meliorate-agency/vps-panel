@@ -20,16 +20,11 @@ type Props = {
   appName: string;
   status: GitStatusResp | undefined;
   isExternal: boolean;
-  /** Server action that triggers pull + reinstall + restart on the agent. */
   updateAction: (name: string) => Promise<UpdateResult>;
-  /** Server action that runs this app's git fetch comparison again. */
   refreshAction: (name: string) => Promise<RefreshResult>;
-  /** A Docker app built from Git: an update runs docker build, not npm. */
   docker?: boolean;
 };
 
-/** Desktop popover width, the same whatever it shows: a failed fetch's
- *  error text used to stretch it across the whole screen. */
 const POP_WIDTH = 300;
 
 function Spinner() {
@@ -55,24 +50,10 @@ function Spinner() {
   );
 }
 
-/** Nothing to act on: no popover, the badge is inert. */
 function isInert(s: GitStatusResp): boolean {
   return !s.has_repo || (!s.error && s.behind === 0);
 }
 
-/**
- * Renders the per-app git-status badge (used in the Git column on /apps).
- * For actionable states (behind / diverged / error) the badge becomes a
- * button that opens a small popover mirroring the panel's UpdateButton —
- * details on the left, an "Update + restart" primary on the right. Clicking
- * the primary fires `updateAction` which spawns an agent task; on success
- * the operator is redirected to /tasks/<id> to watch the live log. After a
- * failed fetch the primary is "Retry fetch" instead, which re-runs the check
- * for this app only and shows the new result in place.
- *
- * For non-actionable states (up-to-date / no git / external / unknown) the
- * badge stays inert, matching the previous read-only behaviour.
- */
 export default function GitStatusBadge({
   appName,
   status,
@@ -87,29 +68,14 @@ export default function GitStatusBadge({
   const [retrying, startRetry] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const [retryNote, setRetryNote] = useState<string | null>(null);
-  // A retried status, kept only while the page still shows the status it
-  // replaced: a page refresh brings a newer one from the server.
   const [retried, setRetried] = useState<{ base: GitStatusResp | undefined; status: GitStatusResp } | null>(null);
   const live = retried && retried.base === status ? retried.status : status;
   const wrapRef = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
-  // Viewport-anchored position computed from the trigger's bounding rect.
-  // We use `position: fixed` on the portaled popover; that combined with
-  // body-level mounting escapes the Table.wrap stacking context (which
-  // backdrop-filter creates as a containing block, trapping anything
-  // positioned inside it even with high z-index).
   const [pos, setPos] = useState<{ top?: number; bottom?: number; right: number } | null>(null);
   const [, setResized] = useState(0);
-  // Phone-vs-desktop mode for the popover. On phone we ignore the
-  // anchored position and render a fully centered modal with a backdrop
-  // so the popup is reachable and fully visible — the trigger button is
-  // often at the bottom of the screen / inside a horizontally-scrolled
-  // table where anchoring would put the popup off-screen.
   const [isMobile, setIsMobile] = useState(false);
 
-  // Mobile detection. Tracks the same 768px breakpoint everything else
-  // in the panel uses. Listens for changes so a desktop → phone resize
-  // (DevTools) reconfigures the open popup correctly.
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
     const mql = window.matchMedia("(max-width: 768px)");
@@ -119,12 +85,6 @@ export default function GitStatusBadge({
     return () => mql.removeEventListener("change", onChange);
   }, []);
 
-  // Anchor the popover under the badge (desktop only — mobile is
-  // viewport-centered), or above it when it would run past the bottom of
-  // the window and there is more room above: a failed fetch's error makes
-  // it tall, and scrolling the page to reach it closes it. Runs after every
-  // render while open, so new content (a retry) re-places it; the state only
-  // changes when the position does. Resizes re-render to re-place it too.
   useLayoutEffect(() => {
     if (!open || isMobile || !wrapRef.current) return;
     const r = wrapRef.current.getBoundingClientRect();
@@ -146,11 +106,6 @@ export default function GitStatusBadge({
     return () => window.removeEventListener("resize", onResize);
   }, [open, isMobile]);
 
-  // Close popover on outside click (trigger OR portaled body). Desktop
-  // additionally closes on any scroll because the popover is anchored
-  // to the trigger and tracking through a backdrop-filter'd container
-  // is fragile. Mobile is a centered modal that owns the screen — body
-  // scroll is locked instead so there's nothing to close on.
   useEffect(() => {
     if (!open) return;
     function onClick(e: MouseEvent) {
@@ -162,7 +117,6 @@ export default function GitStatusBadge({
     document.addEventListener("mousedown", onClick);
     if (!isMobile) {
       const onScroll = (e: Event) => {
-        // The error text scrolls inside the popover; that is not the page.
         if (popRef.current?.contains(e.target as Node)) return;
         setOpen(false);
       };
@@ -175,10 +129,6 @@ export default function GitStatusBadge({
     return () => document.removeEventListener("mousedown", onClick);
   }, [open, isMobile]);
 
-  // Mobile: lock background scroll while the centered modal is open so
-  // the operator can't accidentally scroll the apps list behind the
-  // backdrop. Desktop popover is anchored + small enough that the page
-  // can stay interactive — no lock there.
   useEffect(() => {
     if (!open || !isMobile || typeof document === "undefined") return;
     const prev = document.body.style.overflow;
@@ -188,8 +138,6 @@ export default function GitStatusBadge({
     };
   }, [open, isMobile]);
 
-  // ESC closes on both modes — keyboard users on desktop expect it, and
-  // hardware-keyboard tablets on mobile do too.
   useEffect(() => {
     if (!open) return;
     function onKey(e: KeyboardEvent) {
@@ -225,13 +173,11 @@ export default function GitStatusBadge({
       if (r.status.error) {
         setRetryNote("Still failing (checked just now).");
       } else if (isInert(r.status)) {
-        // Up to date now: the badge says so, nothing left to open.
         setOpen(false);
       }
     });
   };
 
-  // ─── Inert states (no popover) ──────────────────────────────────────
   if (isExternal) {
     return <span className={pageStyles.muted}>—</span>;
   }
@@ -245,7 +191,6 @@ export default function GitStatusBadge({
       </span>
     );
   }
-  // Up-to-date: read-only green pill. No action needed.
   if (!live.error && live.behind === 0 && live.ahead === 0) {
     return (
       <span title={`up to date · ${live.current_sha ?? ""}`}>
@@ -253,9 +198,6 @@ export default function GitStatusBadge({
       </span>
     );
   }
-  // Ahead-only (local has unpushed commits, no upstream changes to pull).
-  // The update flow would do `git pull --ff-only` which is a no-op here —
-  // not worth offering the button, just inform.
   if (!live.error && live.behind === 0 && live.ahead > 0) {
     return (
       <span
@@ -266,7 +208,6 @@ export default function GitStatusBadge({
     );
   }
 
-  // ─── Actionable states (clickable badge + popover) ──────────────────
   const errorLabel = (() => {
     if (!live.error) return null;
     const e = live.error.toLowerCase();
@@ -334,12 +275,6 @@ export default function GitStatusBadge({
             style={
               isMobile
                 ? {
-                    // Centered modal. width: calc(100vw - 24px) gives 12px
-                    // gutter each side; max-width caps it on tablets where
-                    // (max-width: 768px) still applies but the screen is
-                    // wider than a phone. max-height: 100dvh - 24px so the
-                    // popup fits inside iOS Safari's visible viewport
-                    // (vh-includes-address-bar issue).
                     position: "fixed",
                     top: "50%",
                     left: "50%",
@@ -354,8 +289,6 @@ export default function GitStatusBadge({
                   }
                 : {
                     position: "fixed",
-                    // "auto", not left out: .updatePop sets its own top,
-                    // which with a bottom would squeeze the popover.
                     top: pos!.top ?? "auto",
                     bottom: pos!.bottom ?? "auto",
                     right: pos!.right,

@@ -9,10 +9,6 @@ type SaveState = "idle" | "saving" | "saved" | { error: string };
 
 const SAVE_AFTER_MS = 700;
 
-/**
- * The name the other servers see. Saves by itself a moment after typing
- * stops, and when the field loses focus. Empty goes back to the host name.
- */
 export default function NodeNameForm({
   current,
   fallback,

@@ -13,7 +13,6 @@ function shortId(id: string | null): string {
   return id ? id.replace(/^sha256:/, "").slice(0, 12) : "-";
 }
 
-/** A Docker app built from Git: what it builds and which commits run. */
 type BuildInfo = {
   context: string;
   dockerfile: string;
@@ -21,16 +20,6 @@ type BuildInfo = {
   previousCommit: string | null;
 };
 
-/**
- * "Image" section of a Docker app's page. Check asks the registry whether
- * the image's tag points at a newer build (one network call, on demand so
- * the page never waits on a registry). Update pulls the tag again and moves
- * the app onto it; the agent rolls back to the previous image when the new
- * one does not come up. Either way the operator watches the task log.
- *
- * An app built from Git (`build`) shows its running build and commit
- * instead; its updates are new commits, handled by the Updates section.
- */
 export default function DockerImagePanel({
   appName,
   image,

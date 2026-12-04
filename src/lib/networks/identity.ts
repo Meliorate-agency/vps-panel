@@ -7,12 +7,6 @@ import { config } from "../config";
 import { getSetting } from "../settings";
 import { b64url, fingerprint, normalizePeerUrl } from "./protocol";
 
-/**
- * This server's identity in My Networks: an Ed25519 key made on first use
- * and kept next to panel.db (node-identity.key, 0600, only the panel user
- * reads it). Other servers pin the public half when this one joins; a new
- * key means leaving and joining every network again.
- */
 export type Identity = {
   publicKey: string;
   fingerprint: string;
@@ -34,7 +28,6 @@ export function nodeIdentity(): Identity {
     const { privateKey } = crypto.generateKeyPairSync("ed25519");
     pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     try {
-      // wx: when two requests race to create it, the first file wins.
       fs.writeFileSync(file, pem, { mode: 0o600, flag: "wx" });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
@@ -52,16 +45,10 @@ export function nodeIdentity(): Identity {
   return cached;
 }
 
-/** How this server shows up in networks: set on the page, else its host name. */
 export function ownName(): string {
   return getSetting("networks.node_name", "") || config.panelHost || os.hostname();
 }
 
-/**
- * The address other servers use for this one: https:// and the panel's host
- * name. NETWORK_PUBLIC_URL in /etc/vps-panel/.env overrides it, for a panel
- * that other servers reach through another name or port.
- */
 export function ownUrl(): { url: string; problem: null } | { url: null; problem: string } {
   const override = process.env.NETWORK_PUBLIC_URL;
   try {

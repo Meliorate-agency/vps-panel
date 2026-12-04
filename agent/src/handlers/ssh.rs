@@ -11,30 +11,17 @@ use std::path::PathBuf;
 use tokio::fs;
 
 const SSHD_CONFIG_PATH: &str = "/etc/ssh/sshd_config";
-/// Every SSH server setting the panel changes lives in this drop-in. Ubuntu's
-/// sshd_config starts with `Include /etc/ssh/sshd_config.d/*.conf` and sshd
-/// keeps the first value it reads for a directive, so a file that sorts first
-/// wins over the cloud-image drop-ins (`50-cloud-init.conf`,
-/// `60-cloudimg-settings.conf`) and over sshd_config itself. The panel used
-/// to edit sshd_config, which lost to those drop-ins: the toggle said
-/// password login was off while a drop-in kept it on.
 const PANEL_DROPIN_PATH: &str = "/etc/ssh/sshd_config.d/00-vps-panel.conf";
 const DROPIN_HEADER: &str = "# Managed by vps-panel (Settings > SSH server). Sorts first in\n\
                              # sshd_config.d, so these values win over the other files.\n";
-/// fail2ban's sshd jail only bans on port `ssh` (22) unless told otherwise.
 const SSHD_JAIL_PORT_PATH: &str = "/etc/fail2ban/jail.d/zzz-vps-panel-sshd-port.conf";
 const ROOT_LOGIN_MODES: [&str; 4] = ["yes", "prohibit-password", "forced-commands-only", "no"];
 
 #[derive(Serialize)]
 pub struct SshServerConfig {
-    /// First port sshd listens on.
     pub port: u16,
-    /// Minutes without traffic before sshd closes a session
-    /// (`ChannelTimeout session=`); 0 = never.
     pub idle_timeout_minutes: u32,
-    /// `PasswordAuthentication`.
     pub password_auth: bool,
-    /// `PermitRootLogin`: yes | prohibit-password | forced-commands-only | no.
     pub permit_root_login: String,
 }
 
@@ -44,19 +31,16 @@ pub struct SshServerConfigUpdate {
     pub idle_timeout_minutes: Option<u32>,
     pub password_auth: Option<bool>,
     pub permit_root_login: Option<String>,
-    /// Save although nobody could log in over SSH afterwards.
     #[serde(default)]
     pub force: bool,
 }
 
-/// The settings sshd actually runs with.
 struct Effective {
     ports: Vec<u16>,
     idle_timeout_minutes: u32,
     password_auth: bool,
     kbd_interactive: bool,
     permit_root_login: String,
-    /// `AuthorizedKeysFile` patterns.
     authorized_keys_files: Vec<String>,
 }
 
@@ -70,10 +54,6 @@ pub async fn config_get() -> AgentResult<Json<SshServerConfig>> {
     }))
 }
 
-/// Ports sshd listens on, for callers that must keep SSH reachable (enabling
-/// UFW, denying a port): sshd's own and, as in install.sh, a port set on
-/// ssh.socket, where a drop-in wins over what `sshd -T` reports. Falls back
-/// to 22 when neither can be read.
 pub(crate) async fn effective_ports() -> Vec<u16> {
     let mut ports = effective_config().await.map(|e| e.ports).unwrap_or_default();
     for p in socket_ports().await {
@@ -97,8 +77,6 @@ async fn socket_ports() -> Vec<u16> {
         .unwrap_or_default()
 }
 
-/// Ports in `systemctl show ssh.socket -p Listen`, one
-/// `Listen=[::]:2222 (Stream)` line per address.
 fn parse_socket_ports(out: &str) -> Vec<u16> {
     let mut ports = Vec::new();
     for line in out.lines() {
@@ -116,13 +94,7 @@ fn parse_socket_ports(out: &str) -> Vec<u16> {
     ports
 }
 
-/// `sshd -T` prints the merged config after every Include, so drop-ins are
-/// accounted for. Reading sshd_config alone showed values a drop-in had
-/// overridden.
 async fn effective_config() -> AgentResult<Effective> {
-    // sshd will not parse its config without its privilege separation
-    // directory, which systemd only creates while ssh.service runs. With
-    // socket activation that is not until the first connection.
     let _ = fs_atomic::ensure_dir(std::path::Path::new("/run/sshd"), 0o755).await;
     let out = exec::run("sshd", ["-T"])
         .await
@@ -145,7 +117,6 @@ fn parse_effective(dump: &str) -> Effective {
             .map(|v| v.to_ascii_lowercase())
     };
     let permit_root_login = match first("permitrootlogin").as_deref() {
-        // sshd -T prints the older alias of prohibit-password.
         None | Some("without-password") => "prohibit-password".to_string(),
         Some(v) => v.to_string(),
     };
@@ -166,21 +137,15 @@ fn parse_effective(dump: &str) -> Effective {
     }
 }
 
-/// How sshd lets accounts in, as far as the panel changes it.
 #[derive(Clone, PartialEq)]
 struct LoginPolicy {
-    /// Typing a password works (`PasswordAuthentication` or, through PAM,
-    /// `KbdInteractiveAuthentication`).
     passwords: bool,
-    /// `PermitRootLogin`.
     root_login: String,
 }
 
-/// An account with a login shell.
 struct LoginAccount {
     uid: u32,
     has_password: bool,
-    /// A line in its authorized_keys that opens a shell.
     has_key: bool,
 }
 
@@ -192,16 +157,10 @@ fn can_log_in(a: &LoginAccount, policy: &LoginPolicy) -> bool {
     match policy.root_login.as_str() {
         "yes" => a.has_key || by_password,
         "prohibit-password" => a.has_key,
-        // forced-commands-only runs a key's fixed command, never a shell.
         _ => false,
     }
 }
 
-/// Why a change from `before` to `after` is refused without `force`: an
-/// account can log in over SSH now and none could afterwards. Turning
-/// password login off, or tightening root login on a server where only root
-/// logs in, while nobody has a key did exactly that. A change that takes no
-/// way in away is never refused.
 fn lockout_reason(
     before: &LoginPolicy,
     after: &LoginPolicy,
@@ -227,11 +186,6 @@ fn lockout_reason(
     ))
 }
 
-/// Why writing `new_keys` as `user`'s authorized_keys (`path`) is refused
-/// without `force`: an account can log in over SSH now and none could
-/// afterwards. Deleting the last login key, or saving an emptied file, while
-/// password login is off did exactly that; config_set had the check, the key
-/// edits that reach the same state did not.
 async fn key_lockout_reason(user: &str, path: &std::path::Path, new_keys: &str) -> Option<String> {
     let cfg = effective_config().await.ok()?;
     let policy = LoginPolicy {
@@ -265,7 +219,6 @@ async fn key_lockout_reason(user: &str, path: &std::path::Path, new_keys: &str) 
     ))
 }
 
-/// An authorized_keys text has a line that opens a shell.
 async fn text_has_login_key(text: &str) -> bool {
     for line in text.lines() {
         if line_opens_a_shell(line) && fingerprint(line.trim()).await.is_ok() {
@@ -275,9 +228,6 @@ async fn text_has_login_key(text: &str) -> bool {
     false
 }
 
-/// Accounts in /etc/passwd with a login shell, as (name, uid, home, has a
-/// password). A password is usable when its /etc/shadow field is a hash:
-/// not empty, and not locked with `!` or `*`.
 fn parse_login_accounts(passwd: &str, shadow: &str) -> Vec<(String, u32, PathBuf, bool)> {
     let with_password: Vec<&str> = shadow
         .lines()
@@ -305,8 +255,6 @@ fn parse_login_accounts(passwd: &str, shadow: &str) -> Vec<(String, u32, PathBuf
         .collect()
 }
 
-/// The files sshd reads an account's keys from: the `AuthorizedKeysFile`
-/// patterns with `%h`, `%u` and `%%` filled in, relative ones under the home.
 fn authorized_keys_files(patterns: &[String], user: &str, home: &std::path::Path) -> Vec<PathBuf> {
     const DEFAULT: [&str; 2] = [".ssh/authorized_keys", ".ssh/authorized_keys2"];
     let patterns: Vec<&str> = if patterns.is_empty() {
@@ -328,9 +276,6 @@ fn authorized_keys_files(patterns: &[String], user: &str, home: &std::path::Path
         .collect()
 }
 
-/// Whether an authorized_keys line can open a shell: a key line whose
-/// options, if it has any, do not force a command. Cloud images give root a
-/// key with `command="echo 'Please login as the user ...'"`.
 fn line_opens_a_shell(line: &str) -> bool {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -340,7 +285,6 @@ fn line_opens_a_shell(line: &str) -> bool {
     if ["ssh-", "ecdsa-", "sk-"].iter().any(|t| first.starts_with(t)) {
         return true;
     }
-    // Options end at the first blank outside double quotes.
     let mut quoted = false;
     let mut escaped = false;
     let mut end = line.len();
@@ -366,7 +310,6 @@ fn line_opens_a_shell(line: &str) -> bool {
 
 async fn has_login_key(files: &[PathBuf]) -> bool {
     for file in files {
-        // Lossy: one byte outside UTF-8 in a comment does not hide the keys.
         let Ok(bytes) = fs::read(file).await else {
             continue;
         };
@@ -394,8 +337,6 @@ async fn login_accounts(key_patterns: &[String]) -> Vec<LoginAccount> {
     out
 }
 
-/// Minutes from a `channeltimeout` value such as `session=30m`; 0 when no
-/// timeout covers interactive sessions.
 fn session_timeout_minutes(values: &[&str]) -> u32 {
     values
         .iter()
@@ -407,7 +348,6 @@ fn session_timeout_minutes(values: &[&str]) -> u32 {
         .unwrap_or(0)
 }
 
-/// sshd's TIME FORMAT: `90`, `30m`, `1h30m` (s, m, h, d, w; bare = seconds).
 fn parse_sshd_time(s: &str) -> Option<u64> {
     let mut total: u64 = 0;
     let mut num = String::new();
@@ -434,8 +374,6 @@ fn parse_sshd_time(s: &str) -> Option<u64> {
     Some(total)
 }
 
-/// Set `name` to `value` in the panel drop-in (one line, replacing earlier
-/// ones), or drop it when `value` is None.
 fn set_directive(body: &str, name: &str, value: Option<&str>) -> String {
     let mut out = String::with_capacity(body.len() + 64);
     let mut written = false;
@@ -457,9 +395,6 @@ fn set_directive(body: &str, name: &str, value: Option<&str>) -> String {
     out
 }
 
-/// Comment out every active `name` line. sshd listens on every `Port` it
-/// reads, so a leftover line would keep the old port open next to the new
-/// one.
 fn comment_out_directive(body: &str, name: &str) -> String {
     let mut out = String::with_capacity(body.len() + 128);
     for line in body.lines() {
@@ -474,10 +409,8 @@ fn comment_out_directive(body: &str, name: &str) -> String {
     out
 }
 
-/// What the config files held before a save, to put back on failure.
 struct SshdSnapshot {
     dropin: Option<String>,
-    /// Only set when the save rewrote sshd_config.
     main: Option<String>,
 }
 
@@ -514,19 +447,12 @@ async fn wait_for_listen(port: u16) -> bool {
     false
 }
 
-/// Make the running sshd use the files on disk. With socket activation
-/// (Ubuntu 24.04's default) systemd owns the listening socket: a reload
-/// re-reads the settings but keeps the old port, so a port change has to
-/// regenerate the socket from the config and restart it. Open sessions
-/// survive both (ssh.service runs with KillMode=process).
 async fn apply_sshd(port_changed: bool, socket_activated: bool) -> AgentResult<()> {
     if port_changed && socket_activated {
         exec::run("systemctl", ["daemon-reload"]).await?;
         exec::run("systemctl", ["restart", "ssh.socket"]).await?;
         return Ok(());
     }
-    // A no-op while a socket-activated ssh.service has not started yet; it
-    // reads the new files when it does.
     if exec::run("systemctl", ["try-reload-or-restart", "ssh"]).await.is_err() {
         exec::run("systemctl", ["try-reload-or-restart", "sshd"]).await?;
     }
@@ -616,9 +542,6 @@ pub async fn config_set(
         dropin = set_directive(&dropin, "Port", Some(&p.to_string()));
     }
     if let Some(mins) = req.idle_timeout_minutes {
-        // ChannelTimeout closes a session with no traffic; the old
-        // ClientAliveInterval + ClientAliveCountMax 0 pair never did (on
-        // OpenSSH 8.2+ a zero count disables the disconnect).
         let session = (mins > 0).then(|| format!("session={mins}m"));
         dropin = set_directive(&dropin, "ChannelTimeout", session.as_deref());
         let unused = (mins > 0).then(|| format!("{mins}m"));
@@ -627,7 +550,6 @@ pub async fn config_set(
     if let Some(allow) = req.password_auth {
         let v = if allow { "yes" } else { "no" };
         dropin = set_directive(&dropin, "PasswordAuthentication", Some(v));
-        // Keyboard-interactive (PAM) is a second way to type a password.
         dropin = set_directive(&dropin, "KbdInteractiveAuthentication", Some(v));
     }
     if let Some(mode) = &req.permit_root_login {
@@ -662,7 +584,6 @@ pub async fn config_set(
         )));
     }
 
-    // Prove sshd will use what was written before touching the live daemon.
     let after = match effective_config().await {
         Ok(a) => a,
         Err(e) => {
@@ -715,9 +636,6 @@ pub async fn config_set(
         return Ok(Json(OkResponse::default()));
     };
 
-    // Open the new port before sshd moves to it, and close the old one only
-    // once sshd is listening on the new one, so a failed switch can never
-    // leave SSH unreachable.
     let _ = exec::run("ufw", ["allow", &format!("{p}/tcp")]).await;
     let applied = apply_sshd(true, socket_activated).await;
     if applied.is_err() || !wait_for_listen(p).await {
@@ -756,17 +674,7 @@ pub struct KeyRow {
     pub fingerprint: String,
     pub key_type: String,
     pub comment: String,
-    /// When this row corresponds to a keypair the panel itself generated
-    /// (via `generate_keypair`), this is the filename under `~/.ssh/`
-    /// where the private half lives. Lets the UI surface a "View private
-    /// key" action only when there's actually a private key on disk for
-    /// the row — vs paste-imported keys where only the public half exists.
     pub keypair_name: Option<String>,
-    /// False for a keypair in `~/.ssh/` whose public half is not in
-    /// `authorized_keys`: this server can use it to reach other hosts (a
-    /// deploy key for git over SSH, say), but it does not log in here.
-    /// Listed so a keypair put there by hand shows up too; nothing adds it
-    /// to `authorized_keys`.
     pub authorized: bool,
 }
 
@@ -776,18 +684,11 @@ pub async fn list(Query(q): Query<UserQuery>) -> AgentResult<Json<Vec<KeyRow>>> 
     Ok(Json(list_rows(&path, &ssh_dir).await))
 }
 
-/// The `authorized_keys` lines in file order, then the keypairs in `ssh_dir`
-/// that are not among them (`authorized: false`), by name.
 async fn list_rows(
     authorized_keys: &std::path::Path,
     ssh_dir: &std::path::Path,
 ) -> Vec<KeyRow> {
     let body = fs::read_to_string(authorized_keys).await.unwrap_or_default();
-    // Index every `<name>.pub` in ~/.ssh/ by its fingerprint, but only if
-    // the matching private file `<name>` is also on disk. Lets us match an
-    // authorized_keys entry back to its keypair regardless of the comment
-    // (which the operator may have changed, or which may have been imported
-    // without our marker in the first place).
     let pub_index = scan_pub_files(ssh_dir).await;
     let mut rows = Vec::new();
     for (i, line) in body.lines().enumerate() {
@@ -820,8 +721,6 @@ async fn list_rows(
         }
     }
 
-    // Only names the private-key and purge endpoints accept, so every
-    // action on the row works.
     let mut not_login: Vec<(&String, &String)> = pub_index
         .iter()
         .filter(|(fp, name)| {
@@ -847,9 +746,6 @@ async fn list_rows(
     rows
 }
 
-/// Scan `<ssh_dir>` for `<name>.pub` files whose matching private file
-/// `<name>` also exists, and index them by SSH fingerprint. The returned
-/// map gives `fingerprint -> name`.
 async fn scan_pub_files(
     ssh_dir: &std::path::Path,
 ) -> std::collections::HashMap<String, String> {
@@ -863,8 +759,6 @@ async fn scan_pub_files(
         let Some(base) = s.strip_suffix(".pub") else {
             continue;
         };
-        // Require the matching private file. Stops orphan .pub files from
-        // showing up as actionable keypairs in the UI.
         if !ssh_dir.join(base).exists() {
             continue;
         }
@@ -887,9 +781,6 @@ pub struct KeyContent {
     pub content: String,
 }
 
-/// Return the public-key line from `authorized_keys` matching the given
-/// fingerprint. Lets the UI show + copy the same `ssh-ed25519 AAAA…` text
-/// the operator would otherwise have to SSH in and `cat ~/.ssh/...pub` for.
 pub async fn get_public_key(
     Path(fp): Path<String>,
     Query(q): Query<UserQuery>,
@@ -902,8 +793,6 @@ pub async fn get_public_key(
         .ok_or(AgentError::NotFound)
 }
 
-/// The public-key line for `fp`: its `authorized_keys` line, or else the
-/// `<name>.pub` of a keypair that is not a login key (`KeyRow::authorized`).
 async fn public_key_line(
     authorized_keys: &std::path::Path,
     ssh_dir: &std::path::Path,
@@ -932,10 +821,6 @@ pub struct PrivateKeyQuery {
     pub name: String,
 }
 
-/// Return the private-key file content for a panel-generated keypair.
-/// Refuses everything that doesn't look like a panel-managed keypair name
-/// (same validator the create flow uses) so this endpoint can't be turned
-/// into a generic "read any file under ~/.ssh/" sink.
 pub async fn get_private_key(
     Query(q): Query<PrivateKeyQuery>,
 ) -> AgentResult<Json<KeyContent>> {
@@ -956,8 +841,6 @@ pub async fn get_private_key(
 #[derive(Deserialize)]
 pub struct UpdateKeyBody {
     pub content: String,
-    /// authorized_keys only: write it even though nobody could log in over
-    /// SSH afterwards (key_lockout_reason).
     #[serde(default)]
     pub force: bool,
 }
@@ -965,23 +848,9 @@ pub struct UpdateKeyBody {
 #[derive(Serialize)]
 pub struct UpdateKeyResp {
     pub ok: bool,
-    /// New fingerprint of the saved key (recomputed from the saved content).
-    /// Lets the UI re-bind its "current fingerprint" so the next read uses
-    /// the new value rather than 404'ing against the old one.
     pub fingerprint: Option<String>,
 }
 
-/// Replace the `authorized_keys` line matching `fp` with `body.content`.
-/// Validates the new content is a parseable SSH public key, then rewrites
-/// the file atomically. If `body.content` changes the underlying key (not
-/// just the comment), the row's fingerprint moves with it.
-///
-/// When the OLD fingerprint also matches a `~/.ssh/<name>.pub` file (i.e.
-/// this row was a panel-managed keypair), that `.pub` file gets rewritten
-/// with the same new content. Otherwise the next `list()` would lose the
-/// row's `keypair_name` association — the .pub-file index in `scan_pub_files`
-/// matches by fingerprint, and a stale .pub file no longer matches the
-/// new authorized_keys line.
 pub async fn update_public_key(
     Path(fp): Path<String>,
     Query(q): Query<UserQuery>,
@@ -993,7 +862,6 @@ pub async fn update_public_key(
             "public key must be at least: <type> <base64>".into(),
         ));
     }
-    // It replaces one line, so it has to be one.
     if new_line.contains(['\n', '\r']) {
         return Err(AgentError::Invalid("public key must be a single line".into()));
     }
@@ -1003,8 +871,6 @@ pub async fn update_public_key(
     let ssh_dir = ssh_home_dir_lookup(&q.user)?;
     let path = authorized_keys_path(&q.user)?;
     let existing = read_user_file(&path).await?;
-    // Editing one line into a key another line already holds made the same
-    // duplicate `add` refuses: two rows with one fingerprint, deleted together.
     if new_fp != fp && has_key_with_fingerprint(&existing, &new_fp).await {
         return Err(AgentError::Conflict(format!(
             "this key is already authorised for {}",
@@ -1046,11 +912,6 @@ pub async fn update_public_key(
     fs_atomic::write(&path, body_out.as_bytes(), 0o600).await?;
     chown_for_user(&q.user, &path)?;
 
-    // Keep the matching `~/.ssh/<name>.pub` in sync if one exists. Scan the
-    // dir with the OLD fingerprint because that's what's still on disk
-    // until we touch the file. Best-effort: a failure here doesn't roll
-    // back the authorized_keys write (which already succeeded), but is
-    // logged so the operator can see the divergence.
     let pub_index = scan_pub_files(&ssh_dir).await;
     if let Some(name) = pub_index.get(&fp) {
         let pub_path = ssh_dir.join(format!("{name}.pub"));
@@ -1075,16 +936,6 @@ pub async fn update_public_key(
         fingerprint: Some(new_fp),
     }))
 }
-
-// ────────────────────────────────────────────────────────────────────────
-// Raw whole-file GET/PUT for authorized_keys + ~/.ssh/config
-// ────────────────────────────────────────────────────────────────────────
-//
-// The /ssh/keys CRUD operates line-by-line; this surface gives the
-// operator the full file body so they can hand-tweak directives that the
-// structured API doesn't model (e.g. `from="…"` options on a key,
-// arbitrary Host blocks in config). Same auth (panel session) but the
-// path is restricted to the two well-known files.
 
 #[derive(Deserialize)]
 pub struct SshFileQuery {
@@ -1146,10 +997,6 @@ pub async fn put_ssh_config_file(
     Ok(Json(UpdateKeyResp { ok: true, fingerprint: None }))
 }
 
-/// Overwrite the private-key file at `~/<user_home>/.ssh/<name>` with
-/// `body.content`. Validates `name` against the same allowlist used by
-/// `generate_keypair` and `get_private_key` so this endpoint can't write
-/// to arbitrary paths.
 pub async fn update_private_key(
     Query(q): Query<PrivateKeyQuery>,
     Json(body): Json<UpdateKeyBody>,
@@ -1178,9 +1025,6 @@ pub async fn update_private_key(
     }))
 }
 
-/// The one `authorized_keys` line for a pasted key and its optional label.
-/// A line break inside either is refused: it added a second line, so a
-/// label could carry in another key that no one had asked to add.
 fn authorized_line(key: &str, label: &str) -> AgentResult<String> {
     let key = key.trim();
     if key.split_whitespace().count() < 2 {
@@ -1207,8 +1051,6 @@ pub async fn add(Json(req): Json<AddKey>) -> AgentResult<Json<OkResponse>> {
         .await
         .map_err(|_| AgentError::Invalid("not a valid SSH public key".into()))?;
     let mut content = read_user_file(&path).await?;
-    // A second line with the same key made a second row with the same
-    // fingerprint, and deleting either row removed both.
     if has_key_with_fingerprint(&content, &fp).await {
         return Err(AgentError::Conflict(format!(
             "this key is already authorised for {}",
@@ -1226,8 +1068,6 @@ pub async fn add(Json(req): Json<AddKey>) -> AgentResult<Json<OkResponse>> {
     Ok(Json(OkResponse::default()))
 }
 
-/// Whether a line of an authorized_keys `body` holds the key with
-/// fingerprint `fp`, whatever its comment or options.
 async fn has_key_with_fingerprint(body: &str, fp: &str) -> bool {
     for line in body.lines() {
         let trimmed = line.trim();
@@ -1244,17 +1084,12 @@ async fn has_key_with_fingerprint(body: &str, fp: &str) -> bool {
 #[derive(Deserialize)]
 pub struct GenerateKeypair {
     pub user: String,
-    /// Filename of the keypair inside `~/.ssh/`. Becomes the Host alias in
-    /// `~/.ssh/config` too. Must be lowercase alphanumeric / `_` / `-` so it's
-    /// safe as both a filename and an SSH Host token.
     pub name: String,
 }
 
 #[derive(Serialize)]
 pub struct GenerateKeypairResp {
     pub ok: bool,
-    /// Full content of `<name>.pub` so the panel UI can show + copy it (the
-    /// operator typically pastes this into GitHub's Deploy Keys).
     pub public_key: String,
     pub private_key_path: String,
     pub public_key_path: String,
@@ -1288,9 +1123,6 @@ pub async fn generate_keypair(
     let authorized_keys = ssh_dir.join("authorized_keys");
     let config_path = ssh_dir.join("config");
 
-    // symlink_metadata, not exists(): a dangling symlink the user left at
-    // either name reads as "not there", and ssh-keygen (as root) then wrote
-    // the key through it to wherever it pointed.
     if fs::symlink_metadata(&priv_path).await.is_ok() || fs::symlink_metadata(&pub_path).await.is_ok() {
         return Err(AgentError::Conflict(format!(
             "keypair {} already exists at {}",
@@ -1299,20 +1131,9 @@ pub async fn generate_keypair(
         )));
     }
 
-    // Ensure ~/.ssh/ exists with 0o700, owned by the target user.
     fs_atomic::ensure_dir(&ssh_dir, 0o700).await?;
     chown_for_user_dir(&req.user, &ssh_dir)?;
 
-    // Generate the keypair. ed25519 is the modern default; no passphrase so the
-    // server can use it non-interactively (typical for git+ssh from CI/cron).
-    // Set the comment to `<name>@<user>` (e.g. `github_vps_panel@apps`) so the
-    // public-key line in authorized_keys is self-describing: which keypair, on
-    // which account. We deliberately don't use the ssh-keygen default of
-    // `root@<hostname>` — the agent always runs as root, and that comment
-    // would leak the panel hostname into every public key the operator pastes
-    // into GitHub or hands to a teammate. `<name>@<user>` carries the same
-    // amount of useful information (which key, where it lives) without the
-    // leak.
     let key_comment = format!("{}@{}", req.name, req.user);
     exec::run(
         "ssh-keygen",
@@ -1330,7 +1151,6 @@ pub async fn generate_keypair(
     )
     .await?;
 
-    // ssh-keygen creates with 0600/0644 already; reaffirm + chown to target.
     fs_atomic::chmod(&priv_path, 0o600).await?;
     fs_atomic::chmod(&pub_path, 0o644).await?;
     chown_for_user(&req.user, &priv_path)?;
@@ -1338,16 +1158,10 @@ pub async fn generate_keypair(
 
     let pub_content = fs::read_to_string(&pub_path).await.map_err(AgentError::Io)?;
 
-    // Append the public half to authorized_keys so the same keypair can also
-    // be used to SSH back into this account.
     append_unique_line(&authorized_keys, pub_content.trim()).await?;
     fs_atomic::chmod(&authorized_keys, 0o600).await?;
     chown_for_user(&req.user, &authorized_keys)?;
 
-    // Append a Host block to ~/.ssh/config pointing IdentityFile at the new
-    // private key. Idempotent: if a Host block with the same alias already
-    // exists, we don't write a second one (would otherwise let ssh pick the
-    // last one which is what the operator wants, but messy).
     let host_block = format!(
         "\nHost {name}\n  HostName github.com\n  User git\n  IdentityFile ~/.ssh/{name}\n  IdentitiesOnly yes\n",
         name = req.name
@@ -1397,8 +1211,6 @@ async fn append_unique_host_block(
     block: &str,
 ) -> AgentResult<()> {
     let existing = read_user_file(path).await?;
-    // Cheap dup check: any line that's `Host <alias>` (with possible extra
-    // hosts on the same line) — refuse to write a second block.
     let needle = format!("Host {alias}");
     for line in existing.lines() {
         let trimmed = line.trim();
@@ -1417,13 +1229,6 @@ async fn append_unique_host_block(
     fs_atomic::write(path, new_content.as_bytes(), 0o600).await
 }
 
-/// Remove every `Host <alias>` block (exact single-alias form, as written by
-/// `generate_keypair`) from an ssh_config body. A block runs from its `Host`
-/// line up to (excluding) the next `Host`/`Match` line or EOF. Multi-alias
-/// lines (`Host a b`) are left alone: removing them would take other aliases'
-/// config with them. One blank separator line immediately before the block is
-/// dropped too (generate writes one). Returns the new body and whether
-/// anything was removed.
 fn strip_host_block(body: &str, alias: &str) -> (String, bool) {
     let mut out: Vec<&str> = Vec::new();
     let mut removed = false;
@@ -1460,14 +1265,7 @@ fn strip_host_block(body: &str, alias: &str) -> (String, bool) {
 #[derive(Deserialize)]
 pub struct RemoveKeyQuery {
     pub user: String,
-    /// When set, also delete the panel-generated keypair files
-    /// `~/.ssh/<name>` + `~/.ssh/<name>.pub` and strip the `Host <name>`
-    /// block from `~/.ssh/config`. Without this, removing a generated key's
-    /// authorized_keys line leaves the files behind - invisible in the UI
-    /// (the list is driven by authorized_keys lines) but still blocking
-    /// `generate_keypair` from reusing the name.
     pub purge_keypair: Option<String>,
-    /// Remove it even though nobody could log in over SSH afterwards.
     #[serde(default)]
     pub force: bool,
 }
@@ -1476,9 +1274,6 @@ pub async fn remove(
     Path(fp): Path<String>,
     Query(q): Query<RemoveKeyQuery>,
 ) -> AgentResult<Json<OkResponse>> {
-    // Resolve and verify the purge target before mutating anything, so a bad
-    // request (malformed name, fingerprint mismatch) fails clean with the
-    // system untouched.
     let purge = match &q.purge_keypair {
         None => None,
         Some(name) => {
@@ -1487,11 +1282,6 @@ pub async fn remove(
             }
             let ssh_dir = ssh_home_dir_lookup(&q.user)?;
             let pub_path = ssh_dir.join(format!("{name}.pub"));
-            // The files must belong to the key being removed: the on-disk
-            // .pub has to fingerprint-match `fp` (the UI derives
-            // `keypair_name` from exactly this match). A missing .pub is
-            // allowed through - that's the half-purged recovery case, and
-            // deleting the leftovers is the point of the flag.
             if pub_path.exists() {
                 let content = fs::read_to_string(&pub_path)
                     .await
@@ -1535,10 +1325,6 @@ pub async fn remove(
     Ok(Json(OkResponse::default()))
 }
 
-/// Drop the `authorized_keys` line whose fingerprint is `fp`; returns whether
-/// one went. The file is written only then: a keypair that is not a login
-/// key has no line (purging its files is the whole delete), and writing
-/// anyway would create the file for an account that never had one.
 async fn drop_authorized_line(path: &std::path::Path, fp: &str) -> AgentResult<bool> {
     let body = read_user_file(path).await?;
     let (new_body, removed) = without_line(&body, fp).await;
@@ -1548,7 +1334,6 @@ async fn drop_authorized_line(path: &std::path::Path, fp: &str) -> AgentResult<b
     Ok(removed)
 }
 
-/// `body` without the line whose fingerprint is `fp`, and whether one went.
 async fn without_line(body: &str, fp: &str) -> (String, bool) {
     let mut keep = Vec::new();
     let mut removed = false;
@@ -1560,8 +1345,6 @@ async fn without_line(body: &str, fp: &str) -> (String, bool) {
         }
         let this_line = match fingerprint(trimmed).await {
             Ok(this_fp) => this_fp == fp,
-            // The list shows a line ssh-keygen cannot read as `line-N`.
-            // Deleting such a row answered ok and removed nothing.
             Err(_) => fp == format!("line-{}", i + 1),
         };
         if this_line {
@@ -1581,11 +1364,6 @@ fn authorized_keys_path(user: &str) -> AgentResult<PathBuf> {
     Ok(ssh_home_dir_lookup(user)?.join("authorized_keys"))
 }
 
-/// Resolve the user's `~/.ssh` directory via `/etc/passwd` rather than
-/// hardcoding `/root/.ssh` / `/home/<user>/.ssh`. Matters for system users
-/// like `apps` whose home is `/srv/apps` (not `/home/apps`) — without this
-/// the SSH-key handlers would write to a path the SSH daemon would never
-/// check.
 fn ssh_home_dir_lookup(user: &str) -> AgentResult<PathBuf> {
     if !is_safe_user(user) {
         return Err(AgentError::Invalid("invalid user".into()));
@@ -1600,7 +1378,6 @@ fn ssh_home_dir_lookup(user: &str) -> AgentResult<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        // Fallback for non-unix targets (dev only; agent only ships on linux).
         if user == "root" {
             Ok(PathBuf::from("/root/.ssh"))
         } else {
@@ -1609,15 +1386,6 @@ fn ssh_home_dir_lookup(user: &str) -> AgentResult<PathBuf> {
     }
 }
 
-/// A file under a user's `~/.ssh`, read in order to rewrite it or show it in
-/// the editor; a missing one is empty.
-///
-/// A symlink the user planted is refused: the file is written back as the
-/// user's own, so `authorized_keys -> /etc/shadow` followed by "add a key"
-/// handed that user a copy of /etc/shadow. Any other read error fails too.
-/// It used to count as an empty file, so adding a key to an authorized_keys
-/// that held one byte outside UTF-8 (a Latin-1 comment) wrote the file back
-/// with only the new key in it.
 async fn read_user_file(path: &std::path::Path) -> AgentResult<String> {
     fs_atomic::reject_untrusted_symlinks(path).await?;
     match fs::read_to_string(path).await {
@@ -1630,9 +1398,6 @@ async fn read_user_file(path: &std::path::Path) -> AgentResult<String> {
     }
 }
 
-/// A name a keypair may have. The files `~/.ssh` already uses are not one:
-/// a keypair called `config` put its private key in the user's ssh config,
-/// and deleting it removed that file.
 fn is_keypair_name(name: &str) -> bool {
     regex::Regex::new(KEYPAIR_NAME_RE).unwrap().is_match(name)
         && !matches!(
@@ -1717,7 +1482,6 @@ mod tests {
     #[test]
     fn a_change_that_takes_the_last_way_in_is_refused() {
         let open = policy(true, "yes");
-        // A fresh VPS: root with a password and no key.
         let root_pw = [account(0, true, false)];
         let why = lockout_reason(&open, &policy(false, "yes"), &root_pw).unwrap();
         assert!(why.contains("password login would be off"), "{why}");
@@ -1726,19 +1490,16 @@ mod tests {
         let why = lockout_reason(&open, &policy(true, "no"), &root_pw).unwrap();
         assert!(why.contains("root could no longer log in"), "{why}");
 
-        // Root's key does not help once root login is off.
         let root_key = [account(0, true, true)];
         assert!(lockout_reason(&open, &policy(false, "prohibit-password"), &root_key).is_none());
         assert!(lockout_reason(&open, &policy(false, "no"), &root_key).is_some());
         assert!(lockout_reason(&open, &policy(false, "forced-commands-only"), &root_key).is_some());
 
-        // Another account keeps SSH usable by its password, or by its key.
         let with_user = [account(0, true, false), account(1000, true, false)];
         assert!(lockout_reason(&open, &policy(true, "prohibit-password"), &with_user).is_none());
         assert!(lockout_reason(&open, &policy(false, "yes"), &with_user).is_some());
         let user_key = [account(0, true, false), account(1000, false, true)];
         assert!(lockout_reason(&open, &policy(false, "no"), &user_key).is_none());
-        // A service account with a shell and a locked password is no way in.
         let with_service = [account(0, true, false), account(114, false, false)];
         assert!(lockout_reason(&open, &policy(true, "no"), &with_service).is_some());
     }
@@ -1746,12 +1507,9 @@ mod tests {
     #[test]
     fn a_change_that_takes_no_way_in_is_not_refused() {
         let root_pw = [account(0, true, false)];
-        // Nothing about logging in changes (a port or timeout save).
         assert!(lockout_reason(&policy(true, "yes"), &policy(true, "yes"), &root_pw).is_none());
-        // Loosening.
         let closed = policy(false, "prohibit-password");
         assert!(lockout_reason(&closed, &policy(true, "yes"), &root_pw).is_none());
-        // Nobody could log in before either, as far as the panel can tell.
         assert!(lockout_reason(&closed, &policy(false, "no"), &root_pw).is_none());
         assert!(lockout_reason(&policy(true, "yes"), &policy(false, "no"), &[]).is_none());
     }
@@ -1785,7 +1543,6 @@ mod tests {
                 ("adrian", 1000, "/home/adrian", true),
             ]
         );
-        // No shadow (not readable): nobody counts as having a password.
         assert!(super::parse_login_accounts(passwd, "").iter().all(|a| !a.3));
     }
 
@@ -1818,7 +1575,6 @@ mod tests {
         assert!(super::line_opens_a_shell(key));
         assert!(super::line_opens_a_shell(&format!("from=\"10.0.0.0/8, 192.168.1.1\" {key}")));
         assert!(super::line_opens_a_shell(&format!("no-port-forwarding,no-pty {key}")));
-        // A comment may say anything.
         assert!(super::line_opens_a_shell(&format!("{key} command=\"x\"")));
         assert!(!super::line_opens_a_shell(&format!(
             "no-port-forwarding,command=\"echo 'Please login as the user \\\"ubuntu\\\"';exit 142\" {key}"
@@ -1870,8 +1626,6 @@ mod tests {
         assert!(out.ends_with("Portless yes\n"));
     }
 
-    /// Two blocks exactly as `generate_keypair` writes them (leading blank
-    /// separator before each appended block).
     const TWO_BLOCKS: &str = "Host github_a\n  HostName github.com\n  User git\n  IdentityFile ~/.ssh/github_a\n  IdentitiesOnly yes\n\nHost github_b\n  HostName github.com\n  User git\n  IdentityFile ~/.ssh/github_b\n  IdentitiesOnly yes\n";
 
     #[test]
@@ -1940,8 +1694,6 @@ mod tests {
         assert_eq!(out, "");
     }
 
-    // A scratch ~/.ssh with real keys from ssh-keygen, which also computes
-    // the fingerprints the code under test matches on.
     fn scratch_ssh_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ssh-keys-{}",
@@ -1993,12 +1745,10 @@ mod tests {
         let dir = scratch_ssh_dir();
         assert_eq!(super::read_user_file(&dir.join("missing")).await.unwrap(), "");
 
-        // One Latin-1 byte in a comment: rewriting from "" would drop the key.
         let ak = dir.join("authorized_keys");
         std::fs::write(&ak, b"ssh-ed25519 AAAA jos\xe9@laptop\n").unwrap();
         assert!(super::read_user_file(&ak).await.is_err());
 
-        // Root's own symlinks are trusted, so this part needs a normal user.
         if !nix::unistd::getuid().is_root() {
             std::fs::write(dir.join("secret"), "root only\n").unwrap();
             std::os::unix::fs::symlink(dir.join("secret"), dir.join("config")).unwrap();
@@ -2012,7 +1762,6 @@ mod tests {
         let dir = scratch_ssh_dir();
         let ak = dir.join("authorized_keys");
         std::fs::write(&ak, "# keys\nnot a key at all\n").unwrap();
-        // Line 1 is a comment, which the list never shows.
         assert!(!super::drop_authorized_line(&ak, "line-1").await.unwrap());
         assert!(super::drop_authorized_line(&ak, "line-2").await.unwrap());
         assert_eq!(std::fs::read_to_string(&ak).unwrap(), "# keys\n");
@@ -2023,15 +1772,11 @@ mod tests {
     async fn lists_login_keys_then_keypairs_that_do_not_log_in() {
         let dir = scratch_ssh_dir();
         let login = keygen(&dir, "login_key", "login_key@root");
-        // Only the public half of a key added by paste is on the server.
         let pasted = keygen(&dir, "pasted", "laptop");
         std::fs::remove_file(dir.join("pasted")).unwrap();
         std::fs::remove_file(dir.join("pasted.pub")).unwrap();
-        // Put in ~/.ssh by hand, never added to authorized_keys.
         let deploy = keygen(&dir, "github_vps_panel", "github_vps_panel");
-        // Not a name the private-key and purge endpoints accept.
         keygen(&dir, "Bad.Name", "bad name");
-        // A .pub without its private half is not a keypair.
         keygen(&dir, "orphan", "orphan");
         std::fs::remove_file(dir.join("orphan")).unwrap();
         let ak = dir.join("authorized_keys");
@@ -2052,8 +1797,6 @@ mod tests {
         );
         assert_eq!(rows[2].key_type, "ssh-ed25519");
 
-        // View keypair: a login key's public half comes from authorized_keys,
-        // the other one's from its .pub.
         let line = |fp: String| {
             let (ak, dir) = (ak.clone(), dir.clone());
             async move { super::public_key_line(&ak, &dir, &fp).await }
@@ -2070,7 +1813,6 @@ mod tests {
         let a = keygen(&dir, "a", "laptop");
         let b = keygen(&dir, "b", "phone");
         let body = format!("# keys\nfrom=\"10.0.0.0/8\" {a}\nnot a key\n");
-        // The same key pasted again under another label.
         let again = a.replace("laptop", "work laptop");
         let fp = super::fingerprint(&again).await.unwrap();
         assert!(super::has_key_with_fingerprint(&body, &fp).await);
@@ -2088,7 +1830,6 @@ mod tests {
         let files = [dir.join("missing"), ak.clone()];
         std::fs::write(&ak, format!("# {key}\nnot a key\ncommand=\"echo no\" {key}\n")).unwrap();
         assert!(!super::has_login_key(&files).await);
-        // One byte outside UTF-8 in a comment does not hide the key after it.
         let mut body = b"ssh-ed25519 AAAA jos\xe9@laptop\n".to_vec();
         body.extend_from_slice(format!("no-pty {key}\n").as_bytes());
         std::fs::write(&ak, body).unwrap();
@@ -2110,7 +1851,6 @@ mod tests {
         assert!(!super::drop_authorized_line(&ak, &rows[0].fingerprint).await.unwrap());
         assert_eq!(std::fs::read_to_string(&ak).unwrap(), format!("{b}\n"));
 
-        // No authorized_keys at all: deleting a keypair must not create one.
         let none = dir.join("none");
         assert!(!super::drop_authorized_line(&none, &rows[1].fingerprint).await.unwrap());
         assert!(!none.exists());

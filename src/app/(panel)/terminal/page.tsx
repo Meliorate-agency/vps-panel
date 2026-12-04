@@ -9,13 +9,6 @@ export const dynamic = "force-dynamic";
 
 const DEFAULT_PATH = "/srv/apps";
 
-/**
- * /terminal — filesystem tree, console, per-folder history.
- *
- * `?path=` lets other pages deep-link here already pointed at a folder (an
- * app's source dir, say). The tree is the source of truth for the working
- * directory from then on.
- */
 export default async function TerminalPage({
   searchParams,
 }: {
@@ -27,13 +20,8 @@ export default async function TerminalPage({
     sp.path && sp.path.startsWith("/") ? sp.path : DEFAULT_PATH,
   );
 
-  // Rendered into the prompt so the console reads like a real one, and so it's
-  // obvious WHICH box you're typing at when several panels are open.
   const hostname = config.panelHost || "server";
 
-  // "Run as" options: root, plus `apps` (the account app tooling should use —
-  // see apps::run_npm) and any human account. Service users are left out; the
-  // list is for choosing a sensible identity, not enumerating /etc/passwd.
   const systemUsers = await agent.system.users().catch(() => []);
   const users = [
     "root",

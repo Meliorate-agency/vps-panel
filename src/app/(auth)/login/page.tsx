@@ -5,9 +5,6 @@ import styles from "./page.module.css";
 
 export const metadata = { title: "Sign in" };
 
-// The root layout reads the operator's accent from panel.db to build the
-// palette. Without this, /login would be prerendered at build time and keep
-// serving whatever accent was set when the panel was last built.
 export const dynamic = "force-dynamic";
 
 export default function LoginPage() {

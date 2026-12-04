@@ -13,8 +13,6 @@ export async function hashPassword(password: string): Promise<string> {
 
 let dummyHash: Promise<string> | null = null;
 
-/** A real argon2id hash of a random secret, for spending the same time on a
- *  login attempt for an unknown email as for a wrong password. */
 export function dummyPasswordHash(): Promise<string> {
   dummyHash ??= argonHash(crypto.randomUUID(), PARAMS);
   return dummyHash;

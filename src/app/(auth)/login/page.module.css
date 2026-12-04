@@ -1,5 +1,5 @@
 .shell {
-  min-height: 100vh; /* fallback for browsers without svh */
+  min-height: 100vh;
   min-height: 100svh;
   display: grid;
   place-items: center;
@@ -73,7 +73,7 @@
   padding: 10px 12px;
   color: var(--text);
   outline: none;
-  font-size: 16px; /* 16px minimum prevents iOS Safari auto-zoom on focus */
+  font-size: 16px;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 

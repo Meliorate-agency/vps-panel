@@ -1,25 +1,15 @@
-"use client"; // Error boundaries must be Client Components
+"use client";
 
 import Link from "next/link";
 import { useEffect } from "react";
 import styles from "@/components/page.module.css";
 
-/**
- * Fallback for any error thrown while rendering a panel page or by a server
- * action. Without this boundary one failed action replaced the whole panel
- * with Next's error screen. In production the server hides the real message
- * and sends only a digest, so the page says where to find it. The actions
- * behind Delete, Restart, Adopt, Renew and the like return their refusal
- * instead of throwing it, so those show the reason next to the button.
- */
 export default function PanelError({
   error,
   retry,
   reset,
 }: {
   error: Error & { digest?: string };
-  // `retry` since Next 16.3; it was `unstable_retry` in 16.2, and this file
-  // still asked for that name, so "Try again" threw and did nothing.
   retry?: () => void;
   reset?: () => void;
 }) {

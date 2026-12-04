@@ -52,13 +52,7 @@ async fn serve() -> Result<()> {
 
     let mariadb = MariaDb::connect(&config.mariadb_url)?;
     let tasks = TaskTracker::new(panel_db.clone());
-    // Tell the notification channels about the tasks the sweep below marks
-    // failed: nothing else reports them.
     notify::interrupted_tasks(&panel_db);
-    // Reconcile any task rows left in 'pending' / 'running' from a previous
-    // agent process. Self-update tasks resolve to 'succeeded' (reaching this
-    // boot IS the success condition); anything else resolves to 'failed'
-    // (we can't know the outcome of an interrupted task).
     tasks.sweep_interrupted();
 
     let state = AppState {
@@ -72,38 +66,22 @@ async fn serve() -> Result<()> {
         .layer(middleware::from_fn_with_state(state.clone(), auth::bearer_auth));
 
     tokio::spawn(handlers::ssl::renewal_loop(state.clone()));
-    // Settles a panel self-update that restarted this agent part-way through.
     tokio::spawn(handlers::system::finalize_self_update(state.clone()));
-    // Backfills /srv/drive on boxes installed before the Drive root existed.
     handlers::files::ensure_drive_dir().await;
     handlers::apps::ensure_app_unit_defaults().await;
-    // An install or build the last agent was stopped in the middle of.
     tokio::spawn(handlers::apps::recover_interrupted_builds(state.clone()));
-    // Server names longer than 46 characters fail nginx -t without it.
     handlers::nginx::ensure_http_defaults().await;
-    // Webmail filters and Out of Office; spawned so a slow docker can't hold
-    // up the socket.
     tokio::spawn(handlers::quick_install::ensure_roundcube_managesieve());
-    // Once: a server that publishes IPv6 today keeps giving new domains IPv6.
     tokio::spawn(handlers::ipv6::migrate_at_startup(state.clone()));
-    // Outgoing mail: IPv6 only from the published address, else IPv4 only.
     tokio::spawn(handlers::mail_ip::ensure_at_startup(state.clone()));
     tokio::spawn(handlers::mail::backfill_postmasters(state.clone()));
-    // The panel vhost includes the access allowlist; nginx -t fails without it.
     if let Err(e) = handlers::panel_access::ensure_file().await {
         tracing::warn!(error = %e, "could not create the panel access file");
     }
-    // Settings > Privacy: log format and log retention, as stored.
     tokio::spawn(handlers::privacy::ensure_at_startup(state.clone()));
-    // A server snapshot the last agent died writing: its half file and
-    // staging go, and the containers it paused run again.
     tokio::spawn(snapshot::export::startup_cleanup());
-    // Collects /files trash entries past their 30-day retention.
     tokio::spawn(handlers::files::purge_loop());
-    // Failed and stopped services, full disks, a stuck mail queue and the
-    // OOM killer, for /notifications.
     tokio::spawn(notify::monitor_loop(state.panel_db.clone()));
-    // Task rows keep whole build logs; drop them after the retention window.
     let tasks = state.tasks.clone();
     tokio::spawn(async move {
         loop {
@@ -170,19 +148,13 @@ fn ensure_agent_schema(db: &PanelDb) -> Result<()> {
         )
     })
     .context("ensure agent schema")?;
-    // notifications.secret holds a Telegram channel's bot token. The panel's
-    // migration adds it too; this one fails harmlessly when it already exists
-    // or the panel has not created the table yet.
     let _ = db.with(|conn| conn.execute("ALTER TABLE notifications ADD COLUMN secret TEXT", []));
-    // What the notifications have reported, so they report it once.
     if let Err(e) = notify::ensure_schema(db) {
         tracing::warn!(error = %e, "could not create the notification state table");
     }
     Ok(())
 }
 
-/// `vps-panel-agent access-reset`: lift the panel access allowlist when it
-/// locks the operator out (a new home IP). Run as root on the server.
 async fn access_reset() -> Result<()> {
     use handlers::panel_access::{ACCESS_CONF, EMPTY_BODY};
     std::fs::write(ACCESS_CONF, EMPTY_BODY).context("write the access file")?;
@@ -236,10 +208,6 @@ async fn admin_reset(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Store the new hash, clear two-factor and revoke the user's sessions, in
-/// one transaction. Returns how many sessions were revoked. The sessions
-/// used to be left alone, so whoever was signed in under the old password
-/// (the reason for many resets) stayed signed in until the session expired.
 fn reset_password_rows(conn: &mut rusqlite::Connection, email: &str, hash: &str) -> Result<usize> {
     let tx = conn.transaction()?;
     let updated = tx.execute(
@@ -249,8 +217,6 @@ fn reset_password_rows(conn: &mut rusqlite::Connection, email: &str, hash: &str)
     if updated == 0 {
         anyhow::bail!("no user found with email {email}");
     }
-    // The panel creates `sessions` with the rest of its schema; a database
-    // from before that has none to revoke.
     let has_sessions: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
         [],
@@ -305,7 +271,6 @@ mod tests {
             .unwrap();
         assert_eq!((hash.as_str(), totp), ("new", 0));
 
-        // An unknown address changes nothing.
         assert!(reset_password_rows(&mut conn, "nobody@example.com", "new").is_err());
     }
 

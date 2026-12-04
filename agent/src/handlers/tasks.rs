@@ -26,13 +26,6 @@ pub async fn stream(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AgentError> {
-    // Live task: snapshot + follow the broadcast channel. Finished task: the
-    // handle was evicted from the live map by finish(), so fall back to the
-    // persisted DB row and replay it. The panel's EventSource always connects
-    // late (it only mounts after the spawning action returns, which itself
-    // waits on a revalidate), so a fast task is routinely already finished by
-    // the time the stream request arrives - without this fallback that's a
-    // 404 and the UI sits on "pending" forever.
     let (snapshot, rx) = match state.tasks.subscribe(&id) {
         Some((snapshot, rx)) => (snapshot, Some(rx)),
         None => (state.tasks.get(&id).ok_or(AgentError::NotFound)?, None),
@@ -51,11 +44,6 @@ fn make_stream(
         }
 
         let Some(mut rx) = rx else {
-            // Replay of a task with no live producer: nothing more will ever
-            // arrive, so emit the terminal event and end the stream. The DB
-            // status is always terminal here - finish()/Drop persist the
-            // final status before evicting from the live map, and interrupted
-            // rows from a previous agent boot are swept to failed at startup.
             yield Ok(Event::default()
                 .event("done")
                 .data(serde_json::to_string(&snapshot.status).unwrap_or_default()));
@@ -82,11 +70,6 @@ fn make_stream(
                         .data(serde_json::to_string(&status).unwrap_or_default()));
                     break;
                 }
-                // More lines than the channel holds arrived before this
-                // stream took them, and the ones in between are gone. It used
-                // to carry on with a gap nobody could see. The panel answers
-                // an `error` event by polling GET /tasks/:id, which has every
-                // line the log keeps.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     yield Ok(Event::default().event("error").data("lagged"));
                     break;

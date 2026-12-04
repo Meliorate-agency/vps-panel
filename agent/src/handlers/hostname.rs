@@ -1,10 +1,3 @@
-//! The server's own hostname (what `hostname` prints, the shell prompt, log
-//! lines). Separate from PANEL_HOST, the public web and mail name. Setting it
-//! is hostnamectl plus the two things a bare `hostnamectl set-hostname` leaves
-//! out: the 127.0.1.1 line in /etc/hosts, and a cloud-init drop-in, because
-//! Ubuntu's cloud.cfg says `preserve_hostname: false` and cloud-init puts the
-//! provider's name back at every boot.
-
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
@@ -15,9 +8,7 @@ use tokio::fs;
 
 struct Paths {
     hosts: String,
-    /// cloud-init's directory; the drop-in is written only when it exists.
     cloud: String,
-    /// Sorts after every NN_*.cfg in cloud.cfg.d, so its values win.
     cloud_dropin: String,
 }
 
@@ -33,13 +24,9 @@ impl Paths {
 
 #[derive(Serialize)]
 pub struct HostnameStatus {
-    /// The static hostname (/etc/hostname): the name after a reboot.
     pub hostname: String,
-    /// The running kernel's hostname.
     pub running: String,
-    /// cloud-init is installed, so it resets the hostname at boot unless told not to.
     pub cloud_init: bool,
-    /// The panel's cloud-init drop-in is in place.
     pub preserved: bool,
 }
 
@@ -51,7 +38,6 @@ pub struct SetHostnameReq {
 #[derive(Serialize)]
 pub struct SetHostnameResp {
     pub hostname: String,
-    /// What was changed, one line per step.
     pub steps: Vec<String>,
 }
 
@@ -78,7 +64,6 @@ pub async fn set(Json(req): Json<SetHostnameReq>) -> AgentResult<Json<SetHostnam
 
 async fn apply(p: &Paths, name: &str) -> AgentResult<Vec<String>> {
     let mut steps = Vec::new();
-    // Static and running hostname in one go.
     exec::run("hostnamectl", ["set-hostname", name]).await?;
     steps.push(format!("hostnamectl set-hostname {name}"));
 
@@ -112,8 +97,6 @@ async fn is_dir(path: &str) -> bool {
     fs::metadata(path).await.map(|m| m.is_dir()).unwrap_or(false)
 }
 
-/// Lowercase and without a trailing dot. RFC 1123 labels, at most 64
-/// characters (the kernel's limit), and not an IP address.
 fn normalize(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let name = trimmed.strip_suffix('.').unwrap_or(trimmed).to_ascii_lowercase();
@@ -141,8 +124,6 @@ fn normalize(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// `127.0.1.1 <fqdn> <short>`: Debian's convention, and what cloud-init's
-/// template writes. A name without dots is listed once.
 fn hosts_line(name: &str) -> String {
     match name.split_once('.') {
         Some((short, _)) => format!("127.0.1.1 {name} {short}\n"),
@@ -150,10 +131,6 @@ fn hosts_line(name: &str) -> String {
     }
 }
 
-/// `hosts` with a 127.0.1.1 line naming this server. The first existing one
-/// is replaced where it is; further ones may be aliases the operator added,
-/// so they stay. Without one, it goes after the 127.0.0.1 line, or at the
-/// end. Every other line is kept byte for byte.
 fn hosts_with(hosts: &str, name: &str) -> String {
     let ours = hosts_line(name);
     let lines: Vec<&str> = hosts.split_inclusive('\n').collect();
@@ -189,9 +166,6 @@ fn hosts_with(hosts: &str, name: &str) -> String {
     out
 }
 
-/// Keeps cloud-init from putting the provider's hostname back at boot. When
-/// the provider has it manage /etc/hosts (`manage_etc_hosts`), it takes the
-/// names for the 127.0.1.1 line from `hostname` and `fqdn`.
 fn cloud_init_conf(name: &str) -> String {
     let short = name.split('.').next().unwrap_or(name);
     format!(
@@ -235,7 +209,6 @@ mod tests {
 
     #[test]
     fn replaces_the_127_0_1_1_line_where_it_is() {
-        // Ubuntu cloud image (cloud-init template) and WSL layouts.
         let cloud = "# Your system has configured 'manage_etc_hosts' as True.\n\
                      127.0.1.1 u1.local u1\n\
                      127.0.0.1 localhost\n\
@@ -249,7 +222,6 @@ mod tests {
              \n\
              ::1 localhost ip6-localhost ip6-loopback\n"
         );
-        // Only the first one is ours; a later 127.0.1.1 alias stays.
         let wsl = "127.0.0.1\tlocalhost\n127.0.1.1\tLAPTOP.localdomain\tLAPTOP\n# 127.0.1.1 old\n127.0.1.1 myapp.local\n";
         let with = hosts_with(wsl, "vps");
         assert_eq!(
@@ -288,8 +260,6 @@ mod tests {
         assert!(cloud_init_conf("u1").contains("hostname: \"u1\"\nfqdn: \"u1\"\n"));
     }
 
-    /// Puts the machine's hostname, /etc/hosts and cloud-init back even when
-    /// an assert fails.
     struct Restore {
         hostname_file: String,
         running: String,
@@ -343,7 +313,6 @@ mod tests {
             let conf = std::fs::read_to_string(&p.cloud_dropin).unwrap();
             assert!(conf.contains("preserve_hostname: true"), "{conf}");
         }
-        // Saving the same name again changes no file.
         let again = apply(&p, name).await.unwrap();
         assert_eq!(again.len(), 1, "{again:?}");
     }

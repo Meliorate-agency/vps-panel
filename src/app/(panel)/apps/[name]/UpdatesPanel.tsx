@@ -13,14 +13,9 @@ type UpdateResult =
 
 type Props = {
   appName: string;
-  /** Snapshot from agent.apps.gitStatus(name) taken at server-render time;
-   *  undefined when the call failed or was skipped (no code on disk). */
   status: GitStatusResp | undefined;
-  /** The source folder is missing or empty, so there is nothing to check. */
   sourceMissing: boolean;
-  /** Server action that triggers pull + reinstall + restart on the agent. */
   updateAction: (name: string) => Promise<UpdateResult>;
-  /** A Docker app built from Git: Rebuild runs docker build, not npm. */
   docker?: boolean;
 };
 
@@ -63,17 +58,6 @@ function classifyError(err: string): string {
   return "check failed";
 }
 
-/**
- * "Updates" section on /apps/[name]. Shows git status + two explicit
- * buttons: Check for updates (re-runs the server fetch via router.refresh)
- * and Rebuild (calls updateAction which runs pull + npm ci + npm run build
- * + systemctl restart on the agent, then redirects to /tasks/<id> so the
- * operator watches the live log).
- *
- * Inline status mirrors the same logic as GitStatusBadge on /apps but laid
- * out as a multi-line block instead of a single pill, so SHAs are
- * always visible without hovering.
- */
 export default function UpdatesPanel({ appName, status, sourceMissing, updateAction, docker }: Props) {
   const router = useRouter();
   const [checking, startCheck] = useTransition();
@@ -83,9 +67,6 @@ export default function UpdatesPanel({ appName, status, sourceMissing, updateAct
   const onCheck = () => {
     setRebuildError(null);
     startCheck(() => {
-      // router.refresh re-runs the server component which calls
-      // agent.apps.gitStatus again with a fresh git fetch on the agent
-      // side. Status prop updates on next render.
       router.refresh();
     });
   };
@@ -102,7 +83,6 @@ export default function UpdatesPanel({ appName, status, sourceMissing, updateAct
     });
   };
 
-  // Compute display state.
   const noRepo = !status || !status.has_repo;
   const diverged =
     !!status && !status.error && status.ahead > 0 && status.behind > 0;
@@ -126,9 +106,6 @@ export default function UpdatesPanel({ appName, status, sourceMissing, updateAct
     status.ahead === 0;
   const errorLabel = status?.error ? classifyError(status.error) : null;
 
-  // Rebuild is sensible whenever there IS a repo and we're not diverged
-  // (diverged → git pull --ff-only would refuse; operator must resolve
-  // manually first).
   const canRebuild = !!status && status.has_repo && !diverged;
 
   return (
@@ -151,7 +128,6 @@ export default function UpdatesPanel({ appName, status, sourceMissing, updateAct
         <a href="/apps" className={pageStyles.code}>/apps</a>.
       </p>
 
-      {/* Status block */}
       <div
         style={{
           display: "grid",
@@ -169,8 +145,6 @@ export default function UpdatesPanel({ appName, status, sourceMissing, updateAct
           {sourceMissing ? (
             <StatusBadge text="no code on disk" tone="warn" />
           ) : !status ? (
-            // The status call failed, so this is not "still checking": it used
-            // to read "(checking...)" forever.
             <span className={pageStyles.muted}>
               unavailable (the agent did not answer) - use Check for updates to retry
             </span>

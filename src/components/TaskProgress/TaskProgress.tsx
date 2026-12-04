@@ -10,26 +10,17 @@ type Props = {
   onComplete?: (status: "succeeded" | "failed") => void;
 };
 
-/** Lines kept in the view; older ones scroll out. */
 const MAX_LINES = 6500;
 
 export default function TaskProgress({ taskId, onComplete }: Props) {
   const [lines, setLines] = useState<string[]>([]);
   const [status, setStatus] = useState<Status>("pending");
-  // Set only when both the stream AND the polling fallback are unreachable -
-  // rendered in place of "(waiting for output...)" so the UI never pretends
-  // a task is pending when we simply lost sight of it.
   const [streamNote, setStreamNote] = useState<string | null>(null);
   const boxRef = useRef<HTMLPreElement>(null);
-  // Whether the log is scrolled to its end. New lines follow only then, so
-  // scrolling up to read an error is not yanked back down by the next line.
   const atBottom = useRef(true);
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
 
-  // A new task in the same place (a second Install or Apply, most callers
-  // pass no key): start from an empty log, not the last task's lines with
-  // the new ones appended.
   const [shownTask, setShownTask] = useState(taskId);
   if (shownTask !== taskId) {
     setShownTask(taskId);
@@ -53,11 +44,6 @@ export default function TaskProgress({ taskId, onComplete }: Props) {
       }
     };
 
-    // The SSE path can die without a `done` event: the proxy forwards an
-    // agent error as an `error` event, or the connection drops. Fall back to
-    // polling the persisted task state until it's terminal. Each poll
-    // replaces `lines` wholesale - the DB log is the authoritative full
-    // transcript, so a partial stream + full fetch can't duplicate lines.
     const pollState = (attempt: number) => {
       if (cancelled) return;
       fetch(`/api/tasks/${encodeURIComponent(taskId)}`)
@@ -87,10 +73,6 @@ export default function TaskProgress({ taskId, onComplete }: Props) {
         });
     };
 
-    // Lines are added in batches. One state update per line copied the whole
-    // log for every line, so watching a chatty build slowed the browser to a
-    // crawl. The agent keeps at most the first 1000 and last 5000 lines of a
-    // log; the view keeps the same order of size.
     let batch: string[] = [];
     const flush = () => {
       flushTimer = undefined;
@@ -113,7 +95,6 @@ export default function TaskProgress({ taskId, onComplete }: Props) {
     es.addEventListener("done", (e) => {
       const s = stripQuotes((e as MessageEvent).data) as Status;
       es.close();
-      // The last lines first, so the log is whole when the status changes.
       if (flushTimer !== undefined) window.clearTimeout(flushTimer);
       flush();
       finish(s);
@@ -122,7 +103,6 @@ export default function TaskProgress({ taskId, onComplete }: Props) {
       es.close();
       if (!fellBack) {
         fellBack = true;
-        // The poll replaces the log wholesale: drop what was still waiting.
         if (flushTimer !== undefined) window.clearTimeout(flushTimer);
         flushTimer = undefined;
         batch = [];

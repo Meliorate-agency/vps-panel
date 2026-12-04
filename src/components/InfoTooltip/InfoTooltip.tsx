@@ -5,26 +5,15 @@ import { createPortal } from "react-dom";
 import styles from "./InfoTooltip.module.css";
 
 type Props = {
-  /** Tooltip body. Plain text — keep it under ~200 chars for readability. */
   text: string;
-  /** Optional aria label override; defaults to "More info". */
   label?: string;
 };
 
-/** Below this distance from the top of the viewport the bubble opens below
- *  the icon: there is no room for it above. */
 const FLIP_BELOW_PX = 140;
-/** Half the bubble's max width plus a margin, so it stays on screen. */
 const EDGE_PX = 150;
 
 type Pos = { x: number; y: number; below: boolean; arrowDx: number };
 
-/**
- * Inline info icon (ⓘ) with a hover/focus tooltip. The bubble is portaled to
- * <body> at fixed coordinates, so a table card that scrolls sideways (and
- * clips whatever sticks out of it) cannot cut it off. It closes on any
- * scroll, since fixed coordinates would no longer match the icon.
- */
 export default function InfoTooltip({ text, label = "More info" }: Props) {
   const ref = useRef<HTMLSpanElement>(null);
   const [pos, setPos] = useState<Pos | null>(null);

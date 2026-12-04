@@ -7,7 +7,6 @@ import { applyRoster, listMembers, type RosterResult } from "./store";
 
 export type Target = { key: string; url: string };
 
-/** Members to tell about a change: everyone but this server and `skip`. */
 export function membersExcept(networkId: string, ...skip: string[]): Target[] {
   const out = new Set([nodeIdentity().publicKey, ...skip]);
   return listMembers(networkId)
@@ -15,10 +14,6 @@ export function membersExcept(networkId: string, ...skip: string[]): Target[] {
     .map((m) => ({ key: m.public_key, url: m.url }));
 }
 
-/**
- * Owner: hand a new member list to `targets` right away. Best effort: a
- * member that misses it gets it with its next ping to the owner.
- */
 export async function pushRoster(networkId: string, roster: { json: string; sig: string }, targets: Target[]) {
   await Promise.allSettled(
     targets.map((t) =>
@@ -33,14 +28,6 @@ export async function pushRoster(networkId: string, roster: { json: string; sig:
   );
 }
 
-/**
- * The owner answered a ping with "that network was deleted" and its last
- * member list. The answer itself is an unsigned error, so only this much is
- * taken from it: a list for this very network that says dissolved, checked
- * like any other one (signed by the owner key pinned at joining, newer than
- * the list here). Anything else changes nothing. True when the network was
- * dropped.
- */
 export function takeDissolved(networkId: string, json: unknown, sig: unknown, via: string): boolean {
   try {
     const roster = parseRoster(json);
@@ -51,7 +38,6 @@ export function takeDissolved(networkId: string, json: unknown, sig: unknown, vi
   return takeRoster(json, sig, via) === "dissolved";
 }
 
-/** A member list handed over by another server: apply it and log what it did to this one. */
 export function takeRoster(json: unknown, sig: unknown, via: string): RosterResult | null {
   try {
     const { result, roster } = applyRoster(json, sig);

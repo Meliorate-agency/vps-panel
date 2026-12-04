@@ -7,17 +7,12 @@ type Result = { ok: true } | { ok: false; error: string };
 
 type Props = {
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
-  /** Linux users (from /etc/passwd) the agent considers cron-eligible.
-   *  Used as a dropdown of valid user values. Always pre-pended with the
-   *  default "root" if the list came back empty (e.g. agent-down case). */
   users: { name: string; uid: number; home: string }[];
 };
 
 export default function CronForm({ action, users }: Props) {
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
 
-  // Fallback so the dropdown is always usable even if the agent's
-  // /system/users call failed during page render.
   const choices = users.length > 0 ? users : [{ name: "root", uid: 0, home: "/root" }];
 
   return (

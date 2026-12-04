@@ -4,12 +4,6 @@ import { useMemo, useState } from "react";
 import Table from "@/components/Table/Table";
 import local from "./mailboxes.module.css";
 
-/**
- * One mailbox row, pre-rendered on the server. `cells` holds the finished
- * React nodes (including the bound server actions for edit/delete), so this
- * client component only decides which rows to show — it never re-derives
- * mailbox data.
- */
 export type MailboxRow = {
   id: number;
   domain: string;
@@ -34,10 +28,6 @@ export default function MailboxTable({ rows }: { rows: MailboxRow[] }) {
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [rows]);
 
-  // Deleting the last mailbox of a domain drops that domain from the chip
-  // list. Derive the active filter instead of storing it so we fall back to
-  // "all" rather than stranding the user on an empty table with no chip to
-  // click back to.
   const active =
     selected !== "all" && domains.some((d) => d.name === selected) ? selected : "all";
 

@@ -33,13 +33,11 @@ type Row = {
   last_detail: string | null;
 };
 
-/** An agent timestamp (RFC 3339) the way the messages show it. */
 function shortTime(iso: string): string {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
-/** The last delivery to a channel, as the agent recorded it. */
 function LastDelivery({ r }: { r: Row }) {
   if (!r.last_at) return <span className={styles.muted}>Nothing sent yet</span>;
   const what = r.last_event === "test" ? "test" : (r.last_event ?? "");
@@ -60,8 +58,6 @@ function LastDelivery({ r }: { r: Row }) {
 }
 
 export default async function NotificationsPage() {
-  // A webhook URL is a credential (whoever has it can post to the channel),
-  // and the rows carry the Telegram bot tokens: admins only, like the logs.
   const s = await requireSession();
   if (s.role !== "admin") {
     return (
@@ -126,8 +122,6 @@ export default async function NotificationsPage() {
           { key: "last", label: "Last delivery" },
           { key: "actions", label: "", width: "260px" },
         ]}
-        // Each row's Send test keeps its answer: keyed by channel so the
-        // answer stays on its row when a channel is added above or removed.
         rowKey={(_r, i) => rows[i].id}
         rows={rows.map((r) => ({
           channel: <strong>{r.channel}</strong>,
@@ -135,7 +129,6 @@ export default async function NotificationsPage() {
             r.channel === "telegram" ? (
               <span>
                 <span className={styles.code}>{r.target}</span>{" "}
-                {/* The part before ":" is the bot's public ID, not the secret. */}
                 <span className={styles.muted}>via bot {r.secret?.split(":")[0] ?? "?"}</span>
               </span>
             ) : (

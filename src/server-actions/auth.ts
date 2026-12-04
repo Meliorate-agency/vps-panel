@@ -32,9 +32,6 @@ export async function loginAction(_prev: ActionResult | null, fd: FormData): Pro
   await syncAdminFromEnv();
   const email = String(fd.get("email") ?? "").trim().toLowerCase();
   const password = String(fd.get("password") ?? "");
-  // HTML checkboxes only submit a value when checked. Anything truthy here
-  // means the operator ticked "Remember me" — surface it as a boolean for
-  // issueSession to extend the cookie lifetime to 30 days.
   const remember = !!fd.get("remember");
   if (!email || !password) return { ok: false, error: "email and password required" };
 
@@ -43,17 +40,12 @@ export async function loginAction(_prev: ActionResult | null, fd: FormData): Pro
   if (!rate.allowed) {
     return { ok: false, error: rate.reason };
   }
-  // Counted as a failure right away, before anything is awaited: attempts
-  // sent at once must not all get past the limit while the first one is
-  // still being verified.
   const attempt = recordLoginAttempt(ip, email, false);
 
   const user = db()
     .prepare(`SELECT id, email, password_hash, totp_secret, totp_enabled, role FROM users WHERE email = ?`)
     .get(email) as UserRow | undefined;
   if (!user) {
-    // Same argon2 work as a real check, so the response time does not tell
-    // whether the email has an account.
     await verifyPassword(await dummyPasswordHash(), password);
     writeAudit({ actorId: null, action: "login.fail", target: email, result: "error", message: "no such user" });
     return { ok: false, error: "invalid email or password" };
@@ -83,9 +75,6 @@ export async function loginAction(_prev: ActionResult | null, fd: FormData): Pro
 export async function logoutAction(): Promise<void> {
   const s = await getSession();
   if (s) {
-    // Every token of this sign-in: the refresh token, which could otherwise
-    // still be traded for a new session, and the access tokens earlier
-    // refreshes replaced.
     await revokeSessionFamily(s.jti);
     if (s.refreshJti) await revokeSessionFamily(s.refreshJti);
     writeAudit({ actorId: s.userId, action: "logout", result: "ok" });
@@ -94,12 +83,6 @@ export async function logoutAction(): Promise<void> {
   redirect("/login");
 }
 
-/**
- * The session for the account actions below, or null. A session that still
- * owes its TOTP code (password accepted, second factor not yet) does not
- * count: with the password alone it could otherwise enroll a new
- * authenticator or change the password and email.
- */
 async function fullSession() {
   const s = await getSession();
   return s && !s.needsTotp ? s : null;
@@ -109,8 +92,6 @@ export async function startTotpEnrollAction(): Promise<{ secret: string; qrDataU
   const s = await fullSession();
   if (!s) return { error: "not authenticated" };
   const secret = newSecret();
-  // Only for an account without two-factor: starting over on an enrolled one
-  // replaced its secret and switched TOTP off on the spot, confirmed or not.
   const started = db()
     .prepare(`UPDATE users SET totp_secret = ? WHERE id = ? AND totp_enabled = 0`)
     .run(secret, s.userId);
@@ -154,8 +135,6 @@ export async function verifyTotpAction(_prev: ActionResult | null, fd: FormData)
     return { ok: false, error: "TOTP not enabled" };
   }
   const step = verifyTotp(row.totp_secret, code);
-  // Conditional update: only a step newer than the last accepted one
-  // counts, which also settles two concurrent submissions of one code.
   const fresh =
     step !== null &&
     db()
@@ -175,15 +154,8 @@ export async function verifyTotpAction(_prev: ActionResult | null, fd: FormData)
     };
   }
   recordLoginAttempt(ip, totpKey, true);
-  // Only the pair this sign-in used while it waited for the code. Revoking
-  // every session of the user here signed out their other devices each time
-  // they signed in on one more.
   revokeSession(s.jti);
   if (s.refreshJti) revokeSession(s.refreshJti);
-  // Carry the Remember-me flag from the pre-TOTP session through to the
-  // post-TOTP one — otherwise the operator who ticked the box would get
-  // dropped back to the default session TTL after passing the second
-  // factor, which defeats the whole point of remember-me.
   const issued = await issueSession(s.userId, row.email, row.role, false, s.remember);
   await setAuthCookies(issued.access, issued.refresh, issued.accessSeconds, issued.refreshSeconds);
   writeAudit({ actorId: s.userId, action: "totp.verify.ok", result: "ok" });
@@ -203,9 +175,6 @@ export async function changePasswordAction(_prev: ActionResult | null, fd: FormD
   }
   const newHash = await hashPassword(next);
   db().prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(newHash, s.userId);
-  // Sign out every other browser: whoever held a session under the old
-  // password (the reason it is often changed) must not keep it. This browser
-  // gets a new session in place of the revoked one.
   db().prepare(`UPDATE sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0`).run(s.userId);
   const issued = await issueSession(s.userId, s.email, s.role, false, s.remember);
   await setAuthCookies(issued.access, issued.refresh, issued.accessSeconds, issued.refreshSeconds);
@@ -229,7 +198,6 @@ export async function changeAdminEmailAction(
   if (next.length > 254) return { ok: false, error: "email too long" };
   if (next === s.email) return { ok: false, error: "that's already your email" };
 
-  // Reject if a different user already owns the new email.
   const clash = db()
     .prepare(`SELECT id FROM users WHERE email = ? AND id != ?`)
     .get(next, s.userId) as { id: number } | undefined;
@@ -238,10 +206,6 @@ export async function changeAdminEmailAction(
   }
 
   db().prepare(`UPDATE users SET email = ? WHERE id = ?`).run(next, s.userId);
-  // Revoke every session for this user. The JWT carries the email as a
-  // claim — leaving sessions live would show the old email in the Topbar
-  // until the next login, plus the audit log would attribute new actions
-  // to the stale claim. Forcing re-login keeps the JWT and DB in sync.
   db()
     .prepare(`UPDATE sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0`)
     .run(s.userId);

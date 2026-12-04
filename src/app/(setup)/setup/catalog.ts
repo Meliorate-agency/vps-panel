@@ -5,9 +5,6 @@ export type CatalogEntry = {
   recommended: boolean;
 };
 
-// Subset of `quick_install::RECIPES` we surface during first-run setup.
-// The wizard hands the slug straight to the agent's /quick-install/{slug}
-// endpoint, so each entry here must match an existing recipe slug.
 export const SETUP_APP_CATALOG: readonly CatalogEntry[] = [
   {
     slug: "roundcube",

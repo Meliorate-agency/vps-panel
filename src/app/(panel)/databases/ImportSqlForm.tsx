@@ -7,18 +7,10 @@ import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import styles from "@/components/page.module.css";
 import type { ActionResult } from "@/server-actions/databases";
 
-/**
- * Client-side preview of what the agent will detect server-side: the
- * database a mariadb-dump / mysqldump file targets, read from its header.
- * Scanning a 64 KB slice is instant and needs no round trip; the agent
- * re-detects authoritatively over the first 256 KB before importing.
- */
 const CREATE_RE =
   /^\s*CREATE\s+DATABASE\s+(?:\/\*!\d+\s+IF\s+NOT\s+EXISTS\s*\*\/\s*|IF\s+NOT\s+EXISTS\s+)?`?([^`\r\n;\s]+)`?/im;
 const USE_RE = /^\s*USE\s+`?([^`\r\n;\s]+)`?\s*;/im;
 
-/** Mirrors the agent's reserved-schema list so the obvious mistake fails
- *  before a 300 MB upload, not after. */
 const RESERVED_DBS = new Set([
   "information_schema",
   "performance_schema",
@@ -46,7 +38,6 @@ type ImportInput = {
 
 type Props = {
   dbs: { name: string }[];
-  /** Upload limit from Settings; the upload route enforces it too. */
   maxUploadMb: number;
   prepareAction: () => Promise<ActionResult>;
   importAction: (
@@ -54,9 +45,6 @@ type Props = {
   ) => Promise<ActionResult<{ taskId: string; database: string }>>;
 };
 
-/** XHR rather than fetch purely for upload.onprogress — fetch still can't
- *  report request-body progress, and a 300 MB upload with no feedback is
- *  indistinguishable from a hung one. Same pattern as the /files browser. */
 function putFile(
   url: string,
   file: File,
@@ -94,17 +82,9 @@ function formatMb(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;
 }
 
-/**
- * Upload a `.sql` dump and restore it into MariaDB, end to end:
- * pick file → instant header scan (does the dump name its own database?) →
- * stream the file into Drive's `sql-dumps/` folder → agent task pipes it
- * through the mariadb CLI → live log streams below. Closing the page mid-run
- * is safe — the task keeps going and its log lives on /tasks.
- */
 export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importAction }: Props) {
   const router = useRouter();
   const [file, setFile] = useState<File | null>(null);
-  // null = no header found (headerless dump); undefined = nothing scanned yet
   const [detected, setDetected] = useState<string | null | undefined>(undefined);
   const [targetDb, setTargetDb] = useState("");
   const [newDbName, setNewDbName] = useState("");
@@ -142,7 +122,6 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
       const m = CREATE_RE.exec(head) ?? USE_RE.exec(head);
       setDetected(m ? m[1] : null);
     } catch {
-      // Preview only — the agent re-scans server-side either way.
       setDetected(null);
     }
   };
@@ -163,7 +142,6 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
     }
     setError(null);
 
-    // 1. Ensure drive:sql-dumps/ exists (409 = already there = fine).
     setPhase({ kind: "uploading", pct: 0 });
     const prep = await prepareAction();
     if (!prep.ok) {
@@ -172,9 +150,6 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
       return;
     }
 
-    // 2. Stream the dump into Drive through the existing upload route (the
-    //    one nginx location with the multi-GB body carve-out). Overwrite so
-    //    re-importing the same filename replaces the stale copy.
     const controller = new AbortController();
     abortRef.current = controller;
     const q = new URLSearchParams({
@@ -208,7 +183,6 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
       abortRef.current = null;
     }
 
-    // 3. Hand off to the agent task and stream its log.
     setPhase({ kind: "starting" });
     const res = await importAction({
       path: `sql-dumps/${file.name}`,
@@ -234,7 +208,6 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
       setError(v);
       return;
     }
-    // Dropping a database first is the one destructive path — confirm it.
     if (dropFirst) setConfirmOpen(true);
     else void start();
   };
@@ -277,8 +250,6 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
             </>
           )}
         </div>
-        {/* Stays mounted after completion so the final summary line
-            ("Import complete: N tables ...") remains readable. */}
         <TaskProgress
           taskId={phase.taskId}
           onComplete={(s) => {
@@ -290,15 +261,11 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
               });
               router.refresh();
             } else {
-              // Keep the log visible (the error lines are in it), but stop
-              // saying the import is still running.
               setPhase({
                 kind: "failed",
                 taskId: phase.taskId,
                 database: phase.database,
               });
-              // A failed import may already have dropped or created the
-              // database; the list below should say so.
               router.refresh();
             }
           }}

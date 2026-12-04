@@ -19,9 +19,6 @@ export default function RootPasswordForm({
     formRef,
   );
 
-  // Clear the inputs after a successful save so a follow-up shoulder-surf
-  // doesn't catch the password sitting in the field. Server action returned
-  // ok=true => the new password is already live on the host.
   useEffect(() => {
     if (state?.ok === true) {
       formRef.current?.reset();

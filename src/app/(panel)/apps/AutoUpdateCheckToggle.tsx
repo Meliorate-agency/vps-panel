@@ -3,21 +3,6 @@
 import { useState, useTransition } from "react";
 import styles from "./AutoUpdateCheckToggle.module.css";
 
-/**
- * Controls whether /apps runs a `git fetch` per panel-managed app on every
- * page load. On = the Git column is populated automatically (costs one
- * round trip per app). Off = the column stays idle and each row gets a
- * "Check" button that fetches on demand and updates if the app is behind.
- *
- * Covers the operator's own (panel-managed) apps ONLY. Quick-install apps
- * with a registry probe carry their own toggle in their card's settings
- * popup (currently n8n), so this switch never gates a Docker Hub call.
- *
- * Optimistic: the switch flips immediately, then the server action persists
- * and its revalidatePath("/apps") re-renders the list in the new mode via
- * the action response itself - no extra router.refresh(), which would run
- * the whole page's git fetches (and n8n registry probe) a second time.
- */
 export default function AutoUpdateCheckToggle({
   enabled,
   action,
@@ -35,7 +20,7 @@ export default function AutoUpdateCheckToggle({
       try {
         await action(next);
       } catch {
-        setOn(!next); // revert on failure
+        setOn(!next);
       }
     });
   };

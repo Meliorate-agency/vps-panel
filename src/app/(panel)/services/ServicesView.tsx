@@ -115,11 +115,6 @@ export default function ServicesView({ services }: { services: Service[] }) {
         <Table
           scrollX
           columns={[
-            // Explicit widths on every column so the table has a real
-            // intrinsic width (~860px) and triggers horizontal scroll
-            // inside Table.wrap on mobile. Without these, unit/description
-            // collapse to fit the viewport and the action buttons get
-            // squeezed past readability.
             { key: "unit", label: "Unit", width: "260px" },
             { key: "status", label: "Status", width: "120px" },
             { key: "description", label: "Description", width: "300px" },
@@ -136,11 +131,6 @@ export default function ServicesView({ services }: { services: Service[] }) {
         <Table
           scrollX
           columns={[
-            // Explicit widths on every column so the table has a real
-            // intrinsic width (~860px) and triggers horizontal scroll
-            // inside Table.wrap on mobile. Without these, unit/description
-            // collapse to fit the viewport and the action buttons get
-            // squeezed past readability.
             { key: "unit", label: "Unit", width: "260px" },
             { key: "status", label: "Status", width: "120px" },
             { key: "description", label: "Description", width: "300px" },

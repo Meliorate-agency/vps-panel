@@ -6,7 +6,6 @@ import { nsPairFields, nsPairValue } from "@/lib/nsPair";
 
 type Result = { ok: true } | { ok: false; error: string };
 
-/** The shared `dns.ns_pair`: one field per nameserver, saved as "ns1,ns2". */
 export default function NameserverPairForm({
   value,
   action,

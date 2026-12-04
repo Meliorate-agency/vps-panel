@@ -37,11 +37,6 @@ type Phase =
   | { kind: "done"; intent: "save" | "clear"; status: "succeeded" | "failed"; taskId: string }
   | { kind: "error"; error: string };
 
-/**
- * Mirror of findParentManagedZone in src/server-actions/_dns_ensure.ts.
- * Duplicated here because "use server" modules cannot be imported into
- * client components. Keep in sync.
- */
 function findParentManagedZone(
   domain: string,
   managedZones: string[],
@@ -75,17 +70,7 @@ export default function PanelHostForm({
     opts: { createParentZone: boolean; issueSsl: boolean },
   ) => Promise<StartResult>;
   completeAction: (host: string) => Promise<CompleteResult>;
-  /**
-   * PowerDNS zones already managed by this panel. Used to decide whether the
-   * "Also create parent zone" checkbox is relevant.
-   */
   managedZones?: string[];
-  /**
-   * Cert status for the current panel host (null when in IP-only mode or
-   * lookup failed). When a cert exists, the form shows a "Valid · Nd" badge
-   * + expiry date and the action button reads "Renew" instead of "Issue
-   * cert" (Save still wins when the operator typed a different hostname).
-   */
   certStatus?: CertStatus | null;
 }) {
   const [text, setText] = useState(value);
@@ -96,11 +81,6 @@ export default function PanelHostForm({
 
   const trimmed = text.trim();
   const dirty = trimmed !== value;
-  // The agent's /system/panel-host is idempotent — re-running with the same
-  // hostname is the canonical "issue / re-issue the panel cert" path. So
-  // Save is enabled whenever there's a hostname, not just when the value
-  // changed. The button label adapts (Save / Issue cert / Renew) so the
-  // user knows which mode they're in.
   const canSave = !pending && phase.kind === "idle" && trimmed.length > 0;
   const isIssueOnly = !dirty;
   const hasValidCert =
@@ -159,7 +139,6 @@ export default function PanelHostForm({
     if (phase.kind !== "running") return;
     const intent = phase.intent;
     if (status === "succeeded" && intent === "save" && trimmed.length > 0) {
-      // Fire and forget — surface failures from the audit log if needed.
       void completeAction(trimmed);
     }
     setPhase({ kind: "done", intent, status, taskId: phase.taskId });
@@ -248,11 +227,8 @@ export default function PanelHostForm({
 
       {dialogOpen &&
         typeof document !== "undefined" &&
-        // Portaled: the settings card's backdrop-filter would trap the
-        // dialogs' fixed positioning inside the card, under the next cards.
         createPortal(
       <>
-      {/* Save confirmation */}
       <ConfirmDialog
         open={phase.kind === "confirming" && phase.intent === "save"}
         title={
@@ -390,7 +366,6 @@ export default function PanelHostForm({
         </div>
       </ConfirmDialog>
 
-      {/* Clear confirmation */}
       <ConfirmDialog
         open={phase.kind === "confirming" && phase.intent === "clear"}
         title="Revert to IP-only mode?"
@@ -425,7 +400,6 @@ export default function PanelHostForm({
         </div>
       </ConfirmDialog>
 
-      {/* Live progress */}
       <ConfirmDialog
         open={phase.kind === "running" || phase.kind === "starting"}
         title={
@@ -449,7 +423,6 @@ export default function PanelHostForm({
         )}
       </ConfirmDialog>
 
-      {/* Final state */}
       <ConfirmDialog
         open={phase.kind === "done"}
         title={

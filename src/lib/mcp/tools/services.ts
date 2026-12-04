@@ -2,13 +2,6 @@ import "server-only";
 import { agent } from "@/lib/agent";
 import type { Tool } from "../types";
 
-/**
- * Services are READ-ONLY in v1. Restart/stop are intentionally NOT exposed
- * — stopping `vps-panel.service` or `nginx.service` over MCP would take
- * the panel offline and lock the AI out of recovering from its own
- * mistake. Once we have per-tool unit allowlists this can be reopened
- * for non-critical units (e.g. quick-install Docker containers).
- */
 export const TOOLS: Tool[] = [
   {
     page: "System services",

@@ -10,9 +10,6 @@ type Props = {
 };
 
 export default function Topbar({ email, timezone }: Props) {
-  // Capture the server's wall-clock at render time. The client component
-  // computes drift against its own clock so the displayed time tracks the
-  // server even when the operator's machine is skewed or in a different TZ.
   const initialServerMs = Date.now();
   return (
     <header className={styles.bar}>

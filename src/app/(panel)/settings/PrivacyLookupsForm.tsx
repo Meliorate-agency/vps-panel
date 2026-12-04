@@ -22,14 +22,12 @@ const OPTIONS: { value: Geo; title: string; text: string }[] = [
   },
 ];
 
-/** Settings > Privacy > Outside lookups: the server locations on My Networks. */
 export default function PrivacyLookupsForm({ serverGeo, action }: { serverGeo: Geo; action: Action }) {
   const [choice, setChoice] = useState<Geo>(serverGeo);
   const [pending, start] = useTransition();
   const [outcome, setOutcome] = useState<{ ok: true; geo: Geo } | { ok: false; error: string } | null>(null);
   const seq = useRef(0);
 
-  // A save re-renders the page with the stored value; follow it.
   const seen = useRef(serverGeo);
   useEffect(() => {
     if (seen.current === serverGeo) return;

@@ -10,11 +10,6 @@ import { Busy, CheckList, PROTOCOL_NAME, errorText } from "./mailIpParts";
 
 type Result = { ok: true; data: MailIpCheck; at: string } | { ok: false; error: string };
 
-/**
- * "Check both protocols": the agent's live check of whether mail can be sent
- * from each address (reverse DNS and so on). Slow, so it only runs on a click.
- * Not a transition: a row Save elsewhere on the page must not wait for it.
- */
 export default function MailIpCheckPanel({
   action,
 }: {

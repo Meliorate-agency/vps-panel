@@ -22,10 +22,6 @@ export default function EditMailboxRow({
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
 }) {
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
-  // Controlled so "Generate" can fill it. Shown as plain text on purpose:
-  // the operator is setting a password to hand to someone, not typing their
-  // own, and needs to read it. Cleared once it is saved; the notice below
-  // shows it until then.
   const [password, setPassword] = useState("");
   useEffect(() => {
     if (state?.ok === true) setPassword("");

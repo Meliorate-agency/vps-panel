@@ -21,8 +21,6 @@ export default function EnvEditor({ action }: Props) {
         rows={10}
         placeholder="DATABASE_URL=mysql://...&#10;NODE_ENV=production"
         style={{
-          // Full container width + only-vertical resize so the button below
-          // never gets pushed out of view by an over-eager horizontal drag.
           width: "100%",
           boxSizing: "border-box",
           display: "block",

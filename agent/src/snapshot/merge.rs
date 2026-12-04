@@ -1,30 +1,18 @@
-//! Folding an imported server's records into this one: panel.db, the
-//! PowerDNS and mail rows, and the move of its DNS from the old server's
-//! addresses to this server's.
-
 use crate::error::{AgentError, AgentResult};
 use mysql_async::prelude::*;
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-// ------------------------------------------------------------- panel.db
-
-/// Settings that belong to this machine, not to the server being moved:
-/// kept from this panel whatever the snapshot says.
 const KEEP_SETTINGS: &[&str] = &[
     "ipv6.address",
     "ipv6.migrated",
     "panel.setup_complete",
     "panel.setup_step",
-    // Applied by the import itself, only when the importing browser stays
-    // allowed (or the operator would lock themselves out).
     "panel.access_allowlist",
     "panel.ip_allowlist",
 ];
 
-/// My Networks: this server's place in its networks, unless it REPLACES the
-/// old server (then the old server's identity and networks come over).
 const NETWORK_TABLES: &[&str] = &["networks", "network_members", "networks_dissolved", "network_invites"];
 
 fn table_exists(conn: &Connection, schema: &str, table: &str) -> rusqlite::Result<bool> {
@@ -46,9 +34,6 @@ fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// `main.table` becomes `src.table`, column by column where both have the
-/// column (an older or newer panel on either side). A table the snapshot
-/// lacks is left as it is.
 fn replace_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     if !table_exists(conn, "main", table)? || !table_exists(conn, "src", table)? {
         return Ok(false);
@@ -68,18 +53,8 @@ fn replace_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
-/// What the import needs from the panel database before anything that
-/// reads it (DNS reads `dns.ns_pair`): apps, sites, domains, redirects, app
-/// folders and comments, backup jobs, and settings without this machine's
-/// own. Signs nobody out.
-/// The panel tables part A replaces with the snapshot's.
 const PART_A_TABLES: [&str; 7] = ["apps", "domains", "sites", "redirects", "app_folders", "app_comments", "backup_jobs"];
 
-/// Discard: the tables part A replaced, and the settings, back as they were
-/// just before it (`before_db`, a copy of panel.db taken then). Without it a
-/// discarded import left its apps, sites and domains in the panel, which then
-/// no longer counted as freshly installed: no snapshot could be imported
-/// again.
 pub fn restore_panel_part_a(conn: &Connection, before_db: &Path) -> rusqlite::Result<()> {
     with_attached(conn, before_db, |conn| {
         for table in PART_A_TABLES {
@@ -118,17 +93,10 @@ pub fn merge_panel_part_a(conn: &Connection, snapshot_db: &Path) -> rusqlite::Re
     })
 }
 
-/// ts, actor_id, action, target, request_hash, result, message.
 type AuditRow = (String, Option<i64>, String, Option<String>, Option<String>, String, Option<String>);
 
-/// The rest, at the very end: the panel's users (their passwords and 2FA),
-/// terminal history, the audit log with this panel's own entries kept
-/// after it, notification channels, and My Networks when this server
-/// replaces the old one. Everyone is signed out.
 pub fn merge_panel_part_b(conn: &Connection, snapshot_db: &Path, replaces_old: bool) -> rusqlite::Result<()> {
     with_attached(conn, snapshot_db, |conn| {
-        // This panel's audit entries so far (the import's own included),
-        // put back after the old server's.
         let ours: Vec<AuditRow> =
             if table_exists(conn, "main", "audit_log")? {
                 let mut stmt = conn.prepare(
@@ -146,7 +114,6 @@ pub fn merge_panel_part_b(conn: &Connection, snapshot_db: &Path, replaces_old: b
         }
         if replace_table(conn, "audit_log")? {
             for (ts, _actor, action, target, hash, result, message) in &ours {
-                // Their actor ids were this panel's users, who are gone.
                 conn.execute(
                     "INSERT INTO main.audit_log (ts, actor_id, action, target, request_hash, result, message) \
                      VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6)",
@@ -183,7 +150,6 @@ fn with_attached<T>(
     f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<T> {
     conn.execute("ATTACH DATABASE ?1 AS src", [snapshot_db.to_string_lossy()])?;
-    // Rows go in table by table; the keys are checked once at the end.
     conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;")?;
     let out = f(conn);
     let out = match out {
@@ -198,20 +164,13 @@ fn with_attached<T>(
     out
 }
 
-// ---------------------------------------------------------- pdns / mail
-
-/// What the merge of one schema did.
 #[derive(Debug, Default)]
 pub struct SchemaMerge {
-    /// old id -> new id of each parent row taken.
     pub ids: BTreeMap<i64, i64>,
-    /// Names taken (zones / mail domains).
     pub taken: Vec<String>,
-    /// Names this server has already: the snapshot's rows for them are left.
     pub skipped: Vec<String>,
 }
 
-/// Columns of `schema.table`, in order.
 async fn mysql_columns(conn: &mut mysql_async::Conn, schema: &str, table: &str) -> AgentResult<Vec<String>> {
     Ok(conn
         .exec(
@@ -225,11 +184,6 @@ fn ident(s: &str) -> String {
     format!("`{}`", s.replace('`', "``"))
 }
 
-/// Copies the parent rows of `scratch` (loaded from the snapshot) into
-/// `live` with new ids, skipping names `live` has, then the child rows of
-/// each, pointed at the new ids: `domains` + `records`, `domainmetadata`,
-/// `cryptokeys`, `comments` for PowerDNS; `virtual_domains` + users and
-/// aliases for mail. One transaction.
 pub async fn merge_schema(
     pool: &mysql_async::Pool,
     scratch: &str,
@@ -309,11 +263,6 @@ pub async fn merge_schema(
     Ok(out)
 }
 
-// ----------------------------------------------------------- DNS moves
-
-/// An SPF record with `ip4:<old>` (or `ip4:<old>/32`) terms naming one of
-/// `old`, given `ip4:<new>` instead (once). None when nothing changes.
-/// `content` is PowerDNS's TXT content: the text in double quotes.
 pub fn spf_with_ip4(content: &str, old: &[String], new: &str) -> Option<String> {
     let inner = content.trim().trim_matches('"');
     if !inner.starts_with("v=spf1") {
@@ -338,8 +287,6 @@ pub fn spf_with_ip4(content: &str, old: &[String], new: &str) -> Option<String> 
     changed.then(|| format!("\"{}\"", out.join(" ")))
 }
 
-/// An SOA record with its serial moved past both the old serial and now
-/// (YYYYMMDDHH), so secondaries and caches take the changed zone.
 pub fn bump_soa(content: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
     let mut parts: Vec<String> = content.split_whitespace().map(str::to_string).collect();
     if parts.len() < 3 {
@@ -356,9 +303,6 @@ pub fn bump_soa(content: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Str
     Some(parts.join(" "))
 }
 
-/// Points the imported zones (`domain_ids`) at `new_v4`: A records holding
-/// one of `old_v4`, SPF `ip4:` terms, and a newer SOA serial. Returns how
-/// many records changed.
 pub async fn move_zones_ipv4(
     pool: &mysql_async::Pool,
     domain_ids: &[i64],
@@ -406,8 +350,6 @@ pub async fn move_zones_ipv4(
     Ok(changed)
 }
 
-/// Mail domains pinned to IPv6 on a server that has none here: back to the
-/// default, so their mail goes out at all.
 pub async fn unpin_ipv6_mail(pool: &mysql_async::Pool) -> AgentResult<u64> {
     let mut conn = pool.get_conn().await?;
     conn.query_drop("UPDATE mail.virtual_domains SET ip_preference = 'default', ip_forced = 0 WHERE ip_preference = 'ipv6'")
@@ -484,7 +426,6 @@ mod tests {
              INSERT INTO networks VALUES ('n1', 'net of old');",
         )
         .unwrap();
-        // The old server has a column this panel does not.
         src.execute_batch("ALTER TABLE apps ADD COLUMN future TEXT").unwrap();
         drop(src);
 
@@ -509,7 +450,6 @@ mod tests {
         assert_eq!(get("panel.theme").as_deref(), Some("dragon"));
         assert_eq!(get("ipv6.address").as_deref(), Some("2001:db8::b"), "this machine's address stays");
         assert_eq!(get("networks.node_name").as_deref(), Some("new"));
-        // Part A signs nobody out.
         let sessions: i64 = main.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
         assert_eq!(sessions, 1);
 

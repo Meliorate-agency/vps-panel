@@ -43,9 +43,6 @@ function resolveRoute(
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return { error: "upstream_port must be 1..65535" };
     }
-    // Mirrors the agent's build_route, in the same words: nginx listens on
-    // 80 and 443, so such a site would proxy to itself. Refused here so that
-    // Replace stops before its delete instead of failing in the create after.
     if (port === 80 || port === 443) {
       return {
         error: `upstream_port ${port} is nginx itself, so the site would proxy to itself; use the port the app listens on`,
@@ -58,8 +55,6 @@ function resolveRoute(
     if (!FOLDER_RE.test(folder) || folder.split("/").includes("..") || folder.length > 256) {
       return { error: "invalid folder_path" };
     }
-    // Mirrors the agent's is_safe_folder_path: the folder is chowned to
-    // www-data, so only a folder of its own under /var/www or /srv/drive.
     if (!/^\/(var\/www|srv\/drive)\/[^/]/.test(folder) || folder.startsWith("/var/www/vps-panel-acme")) {
       return { error: "a site folder must be inside /var/www/ or /srv/drive/" };
     }
@@ -80,7 +75,6 @@ type ParsedForm =
       issueSsl: boolean;
       createDnsZone: boolean;
       configureMail: boolean;
-      /** IPv6 for a new zone; undefined = the server default. */
       ipv6: boolean | undefined;
     }
   | { ok: false; result: ActionResult };
@@ -92,8 +86,6 @@ function parseAndValidate(fd: FormData): ParsedForm {
   let forceWwwRedirect = fd.get("force_www_redirect") === "on";
   const createDnsZone = fd.get("create_dns_zone") === "on";
   let configureMail = fd.get("configure_mail") === "on";
-  // Sent only when the form offered the choice (a new zone, an agent that
-  // has IPv6 settings); otherwise the agent applies its default.
   const rawIpv6 = fd.get("ipv6");
   const ipv6 = rawIpv6 === "on" ? true : rawIpv6 === "off" ? false : undefined;
 
@@ -126,7 +118,6 @@ function parseAndValidate(fd: FormData): ParsedForm {
   };
 }
 
-/** Name of the panel app bound to this routing slot, if any. */
 function boundAppFor(domain: string): string | null {
   const row = db()
     .prepare(`SELECT name FROM apps WHERE subdomain = ?`)
@@ -181,14 +172,7 @@ async function doCreate(
         issueSsl ? 1 : 0,
       );
 
-    // No UFW rule for a port-mode site's upstream: nginx reaches it on
-    // 127.0.0.1, which UFW does not filter. Opening the port (as this used
-    // to) only made the app reachable on <ip>:<port>, past nginx and HTTPS.
-
     if (issueSsl && resp.task_id) {
-      // Fire-and-forget: poll the agent's task until it settles so the
-      // /domains row flips out of "issuing..." to either a real cert badge
-      // or a Retry button with the actual failure reason.
       pollSslTaskAndReconcile(domain, resp.task_id, actorId);
     }
 
@@ -218,10 +202,6 @@ async function doCreate(
       result: "error",
       message: msg,
     });
-    // Replace / Adopt are offered only when the vhost is already on the
-    // server. The agent refuses with 409 for other reasons too (www.<d> next
-    // to <d> with Force www, say): those must show the agent's reason, and
-    // Replace would only run into the same refusal.
     if (
       e instanceof AgentError &&
       e.status === 409 &&
@@ -233,7 +213,6 @@ async function doCreate(
   }
 }
 
-/** Like ensureDnsZone: never throws, returns a sentence when mail setup failed. */
 async function ensureMailDomain(
   actorId: number,
   domain: string,
@@ -274,8 +253,6 @@ export async function createSiteAction(
   if (!parsed.ok) return parsed.result;
   const { domain, route, forceWwwRedirect, issueSsl, createDnsZone, configureMail, ipv6 } = parsed;
 
-  // The panel's own hostname is served by the panel. A site with that name
-  // would be loaded first by nginx and hide the panel.
   if (domain === config.panelHost.toLowerCase()) {
     return {
       ok: false,
@@ -286,8 +263,6 @@ export async function createSiteAction(
   const collision = checkAppSubdomainCollision(domain);
   if (collision) return collision;
 
-  // Before the DNS zone and the mail domain are set up: a refused request
-  // must not have created them on the way.
   if (
     route.mode !== "dns_only" &&
     db().prepare(`SELECT 1 FROM sites WHERE domain = ?`).get(domain)
@@ -301,11 +276,6 @@ export async function createSiteAction(
     if (w) warnings.push(w);
   }
 
-  // Mail BEFORE the site. The site's SSL task builds its SAN list from the
-  // agent's view of mail tenants, so the tenant row has to exist by then for
-  // the cert to carry mail.<domain>. When the site issues SSL itself the
-  // agent is told not to order a separate mail cert (the site cert covers
-  // it); a DNS-only or no-SSL site gets a standalone mail.<domain> cert.
   if (configureMail) {
     const siteWillIssueSsl = route.mode !== "dns_only" && issueSsl;
     const w = await ensureMailDomain(s.userId, domain, { issueSsl: !siteWillIssueSsl });
@@ -331,27 +301,16 @@ export async function createSiteAction(
   return siteResult;
 }
 
-/** What GET /sites/<d>/status reports about the www name besides the cert.
- *  An agent from before the www clash refusals leaves both out, and such an
- *  agent does not refuse the create either. */
 type SiteWwwFacts = {
-  /** The vhost file, other than the ones the delete removes, that serves www.<d>. */
   www_served_by?: string | null;
-  /** For www.<d>: <d>, when its vhost answers www.<d> through Force www. */
   force_www_parent?: string | null;
 };
 
-/**
- * The reason the agent would refuse to create `domain` again after Replace
- * has deleted it, or null. Asked with a status read, which changes nothing.
- */
 async function wwwClashBeforeReplace(domain: string, forceWww: boolean): Promise<string | null> {
   let facts: SiteStatus & SiteWwwFacts;
   try {
     facts = (await agent.sites.status(domain)) as SiteStatus & SiteWwwFacts;
   } catch (e: unknown) {
-    // Without the answer the replace could end with the site deleted and
-    // not created again, so it does not start.
     const msg = e instanceof Error ? e.message : String(e);
     return `could not check ${domain} on the server before replacing it, so nothing was changed: ${msg}`;
   }
@@ -387,9 +346,6 @@ export async function replaceSiteAction(
   const collision = checkAppSubdomainCollision(domain);
   if (collision) return collision;
 
-  // The agent's create refuses a www clash, but only after the delete below
-  // has run, so the operator would be left with no site at all. The same
-  // conditions are asked first, and nothing is deleted while one holds.
   const clash = await wwwClashBeforeReplace(domain, forceWwwRedirect);
   if (clash) {
     writeAudit({
@@ -402,10 +358,6 @@ export async function replaceSiteAction(
     return { ok: false, error: clash };
   }
 
-  // The agent's site delete also removes the name's A/AAAA records from a
-  // panel-managed parent zone, and its create only writes them again while
-  // ordering a certificate. Remembered here so a replace with SSL off, or
-  // with a certificate that is kept, does not leave the site without DNS.
   const dnsBefore = await subdomainAddressRecords(domain);
 
   try {
@@ -422,7 +374,6 @@ export async function replaceSiteAction(
     return { ok: false, error: `could not clear agent state: ${msg}` };
   }
 
-  // If a stale panel row exists, clear it so the INSERT in doCreate doesn't collide.
   db().prepare(`DELETE FROM sites WHERE domain = ?`).run(domain);
 
   const created = await doCreate(
@@ -433,7 +384,6 @@ export async function replaceSiteAction(
     issueSsl,
     "sites.replace",
   );
-  // With an SSL order running, its DNS check writes the records itself.
   if (created.ok && !created.taskId && dnsBefore) {
     const w = await restoreSubdomainRecords(s.userId, domain, dnsBefore);
     if (w) return { ...created, warnings: [w] };
@@ -461,9 +411,6 @@ export async function adoptSiteAction(
   const collision = checkAppSubdomainCollision(domain);
   if (collision) return collision;
 
-  // Adopt only registers an existing vhost; it starts no issuance. Marking
-  // SSL requested without a cert left the row on "issuing..." forever, so the
-  // flag follows the cert that is really there (Install SSL covers the rest).
   const certNow = await agent.sites.status(domain).catch(() => null);
   const hasCert = !!certNow?.cert_exists && (certNow.days_remaining ?? -1) >= 0;
   const sslRequested = issueSsl && hasCert;
@@ -525,10 +472,6 @@ export async function siteFormDispatchAction(
   return createSiteAction(prev, fd);
 }
 
-// The actions below that a button runs directly (Delete, Remove, Renew,
-// Retry, Install SSL) return a failure as `{ ok: false, error }`. Thrown, the
-// message is replaced by Next in a production build and the operator gets the
-// page's error screen instead of the agent's reason.
 export async function removeAgentOnlySiteAction(domain: string): Promise<ActionResult> {
   const s = await requireAdmin();
   try {
@@ -556,8 +499,6 @@ export async function removeAgentOnlySiteAction(domain: string): Promise<ActionR
 
 export async function deleteSiteAction(domain: string): Promise<ActionResult> {
   const s = await requireAdmin();
-  // Removing a bound slot would leave the app's unit listening for a vhost
-  // that no longer exists. Unassign it on the app page first.
   const boundApp = boundAppFor(domain);
   if (boundApp) {
     redirect(
@@ -580,8 +521,6 @@ export async function deleteSiteAction(domain: string): Promise<ActionResult> {
     return { ok: false, error: msg };
   }
   db().prepare(`DELETE FROM sites WHERE domain = ?`).run(domain);
-  // The agent already dropped the vhost + its redirects include; mirror that
-  // in panel.db so /redirects does not show rules nothing serves.
   db().prepare(`DELETE FROM redirects WHERE domain = ?`).run(domain);
   writeAudit({
     actorId: s.userId,
@@ -618,8 +557,6 @@ export async function updateSiteRouteAction(
     .get(domain) as { upstream_port: number | null } | undefined;
   if (!row) return { ok: false, error: "site not found" };
 
-  // The bound app's unit carries this port; changing it here would desync
-  // the two. Moving the app (its Domain form) is the supported path.
   const boundApp = boundAppFor(domain);
   if (
     boundApp &&
@@ -667,8 +604,6 @@ export async function updateSiteRouteAction(
       issueSsl ? 1 : 0,
       domain,
     );
-  // The agent started an SSL task: follow it like create does, so the row
-  // flips to valid or to "failed + Retry" instead of "issuing..." forever.
   if (sslTaskId) {
     conn.prepare(`UPDATE sites SET last_ssl_error = NULL WHERE domain = ?`).run(domain);
     pollSslTaskAndReconcile(domain, sslTaskId, s.userId);
@@ -720,11 +655,6 @@ export async function renewSslAction(domain: string): Promise<ActionResult> {
   return { ok: true };
 }
 
-/**
- * Renew for the Domains list: same agent call as renewSslAction but hands the
- * task id back so <SslTaskButton> can follow the order and refresh the row
- * when the new cert lands, instead of the operator reloading blind.
- */
 export async function renewSslTaskAction(domain: string): Promise<SslTaskResult> {
   const s = await requireAdmin();
   try {
@@ -809,16 +739,9 @@ export async function retrySslAction(domain: string): Promise<ActionResult> {
   }
   revalidatePath("/domains");
   revalidatePath(`/domains/${encodeURIComponent(domain)}`);
-  // A refused retry is on the row already (last_ssl_error, "failed" badge).
   return { ok: true };
 }
 
-// One-click "Install SSL" for a DNS-only row (apex zone or A-record-in-managed-
-// parent subdomain). Creates a default static-folder site at /var/www/<domain>
-// with issue_ssl=true; the agent spawns the SSL task and pollSslTaskAndReconcile
-// flips ssl_issued_at / last_ssl_error once it settles. force_www_redirect is
-// false on purpose so an apex install doesn't pre-claim the www. sibling — if
-// the operator wants www in the SAN list they use the full Add domain form.
 export async function installSslAction(domain: string): Promise<ActionResult> {
   const s = await requireAdmin();
   if (!FQDN_RE.test(domain)) return { ok: false, error: "invalid domain" };

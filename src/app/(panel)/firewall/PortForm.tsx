@@ -14,11 +14,7 @@ export default function PortForm({
   const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
   const [port, setPort] = useState("");
   const [proto, setProto] = useState("tcp");
-  // The refusal the operator cancelled, or edited the port after: its
-  // confirmation no longer applies.
   const [dismissed, setDismissed] = useState<Result | null>(null);
-  // The agent refused to block a port the server needs (409). Only the
-  // "Block it anyway" button below sends force, for the port it refused.
   const refusal =
     state?.ok === false && state.needsForce === true && state !== dismissed ? state : null;
   const asking = refusal !== null;
@@ -30,8 +26,6 @@ export default function PortForm({
       ref={formRef}
       action={formAction}
       onKeyDown={(e) => {
-        // Enter in a field submits with the form's first submit button,
-        // which is "Block it anyway" while it is shown.
         if (refusal && e.key === "Enter" && e.target instanceof HTMLInputElement) {
           e.preventDefault();
         }
