@@ -296,7 +296,7 @@ The active PostgreSQL major version under `/etc/postgresql/`. The Debian/Ubuntu 
 
 ### `postgres_is_ready`
 
-True once the local cluster accepts connections: polls `pg_isready -q` (exit 0 means accepting) up to 10 times, 500 ms apart (about 5 seconds). Used to verify that a restart actually brought the cluster up, because the Ubuntu `postgresql.service` umbrella unit returns success from `systemctl restart` even when the real `postgresql@<ver>-main` unit failed to start (for example an unreadable `pg_hba.conf`).
+True once the local cluster accepts connections: polls `pg_isready -q` (exit 0 means accepting) for a few seconds: up to 10 attempts with a 500 ms wait between them (9 waits, about 4.5 seconds at most). Used to verify that a restart actually brought the cluster up, because the Ubuntu `postgresql.service` umbrella unit returns success from `systemctl restart` even when the real `postgresql@<ver>-main` unit failed to start (for example an unreadable `pg_hba.conf`).
 
 ### `upsert_listen_addresses`
 

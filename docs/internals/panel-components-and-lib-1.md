@@ -665,7 +665,7 @@ Adds `users.totp_last_step` (default 0): the last accepted TOTP time step, so a 
 ### `migrateAppsSchema`
 
 - `repo_url`: existing installs predate the GitHub-pull flow; the column lets the `/apps` page fetch upstream status per app.
-- `folder_id`: the `/apps` folder-grouping feature. Nullable: apps without a folder render under "Ungrouped". There is no FK `ON DELETE` because SQLite `ALTER TABLE` cannot add a foreign-key constraint retroactively; the cleanup is handled in `deleteAppFolderAction` (it sets `folder_id` back to NULL before dropping the folder row).
+- `folder_id`: the `/apps` folder-grouping feature. Nullable: apps without a folder render under "Ungrouped". There is no foreign key (and so no `ON DELETE` cascade or set-null) because SQLite `ALTER TABLE` cannot add a foreign-key constraint retroactively; the cleanup is handled in `deleteAppFolderAction` (it sets `folder_id` back to NULL before dropping the folder row).
 
 ### `migrateSitesSchema`
 

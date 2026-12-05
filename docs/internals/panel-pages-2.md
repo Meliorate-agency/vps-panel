@@ -326,7 +326,7 @@ Why webmail cannot open yet: `"install"` (Roundcube is not installed) or `"domai
 
 - The mobile-only kebab and centered action modal for one mailbox row. Desktop already has all the per-row controls spread across cells (Copy config, Open mailbox, Edit, Delete). On phones those collapse into a single 3-dot button rendered here, which opens a centered modal with the same four actions plus a Close button. Edit and Delete swap the modal body to their own sub-views so the whole flow stays inside one dialog.
 - Visibility is owned by CSS: the wrapper `.mobileKebab` is `display: none` above 768px, so this component is invisible on desktop.
-- The edit form state is driven by `useFormActionState` so the form posts naturally; `editPassword` is controlled so "Generate" can fill it in.
+- The edit form state is driven by React's `useActionState` (through the `useFormActionState` wrapper in `lib/useFormActionState.ts`) so the form posts naturally; `editPassword` is controlled so "Generate" can fill it in.
 - Delete uses a typed confirm: the user must type the email (`deleteTyped === email`).
 - After a successful edit: a quota-only change closes the modal and refreshes the row. A password change keeps the dialog open so the operator can copy the generated password from the notice; closing happens on their explicit click. The password field itself is cleared.
 - `onDeleteConfirm`: a refusal stays in the dialog (shown as `deleteError`) instead of closing it as if done.

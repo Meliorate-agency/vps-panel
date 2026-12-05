@@ -249,7 +249,7 @@ Exchanges the refresh cookie for a new access/refresh pair.
 
 Streams a file out of the agent to the browser. A plain server action cannot do this: action results are serialised, so a 2 GB video would have to be materialised in memory first. This route proxies the agent's response body straight through instead.
 
-- All the path safety lives in the agent (`files::download`): it canonicalises the leaf as well as the parent so a symlink cannot read out of the root, and refuses protected paths. This route only checks the session (and rejects a pre-TOTP session) and relays.
+- All the path safety lives in the agent (`files::download`): it canonicalises the leaf as well as the parent so a symlink cannot read out of the root, and refuses protected paths. This route only checks the session (it rejects an unauthenticated or pre-TOTP session with 401 and a non-admin with 403) and relays.
 - An agent status of 400 or more: error bodies are small JSON, so they are buffered and relayed, so the message reaches the UI instead of an opaque status code.
 
 ## `src/app/api/files/upload/route.ts`
@@ -342,7 +342,7 @@ Converts the registry's tools to the MCP `tools/list` shape: drops the implement
 
 - `readSignedRequest(req, 600)`: every member pings every 10 s, which is 6 a minute per network it shares; the per-minute limit is `600`.
 - Unknown network: this is a network this server owned and deleted, and a member that was offline at the time keeps pinging. It gets 404 with the last member list (`dissolvedNotice`), which says dissolved and carries this server's signature, and drops the network.
-- Sender not a member: a server the owner removed keeps pinging until it hears. When this server is the owner it answers 403 with a signed notice naming the sender's key (`removalNotice`, not the member list), and the sender drops the network.
+- Sender not a member: a server the owner removed keeps pinging until it hears. When this server is the owner it answers 403 with a signed notice naming the sender's key (`removalNotice`, not the member list), and the sender drops the network. A server that is not the owner answers a plain 403 "not a member of this network".
 
 ## `src/app/api/peer/identity/route.ts`
 
@@ -441,7 +441,7 @@ The global stylesheet: the palette tokens on `:root`, base element styles, one g
 - `--accent-fg`: legible foreground for text sitting ON an accent fill. White for the dark accents, near-black for pale ones; chosen per accent in `theme.ts`.
 - `--scrim`: the backdrop behind modals and portaled popovers.
 - `--wash-1` (`0.22`) / `--wash-2` (`0.14`): the strength of the two ambient washes on `<body>`. They have their own tokens because the wash is the biggest single source of ambient chroma in the panel (saturated colour spread across the whole viewport), so turning it down is most of what the theme's "glow" dial does.
-- The tokens after the "not themed" divider (`--danger`, `--danger-bg`, `--danger-border`, `--warn`, `--ok`, then `--radius`, `--mono`, `--sans`) are NOT themed: danger / warn / ok carry meaning, not identity, and must stay red / amber / green whatever the operator picks.
+- The tokens in the group after `--wash-2` (separated by a blank line; the source used to head it with a "not themed" divider): `--danger`, `--danger-bg`, `--danger-border`, `--warn`, `--ok`, then `--radius`, `--mono`, `--sans`. They are NOT themed: danger / warn / ok carry meaning, not identity, and must stay red / amber / green whatever the operator picks.
 
 ### `@keyframes vps-gsb-fadein`
 
@@ -518,7 +518,7 @@ Reusable styled "delete with confirmation" button. It renders a danger button th
 ### `ConfirmDialog`
 
 - `onCancelRef`: the latest `onCancel` is kept in a ref so the key/scroll-lock effect does not list it as a dependency. Callers pass an inline arrow (a new reference every render), and re-running that effect on every render also re-ran the focus call, which stole focus from inputs in the dialog on each keystroke.
-- Focus effect: focuses the confirm button when the dialog OPENS (deps `[open, hideActions]`), not on every render.
+- Focus effect: focuses the confirm button when the dialog OPENS (deps `[open, hideActions]`; skipped when `hideActions` hides that button), not on every render.
 - Key effect: ESC to dismiss (unless `pending` or `lockDismiss`) plus a body scroll lock (`document.body.style.overflow = "hidden"`, restored on close) while open. It depends only on values that genuinely change the behaviour (`open`, `pending`, `lockDismiss`); `onCancel` is read through its ref.
 - `canPortal`: the dialog is rendered into `<body>` with a portal. Cards, table wrappers and the quick-install cards blur their background (`backdrop-filter`), which makes them the containing block of a fixed-position descendant: a dialog opened from a table row or a card was sized and clipped to that card instead of the viewport. `canPortal` (a `useSyncExternalStore` with a no-op subscribe) is false on the server and while hydrating, so the markup still matches.
 - The close button in the top-right is a safety net. On mobile (especially iOS Safari) the dialog can fill the visible viewport when the address bar is expanded, leaving no backdrop area to tap for dismissal; this button is always reachable inside the dialog itself. `lockDismiss` honours the same gate the backdrop click does (the button is not rendered).
@@ -589,7 +589,7 @@ UX detail: editing the Public URL field auto-derives Host and Protocol, so the o
 - Load effect: loads once per open (deps `[open]` only, with an `eslint-disable-next-line react-hooks/exhaustive-deps`). The `getAction` prop gets a new identity whenever the page refreshes (another action, a finished task, the n8n auto-check toggle), and depending on it reloaded the settings and wiped what the operator had typed.
 - Initial public URL: prefers the explicit `WEBHOOK_URL`, because that is what n8n actually hands to webhook URLs; falls back to deriving it from host plus protocol.
 - `derived`: host and protocol derived from the public URL the operator typed or pasted, surfaced so the operator sees exactly what is about to land in the `docker run`. The `URL` constructor handles `https://x.example.com/foo` vs `https://x.example.com` vs `x.example.com` (with a fallback).
-- `normalizedUrl` always ends with a trailing slash (`${proto}://${host}${u.pathname || "/"}`, then a slash added when missing). n8n's webhook generator appends `webhook/<id>` without a leading slash (the original comment wrote it as `"/webhook/<id>"` but meant no leading slash), so a missing trailing slash would end up as `https://hostwebhook/<id>`.
+- `normalizedUrl` always ends with a trailing slash (`${proto}://${host}${u.pathname || "/"}`, then a slash added when missing). n8n's webhook generator appends the webhook path (`webhook/<id>`) to this URL without a slash of its own, so a missing trailing slash here would end up as `https://hostwebhook/<id>`.
 
 ## `src/components/QuickInstallStrip/N8nUpdateButton.tsx`
 
@@ -646,7 +646,7 @@ The quick-install strip: one card per recipe with Install, bind (LOCAL/PUBLIC), 
 - n8n card body: the per-app update-check state (currently n8n only) is shown so the operator can tell at a glance why the Update pill is or is not appearing; it is flipped from the settings cog.
 - Tailscale card body: shows this server's tailnet address where other cards show their port, and the connection state.
 - The "Route" link (LOCAL bind, `showRouteButton`): a LOCAL bind means the container only listens on 127.0.0.1, so the only way to reach it from the outside is an nginx vhost on this host that proxies a subdomain to `127.0.0.1:<port>`. The link deep-links to `/domains?port=<port>`, which pre-fills the Add domain form with Mode = "Reverse proxy to port" and the upstream port already set; the operator just types the subdomain and submits. It solves the "I bound to LOCAL and now nothing works" confusion the previous UI baked in.
-- MariaDB / PostgreSQL rows (`DbBindForm`): systemd-managed DB engines (not docker), with the same LOCAL/PUBLIC dropdown as the web UIs but a harder confirmation flow. A database has no built-in login wall, so flipping to PUBLIC instantly exposes the engine to the internet (UFW is opened server-side); one misclick is a bad day. Hence the confirmation gate and reverting the select if the operator backs out. (The original comment called it a `window.confirm` gate; since then `BindForm` uses the styled `ConfirmDialog`.)
+- MariaDB / PostgreSQL rows (`DbBindForm`): systemd-managed DB engines (not docker), with the same LOCAL/PUBLIC dropdown as the web UIs but a harder confirmation flow. A database has no built-in login wall, so flipping to PUBLIC instantly exposes the engine to the internet (UFW is opened server-side); one misclick is a bad day. Hence the confirmation gate and reverting the select if the operator backs out. The gate is `BindForm`'s styled `ConfirmDialog` (danger tone, with the engine-specific checklist as its body), not a native `window.confirm`.
 
 ### `BindForm`
 
@@ -760,9 +760,9 @@ House rules for anything added here:
 - `cron`: a clock face on an open arc with an arrowhead: time, but recurring.
 - `services`: a cog. The only gear in the set; Settings uses sliders precisely so this one stays unambiguous. The teeth are radial stubs off a ring rather than a toothed outline, because a true toothed profile turns to mush at 16px.
 - `drive`: a drive enclosure: a platter seam across the middle, two activity LEDs on the lower band. Resist adding a long slot line under the seam: a rounded rect with one full-width rule and one short one below it reads as a bank card.
-- `redirects`: a bent arrow: a request comes in along the top and is sent on somewhere else. It is the only arrow in the set, so it cannot be confused with the globe above it.
+- `redirects`: a bent arrow: a request comes in along the top and is sent on somewhere else. It is the only arrow in the set, so it cannot be confused with the globe above it (the `domains` glyph).
 - `networks`: two servers with a pulse running between them: they check on each other. The only zigzag in the set; MCP's hub has no line between peers.
-- `backups`: an archive crate, kept deliberately flat so it never reads as the database drum sitting two rows above it.
+- `backups`: an archive crate, kept deliberately flat so it never reads as the database drum (the `databases` glyph) sitting two rows above it.
 - `serverSnapshots`: a two-unit server with an arrow leaving it: the whole server, moved.
 - `logs`: a frameless log stream: timestamp stubs paired with ragged output. A page outline here would collide with Audit, which is a page plus a magnifier.
 - `audit`: the record, plus a lens over it. The lens tucks over the page's corner rather than crossing its body, because overlapping outlines go to mush at 16px.

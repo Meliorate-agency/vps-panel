@@ -48,7 +48,7 @@ The two-factor page (verify a code, or enroll).
 
 ### `ConnectionInfo`
 
-Top card on `/ai-agent`. Shows whether MCP is enabled, the endpoint URL, the bearer token it is given (in practice the `<YOUR_MCP_TOKEN>` placeholder, see `token` below), and one-click copy buttons for the raw URL and a ready-to-paste Claude Desktop config snippet.
+Top card on `/ai-agent`. Shows whether MCP is enabled, the endpoint URL, the bearer token it is given (designed to show the active token when it is DB-managed; in practice the `<YOUR_MCP_TOKEN>` placeholder, see `token` below), and one-click copy buttons for the raw URL and a ready-to-paste Claude Desktop config snippet.
 
 ### `Props`
 
@@ -839,7 +839,7 @@ The agent re-normalises whatever the operator types on submit, so the worst case
 - `height` uses `scrollHeight` (plus 2 for the border): the full height even while the popover is capped.
 - Close handling: outside click and ESC close it. Desktop additionally closes on any page scroll, because the anchored popover cannot reliably track its trigger through the `backdrop-filter` container; a scroll inside a capped popover is ignored, as that is not the page. Mobile is a modal, so body scroll is locked instead.
 - Mobile body scroll lock (`document.body.style.overflow = "hidden"`, restored on close), so the operator cannot accidentally scroll the records list behind the backdrop.
-- The popover closes as soon as a save succeeds: the page revalidation triggered by `updateRecordAction` refreshes the row in place, so leaving the panel open with stale `defaultValue`s is just visual noise.
+- The popover closes as soon as a save succeeds: the page revalidation triggered by `updateRecordAction` refreshes the row in place, so leaving the panel open with stale defaultValues (the inputs' `defaultValue` props still holding the pre-save record) is just visual noise.
 - `onSubmit`: submitted by hand. Through `<form action>`, React reset the fields to the record's current values after a refused save, so the edit was lost and the error sat under values that were not the ones refused.
 - Type `<select>`: disabled for SOA (`isSoa`), so no type is submitted and an SOA can never be retyped. The record's own type is always an option: a type missing from the list made the browser pick the first option and saved the record as an A.
 

@@ -689,7 +689,7 @@ Applies edited Roundcube settings: tears down and recreates the container with t
 
 ### `getN8nSettingsAction`
 
-Reads the current n8n container environment (host, protocol, webhook URL) and the domain suggestions the agent extracted from `/domains`. Wrapped as a result so the client can render "n8n not installed yet" gracefully.
+Reads the current n8n container environment (`host`, `protocol`, `webhook_url`) and the domain suggestions the agent extracted from `/domains`. Wrapped as a result so the client can render "n8n not installed yet" gracefully.
 
 ### `updateN8nSettingsAction`
 

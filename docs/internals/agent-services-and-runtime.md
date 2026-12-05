@@ -400,7 +400,7 @@ A task in memory: state, `BoundedLog`, broadcast sender, and:
 
 The lines of one task's log, within the limits above. Fields: `head` and `head_bytes`; `head_full`, set once the head is full (then every later line goes to the tail, even a short one); `tail` and `tail_bytes`; `omitted`, lines dropped between the head and the tail; `pushed`, lines ever pushed.
 
-- `push`: into the head while under both head limits, else into the tail, dropping from the tail's front while it exceeds the line limit or the byte limit (keeping at least one line), counting each drop in `omitted`.
+- `push`: into the head while under both head limits, else into the tail (the first line that does not fit sets `head_full`), dropping from the tail's front while it exceeds the line limit, or the byte limit as long as more than one line is left (a single over-size line is kept), counting each drop in `omitted`.
 - `lines`: the log as it is stored and replayed: the head, then (when some are missing) the line `[... N lines left out here: a long log keeps its beginning and its end ...]`, then the tail.
 - `blob`: `lines` joined by `\n`.
 - `last(n)`: the last `n` real lines (head and tail, without the marker), for failure notifications.
@@ -456,7 +456,7 @@ Deletes finished tasks (status not `pending`/`running`) started more than `TASK_
 
 Reconciles rows left `pending`/`running` by a previous agent process: the in-memory `TaskHandle` that tracked them is gone, so they would otherwise stay "running" forever in the panel UI. What the code does now: every such row whose kind is NOT `system:self-update%` is marked `failed` with `finished_at` now and `\n[interrupted by agent restart]` appended to its log; the agent died or was force-restarted mid-task, its outcome cannot be known, so the conservative answer is picked. Self-updates are left alone: `update.sh` restarts the agent on purpose and keeps running, so they are settled from its exit code by `system::finalize_self_update`, not assumed to succeed. Idempotent: re-running on a clean DB is a no-op.
 
-Stale history in the old doc comment (no longer true of the code, kept so the reasoning is not lost): self-update tasks used to be marked `succeeded` here, on the argument that bouncing the agent is the point of the self-update flow, so reaching the next boot was the success condition (a failed build would have called `task.finish(false)` and never issued the restart), with the accepted false positive of a hard OOM kill mid-build being marked succeeded. The comment in `main.rs::serve` above the call still described that old behaviour.
+Stale history in the old doc comment (no longer true of the code, kept so the reasoning is not lost): self-update tasks used to be marked `succeeded` here, on the argument that bouncing the agent is the point of the self-update flow, so reaching the next boot was the success condition (a failed build would have called `task.finish(false)` and never issued the restart), with the accepted false positive of a hard OOM kill mid-build being marked succeeded (acceptable, because the operator re-runs it). The comment in `main.rs::serve` above the call still described that old behaviour.
 
 ### `TaskHandle::start`
 
@@ -558,7 +558,7 @@ My Networks: the `/api/peer/` location every server block that proxies to the pa
 
 ### `SNAPSHOT_PULL_LOCATION`
 
-Server snapshots: another server pulls a snapshot with a one-time link (`/api/snapshot-pull/<id>`), from any address, past Settings > Panel access; the panel checks the link's secret. Only that exact path passes (`^/api/snapshot-pull/[A-Za-z0-9_-]{22}$`), and only GET (and HEAD, which nginx's `limit_except GET` allows) and DELETE. The file is many gigabytes, so nothing is buffered (`proxy_buffering off`) and timeouts are long (`proxy_read_timeout 600s`, `proxy_send_timeout 3600s`); `client_max_body_size 1k`. Copies: `scripts/nginx/panel.conf.template` and the `update.sh` backfill.
+Server snapshots: another server pulls a snapshot with a one-time link (`/api/snapshot-pull/<id>`), from any address, past Settings > Panel access; the panel checks the link's secret. The block (its own nginx `#` comments are part of the string) has `allow all`; only that exact link path passes (`$request_uri` must match `^/api/snapshot-pull/[A-Za-z0-9_-]{22}$`, else 404), and only GET (and HEAD, which nginx's `limit_except GET` allows) and DELETE. The file is many gigabytes, so nothing is buffered (`proxy_buffering off`) and timeouts are long (`proxy_read_timeout 600s`, `proxy_send_timeout 3600s`); `client_max_body_size 1k`. Copies: `scripts/nginx/panel.conf.template` and the `update.sh` backfill.
 
 ### `panel_public_locations`
 
@@ -711,7 +711,7 @@ Sends `msg` to every channel subscribed to its event, in the background: the cal
 
 ### `ensure_schema` (`notify_state`)
 
-The table behind "once per occurrence": `key` PK, `since`, `seen` (consecutive scans seen), `reported`, `value`. `reported`: 0 seen but not yet reported (waiting for another look), 1 reported, 2 already so when the agent first looked (never reported, so its end is not either). `value` holds a scan's position (the OOM watch). Key families: `problem:<key>`, `task:<kind>`, `baseline:<family>`, `unit.failed:`, `svc.down:`, `disk:`, `mail.queue`, `oom.*`.
+The table behind "once per occurrence": `key` PK, `since`, `seen` (consecutive scans seen), `reported`, `value`. `reported`: 0 seen but not yet reported (waiting for a second look), 1 reported, 2 already so when the agent first looked (never reported, so its end is not either). `value` holds a scan's position (the OOM watch). Key families: `problem:<key>`, `task:<kind>`, `baseline:<family>`, `unit.failed:`, `svc.down:`, `disk:`, `mail.queue`, `oom.*`.
 
 ### `parse_time`, `mark_once`, `unmark`
 

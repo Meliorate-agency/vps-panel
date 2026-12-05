@@ -51,7 +51,7 @@ Header from metadata: mode `& 0o7777`, numeric uid/gid, mtime, size 0, plus the 
 - The file is opened with `O_NOFOLLOW | O_NONBLOCK`: a file swapped for a link after the listing is not followed to wherever it points. A file gone since the listing (`NotFound`) is silently skipped; any other open error is skipped and noted.
 - The header is built from the open file's metadata, not the listing's: that is the size the copy below delivers, whatever happens to the file meanwhile. The listed metadata is deliberately unused. If the open handle is not a regular file it is skipped.
 - When SQLite staging is on and the file starts with the SQLite magic (`is_sqlite`), it tries `sqlite_copy`; on success the copy is appended in the file's place (`append_file_copy`), the copy is removed, and on a successful append the `-wal`, `-shm` and `-journal` siblings are added to `sqlite_siblings` so they are not copied.
-- Otherwise the content is streamed through `ExactReader` with exactly the opened size. If the reader came up short or hit a read error, `changed` is bumped and the note says `<path>: read error: <e>; the copy is padded to its size` or `<path>: it shrank while being copied; the copy is padded to its size`. If the file's size or mtime (seconds and nanoseconds, via `symlink_metadata`) changed after the copy, `changed` is bumped with `<path> changed while being copied`.
+- Otherwise the content is streamed through `ExactReader` with exactly the opened size. If the reader came up short or hit a read error, `changed` is bumped and the note says `<path>: read error: <e>; the copy is padded to its size` or `<path>: it shrank while being copied; the copy is padded to its size`. Otherwise (the reader delivered the whole file), if the file's size or mtime (seconds and nanoseconds, via `symlink_metadata`) changed after the copy, `changed` is bumped with `<path> changed while being copied`. A copied file adds its size to `bytes` and one to `files`; `progress` is called after each regular file.
 
 ### `SnapshotWriter::sqlite_copy`
 
@@ -115,7 +115,7 @@ MariaDB, then PostgreSQL, then panel.db.
 
 ### `if_not_exists`
 
-`CREATE USER` -> `CREATE USER IF NOT EXISTS`, so loading the accounts twice (a resumed import) does not stop at the first one. A statement already saying `IF NOT EXISTS`, or not a `CREATE USER`, is returned trimmed and unchanged. Used by the import too (`pub(crate)`).
+`CREATE USER` -> `CREATE USER IF NOT EXISTS`, so loading the accounts twice (a resumed import) does not stop at the first one. The prefix check is case-insensitive; a statement already saying `IF NOT EXISTS`, or not a `CREATE USER`, is returned unchanged apart from its leading whitespace being trimmed. Used by the import too (`pub(crate)`).
 
 ### `file_safe`
 
@@ -418,15 +418,15 @@ The snapshot file, made here (`SNAPSHOT_DIR`) or pulled (`INCOMING_DIR`). Only a
 
 ### `preflight`
 
-Reads the manifest (so a wrong passphrase fails here), looks for an unfinished journal, and runs `checks`. A journal with `discarding` set adds the `discard_stopped` block: "A Discard of this import could not put everything back and stopped: discard it again."
+Reads the manifest (so a wrong passphrase fails here), looks for an unfinished journal, and runs `checks`. A journal with `discarding` set adds the block check built by `discard_stopped` (id `discard`): "A Discard of this import could not put everything back and stopped: discard it again." `import::start` answers the same sentence as a conflict.
 
 ### `checks`
 
 - `format`: block when the snapshot's format is newer than `format::FORMAT`.
 - `version`: warn when the manifest names no commit; ok when this panel knows the commit (`pull::knows_commit`: same version or newer); block otherwise ("Update this panel first (the Update button), then import."), showing the first 12 characters of the commit.
 - `version-local`: warn when the old panel had local changes (`panel.dirty`): the import may not know all of them.
-- `arch`: warn when the architectures differ: apps with compiled parts need a redeploy.
-- `os`: warn when the OS versions differ.
+- `arch`: warn when the manifest names an architecture and it differs from this server's: apps with compiled parts need a redeploy.
+- `os`: warn when the manifest names an OS version and it differs from this server's.
 - `empty`: ok when resuming; otherwise block unless `occupied` finds nothing: the import replaces what a server hosts, so it only runs on a freshly installed panel.
 - `disk`: needs the sections' estimated bytes + 2 x the snapshot file size + 2 GiB free on `/var/lib`; block when less, warn when free space cannot be read.
 - `docker`: ok note that Docker is installed if needed and its containers and volumes are brought back.
@@ -611,17 +611,18 @@ After both schemas:
 This panel's own zone (the one its hostname is in: the occupancy check lets a fresh panel have it), when the snapshot has a zone of that name too. The merge skips a name that is here already, so the old server's records for the domain (its sites, MX, DKIM, SPF) used to be dropped and only a note said so. Now the zone as it is goes in the journal (`own_zone`, a `SavedZone` with records, metadata and DNSSEC keys; Discard makes it again) and out of PowerDNS (its `records`, `domainmetadata`, `cryptokeys`, `comments` rows and the `domains` row, in one transaction), so the merge takes the snapshot's; the records for this panel's hostname are put back after it (`keep_own_host_records`).
 
 - A zone saved by an earlier attempt is reused: only its removal may be left to do.
-- Nothing happens when the panel host is empty, no zone here contains it, or the scratch schema has no zone of that name.
+- Nothing happens when the panel host is empty, no zone here contains it (the panel host equals the zone or ends in `.<zone>`, lowercased), or the scratch schema has no zone of that name. When a saved zone is reused and no zone of its name is here any more, nothing happens either.
+- A newly saved zone goes into the journal (`own_zone`, journal saved) before anything is removed.
 - A zone of that name that is not the saved one (`is_servers_own_zone` is false) is the snapshot's copy, which an earlier attempt of this step took: it stays.
 - Returns the note `pdns: the snapshot's <zone> takes the place of this server's own; the records for <host> stay this server's`.
 
 ### `keep_own_host`
 
-The panel hostname keeps this server's addresses in the snapshot's copy of its zone. Only once the pdns merge is in the journal (`merged_schemas` has `pdns`), and only once (`own_host_kept`): a call that finds it done (or the merge not yet recorded) does nothing; it also does nothing without a saved own zone. When the zone of that name is the snapshot's copy and its id is not yet in `zone_ids` (taken by an attempt that stopped before its ids were saved), it is recorded first. Then `keep_own_host_records`, `own_host_kept = true`, journal saved.
+The panel hostname keeps this server's addresses in the snapshot's copy of its zone. Only once the pdns merge is in the journal (`merged_schemas` has `pdns`), and only once (`own_host_kept`): a call that finds it done (or the merge not yet recorded) does nothing; it also does nothing without a saved own zone. It looks up the zone of the saved zone's name. Only when one exists and it is the snapshot's copy (`is_servers_own_zone` false): if its id is not yet in `zone_ids` (taken by an attempt that stopped before its ids were saved) it is recorded first (`record_zone`, journal saved), then `keep_own_host_records` puts the records into it. Either way `own_host_kept = true` and the journal is saved.
 
 ### `keep_own_host_records`
 
-Puts the A/AAAA records of this panel's hostname, as they were in its own zone, into the snapshot's copy of that zone (`zone_id`), in place of what the snapshot has for that name: for each of A and AAAA that the saved records have, the snapshot's rows of that name and type are deleted, then the saved rows inserted (`disabled` default 0, `auth` default 1). One transaction that removes what it adds: running it again (a resume after it failed) leaves the same records.
+Puts the A/AAAA records of this panel's hostname, as they were in its own zone, into the snapshot's copy of that zone (`zone_id`), in place of what the snapshot has for that name: for each of A and AAAA that the saved records have, the snapshot's rows of that name and type are deleted, then the saved rows inserted (`disabled` default 0, `auth` default 1). Nothing is done when the saved zone has no A or AAAA record for the host. One transaction that removes what it adds: running it again (a resume after it failed) leaves the same records.
 
 ### `own_host_records`
 
@@ -637,7 +638,7 @@ Records a zone the import took in the journal. A zone of that name there already
 
 ### `restore_zone`
 
-Puts a saved zone back as it was (Discard), with its records, metadata and DNSSEC keys (`published` default 1). A zone of that name that is not the saved one is the snapshot's copy, which the removal of the import's zones missed: it goes first. When a zone of that name exists and is the saved one, or the journal is from before ids were saved (`id` 0, it cannot tell), it is left. One transaction.
+Puts a saved zone back as it was (Discard), with its records (`disabled` default 0, `auth` default 1), metadata and DNSSEC keys (`published` default 1), under a new `domains` row of the saved name and kind. A zone of that name that is not the saved one is the snapshot's copy, which the removal of the import's zones missed: it goes first. When a zone of that name exists and is the saved one, or the journal is from before ids were saved (`id` 0, it cannot tell), it is left. One transaction.
 
 ### `created_accounts`
 
@@ -655,12 +656,12 @@ Each `*.dump` is restored with `runuser -u postgres -- pg_restore --create --exi
 
 ### `step_docker`
 
-- Only when Docker is here and the snapshot has volumes (`fs/var/lib/docker/volumes`). The panel's quick-install containers (`CONTAINER_RECIPES`) the old server had are stopped first and started again after.
+- Volumes: only when Docker is here and the snapshot has volumes (`fs/var/lib/docker/volumes`). The panel's quick-install containers (`CONTAINER_RECIPES`) the old server had are stopped first and started again after.
 - Each volume's labels are read from `system/docker.json` and passed to `docker volume create --label k=v ... <name>`; its mountpoint comes from `docker volume inspect -f {{.Mountpoint}}`. Then `fill_from_stage(<name>/_data, mountpoint, "docker-volume:<name>", keep_owner = true)`: numeric owners stay, because they are the container's users (no name remapping as in the files step). The key `docker-volume:<name>` goes into `placed`.
 - A volume whose staged `_data` is gone or whose key is in `placed` was filled by an earlier attempt of this step (its staged copy is gone by then) and is skipped.
 - When quick-install containers were brought back, a note asks to check their settings under Apps > Quick install (host names, URLs).
-- Redis: its data folder is left out of the files step (`placement` skips it while `redis-server` runs) and filled here with the server stopped: `systemctl stop redis-server`, `fill_from_stage` into `/var/lib/redis` under key `redis:/var/lib/redis` (no owner kept), `chown -R redis:redis /var/lib/redis`, `systemctl start redis-server`; the fill's error is raised only after Redis is started again. The key goes into `placed`.
-- Docker apps (an app with `/etc/vps-panel/apps/<name>.docker.json`): their image is pulled or built again from the restored settings and source, by `docker_apps::run_deploy` with a `CreateApp` of `name`, `source_dir`, `port`, `subdomain`, `issue_ssl: false`, `skip_dns_check: true`, `step: "all"`, `runtime: "docker"`. A failure is a note ("deploy it again from Apps").
+- Redis (whether or not Docker is here): its data folder is left out of the files step and filled here with the server stopped. The original comment put it as "`placement` skips it while `redis-server` runs": in the code `placement` skips `/var/lib/redis` unconditionally, so the folder is never moved in under a running Redis. Only when the staged `fs/var/lib/redis` exists, `redis:/var/lib/redis` is not in `placed` yet and `redis-server` is installed: `systemctl stop redis-server`, `fill_from_stage` into `/var/lib/redis` under key `redis:/var/lib/redis` (no owner kept), `chown -R redis:redis /var/lib/redis`, `systemctl start redis-server`; the fill's error is raised only after Redis is started again. The key goes into `placed`.
+- Docker apps (an app in panel.db's `apps` with `/etc/vps-panel/apps/<name>.docker.json`; also whether or not volumes were filled): their image is pulled or built again from the restored settings and source, by `docker_apps::run_deploy` with a `CreateApp` of `name`, `source_dir`, `port`, `subdomain`, `issue_ssl: false`, `skip_dns_check: true`, `step: "all"`, `runtime: "docker"`. A failure is a note ("deploy it again from Apps").
 
 ### `step_services`
 
@@ -755,7 +756,7 @@ Discard still has MariaDB work to do from this journal: created databases, a non
 - `discard_puts_the_original_back_over_the_snapshots_copy`: this server's `/srv` was a link to a data volume; the snapshot's `/srv` folder took its place (placed and replaced), and `put_back` restores the link and consumes the kept copy. A file whose snapshot copy an earlier Discard already removed is put back too.
 - `discard_names_what_it_could_not_remove`: the full message `databases shop; MariaDB accounts `shop`@`localhost`; DNS zones example.com; 1 mail domain(s)`; a journal whose zone names fell out of step still says how many (`1 DNS zone(s)`).
 - `redis_is_left_out_of_the_files_step`: `/var/lib/redis` and its files are skipped by `placement`; the docker step puts them back (`fill_from_stage`) with `redis-server` stopped, so `place_tree` must not be what moves them.
-- `parent_folders_without_an_entry_become_0755`: `etc`, `etc/systemd`, `var`, `var/lib`, `var/lib/rspamd` become `0755`; the roots `etc/nginx` and `var/lib/rspamd/dkim` (archive entries) keep `0770`.
+- `parent_folders_without_an_entry_become_0755`: `etc`, `etc/systemd`, `var`, `var/lib`, `var/lib/rspamd` become `0755`; the roots `etc/nginx` and `var/lib/rspamd/dkim` keep `0770`, because roots and what is inside them are archive entries and stay untouched.
 
 ## `agent/src/snapshot/inventory.rs`
 
@@ -796,7 +797,7 @@ An account made on /users: what `useradd` + `chpasswd -e` need to make it again 
 
 ### `system_users`
 
-Accounts with a uid of 1000 or more (and below 65534) that are not the OS's or the panel's own: `NOT_OPERATORS` is `apps`, `vmail`, `vps-panel`, `nobody`, `ubuntu`. Groups come from the member lists in `/etc/group`.
+Accounts with a uid of 1000 or more (and below 65534) that are not the OS's or the panel's own: `NOT_OPERATORS` is `apps`, `vmail`, `vps-panel` (the panel user), `nobody`, `ubuntu`. Groups come from the member lists in `/etc/group`.
 
 ### `Volume`, `Container`, `Docker`
 
@@ -875,10 +876,10 @@ Discard: the tables part A replaced, and the settings, back as they were just be
 
 The rest, at the very end: the panel's users (their passwords and 2FA), terminal history, the audit log with this panel's own entries kept after it, notification channels, and My Networks when this server replaces the old one. Everyone is signed out.
 
-- This panel's audit entries so far (the import's own included) are read first, then put back after the old server's with `actor_id` NULL: their actor ids were this panel's users, who are gone.
+- This panel's audit entries so far (the import's own included) are read first (in id order), then put back after the old server's with `actor_id` NULL: their actor ids were this panel's users, who are gone. They are put back only when `audit_log` was actually replaced (both sides have it).
 - `users`, `terminal_history`, `notifications` are replaced.
 - With `replaces_old`, the `NETWORK_TABLES` are replaced and the snapshot's `networks.%` settings are taken (errors ignored).
-- `sessions` and `login_attempts` are emptied; `panel.setup_complete` is set to `true`.
+- `sessions` and `login_attempts` are emptied (each when the table exists here); `panel.setup_complete` is set to `true`.
 
 ### `with_attached`
 
@@ -981,7 +982,7 @@ What the walk found at one path: `Dir`, `File`, `Symlink`; `Special` (a socket, 
 
 Walks one root depth first in name order, so a database file comes before its `-wal` / `-shm` siblings (the archive relies on this to skip them after a consistent copy). The visitor returns false to stop. A root that does not exist is no error: not every server has every service. An excluded root is skipped; a root that is not a directory is visited as one entry.
 
-Implementation notes: directories are expanded in the order they were pushed; children are pushed in reverse name order so they pop in name order. Within a folder, its files (and links and specials) are visited first, then its subfolders in name order. A `seen` set guards against expanding a folder twice. A child gone between the listing and the look (`NotFound`) is skipped: nothing to copy. A subfolder on another device than the root is reported as `OtherFilesystem` and not entered. The child filter applies only to the root's own children.
+Implementation notes: directories are expanded in the order they were pushed; children are pushed in reverse name order so they pop in name order. Within a folder, every entry of the folder itself (files, links, specials, and each subfolder's own `Dir` entry) is visited first, in name order; then its subfolders are expanded, in name order. A `seen` set guards against expanding a folder twice. A child gone between the listing and the look (`NotFound`) is skipped: nothing to copy. A subfolder on another device than the root is reported as `OtherFilesystem` and not entered. The child filter applies only to the root's own children.
 
 ### `visit_one`
 
@@ -1074,7 +1075,7 @@ HEAD with `--max-time 60 -I -w "\n%{http_code}"`; the last line is the status. N
 
 ### `curl_simple`
 
-A body-less request (`--max-time 30 -o /dev/null -X <method>`); only 200 is success. Used for the final `DELETE`.
+A body-less request (`--max-time 30 -o /dev/null -w %{http_code} -X <method>`); only 200 is success. Used for the final `DELETE`.
 
 ### `random_client_id`, `host_of`
 
