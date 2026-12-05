@@ -13,6 +13,10 @@ Threat model, hardening and what goes in `.env`: [docs/SECURITY.md](SECURITY.md)
 rollback and recovery: [docs/DEPLOY.md](DEPLOY.md). Personal data: [docs/PRIVACY.md](PRIVACY.md).
 This file covers how the parts fit and the rules the code relies on that those documents do not state.
 
+The per-file reference lives in [docs/internals/](internals/): what every source comment used to say,
+anchored to file and symbol. [docs/internals/README.md](internals/README.md) maps each source file to
+the doc that describes it. Read the matching doc before changing a file; this page stays a summary.
+
 ## How the panel and the agent talk
 
 - The agent listens on the Unix socket `/run/vps-panel/agent.sock` (`AGENT_SOCKET` in the panel's
@@ -88,8 +92,11 @@ This file covers how the parts fit and the rules the code relies on that those d
   and those routes and actions check the session themselves (a GET with that header still gets the
   page session check). `src/proxy.ts` must stay next to `src/app`, or Next 16 never runs it.
 - **The proxy is not the check.** `getSession` in `src/lib/auth.ts` reads the `sessions` table for
-  revocation. Every server action and API route calls it (through `requireSession` or `requireAdmin`);
-  every state-changing server action calls `requireAdmin`. A new route or action without it is open.
+  revocation. Every server action and API route calls it (through `requireSession` or `requireAdmin`).
+  A state-changing server action calls `requireAdmin`, with named exceptions: the sign-in and account
+  actions in `auth.ts`, `users.ts` and `tailscale.ts` (which check `role === "admin"` themselves after
+  `requireSession`), and the display-only app folders and comments (`appFolders.ts`,
+  `appComments.ts`, any session). A new route or action without a check is open.
 - **CSRF.** Cookies are `SameSite=Strict`, and `originRefusal` (`src/lib/csrf.ts`) accepts an `Origin`
   only when its host equals `Host`, `X-Forwarded-Host`, `PANEL_HOST`, `PANEL_HOST:10000`,
   `localhost:10000` or `127.0.0.1:10000`; any other is 403. A missing `Origin` passes; a malformed one
@@ -107,9 +114,10 @@ This file covers how the parts fit and the rules the code relies on that those d
 - `error.tsx` boundaries use `retry` (it was `unstable_retry` before Next 16.3).
 - Streaming output (terminal, logs, downloads, uploads) goes through route handlers, because an
   action's result is serialised as a whole.
-- `setSettingAction` only takes its allowlisted keys. Settings with a validating action of their own
-  (panel access list, timezone, upload limit, MCP token, `panel.ip_allowlist`) must be saved through
-  that action.
+- `setSettingAction` only takes its allowlisted keys (`PLAIN_SETTING_KEYS`: `dns.ns_pair`,
+  `panel.ip_allowlist`, `panel.session_ttl_minutes`), and checks each of them there. Settings with a
+  validating action of their own (panel access list, timezone, upload limit, MCP token, tab title, ...)
+  must be saved through that action.
 - Saving the panel access list refuses a list that would shut out the address making the request.
   `panel.ip_allowlist` entries must be an IP or CIDR with no leading zeros, because the agent writes
   them into fail2ban's `ignoreip`.
@@ -118,8 +126,9 @@ This file covers how the parts fit and the rules the code relies on that those d
   races an EPIPE). The operator limit (`src/lib/uploadLimit.ts`) is checked against Content-Length and
   against the bytes counted, and a short body is never saved. The 5 GiB ceiling is shared by the agent's
   `MAX_UPLOAD_BYTES` and the vhost's `client_max_body_size` for `/api/files/upload`; change them together.
-- Users (`src/server-actions/users.ts`): the name pattern matches the agent's `is_safe_unix_name`; the
-  last admin cannot be demoted or deleted; an admin password reset revokes the target's sessions.
+- Users (`src/server-actions/users.ts`): the Linux name pattern (`UNIX_NAME_RE`) matches the agent's
+  `is_safe_unix_name`; you cannot delete yourself or the last admin (there is no role change action);
+  an admin password reset revokes the target's sessions.
 - Per-process state (peer rate limits and nonces, the DNS resolver, the geo cache) lives on
   `globalThis`, because route handlers can be loaded as separate module instances.
 - `src/lib/networks/dns.ts` is one shared resolver that runs at most one `getaddrinfo` per name at a
@@ -222,8 +231,9 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
 
 - Programs are started with an argument vector. Nothing goes through a shell string, except the web
   terminal and app build scripts, which are root-only and admin-only by design.
-- `AGENT_SECRET_ENV` (the agent token, JWT secret and backup passwords) is removed from every child's
-  environment.
+- `AGENT_SECRET_ENV` (`AGENT_TOKEN`, `JWT_SECRET`, `ADMIN_INITIAL_PASSWORD`, `RESTIC_PASSWORD`) is
+  removed from every child's environment; a child gets one only when its caller passes it explicitly
+  (restic gets `RESTIC_PASSWORD` through `run_envs`).
 - Children are `kill_on_drop`, so a dropped request kills its process. `run_with_input` writes stdin
   and reads stdout and stderr at the same time, so a large input cannot deadlock on a full pipe. After
   the child exits, output is drained for at most `DRAIN_AFTER_EXIT` (2 s), because a grandchild can hold
@@ -298,12 +308,13 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   `systemctl reset-failed` first.
 - `npm install` runs without the app's env (`NODE_ENV=production` would skip devDependencies); the
   build gets the app's env. Env keys are checked again there because they are spliced into the script.
-- A re-deploy never switches runtime. Delete waits for a running deploy. Wipe only touches a folder of
-  the app's own under `/srv/apps`.
+- A re-deploy never switches runtime. Delete is refused (409) while one of the app's tasks runs, so
+  the operator waits for it. Wipe only touches a folder of the app's own under `/srv/apps`.
 - Build snapshots live outside the source tree with a completeness marker; only a complete snapshot is
   restored, and only when the live build output is broken.
 - Docker images are tagged `vps-app-<name>:current`, `:previous` and `:build`; a user image reference
-  under `vps-app-*` is refused, as is one starting with `-` or containing `%` or `$`. Builds use
+  that is a bare one-part name starting with `vps-app-` is refused, as is one that could start with `-`
+  or carry `%` or `$` (`validate_image`). Builds use
   `--pull`. A failed update is rolled back to `:previous`. Volumes belong to an app by the
   `vps-panel.app` label, not by name.
 - Git mirrors are setgid and group shared on every directory. `safe.directory` goes in the owner's git
@@ -332,7 +343,8 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   `authorized_keys` reads refuse symlinks and do not treat non-UTF-8 content as empty. A pasted key line
   may not contain a newline; a generated key's comment is `<name>@<user>`.
 - fail2ban `jail.d` sort order is `zz-vps-panel.conf`, then `zz-vps-panel-operator.conf`, then
-  `zzz-vps-panel-policy.conf` (`-` sorts before `.`). The operator `ignoreip` targets the `[dovecot]`
+  `zzz-vps-panel-policy.conf` (`-` sorts before `.`), then `zzz-vps-panel-sshd-port.conf` (the sshd
+  jail's ports, `SSHD_JAIL_PORT_PATH` in `handlers/ssh.rs`). The operator `ignoreip` targets the `[dovecot]`
   section because a jail's own `ignoreip` wins over `[DEFAULT]`. Unban all restarts fail2ban; a policy
   save reloads it.
 
@@ -378,9 +390,10 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   never drops working HTTPS; only `remove_ssl` does. Redirect rules use a strict character set, a rule
   that redirects to itself is refused, and the include glob stays in place permanently.
 - nginx (`handlers/nginx.rs`): `ensure_http_defaults` sets `server_names_hash_bucket_size` to 128,
-  because names longer than 46 characters fail otherwise. Vhost markers on the first line
-  (`# vps-app:<name>`, `# vps-panel-host:`, `site-<domain>`) decide ownership: delete removes an app
-  vhost only when its first line carries that app's marker. `panel_access` always allows localhost, and
+  because names longer than 46 characters fail otherwise. The first-line markers
+  (`# vps-app:<name>`, `# vps-site:<domain>`, `# vps-panel-host:`) and the Sites file name
+  `site-<domain>` decide ownership: delete removes an app vhost only when its first line carries that
+  app's marker. `panel_access` always allows localhost, and
   vhosts that include its file fail `nginx -t` without it, so `ensure_file` runs at startup.
 - Privacy logging: `nginx.conf`'s own `access_log` is commented out with a marker and declared again in
   a drop-in (otherwise every request is logged twice). Turning masking on writes our file first, turning
@@ -404,7 +417,8 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
 - A pull link (`src/lib/serverSnapshots/links.ts`) is one-time but resumable. Its secret is in the URL
   fragment, is sent as `Authorization: Bearer`, and only its hash is stored. The first client id binds
   the link; it then serves Range requests until it expires, the client sends DELETE ("done"), or 3 times
-  the file size has been served. A wrong secret revokes the link. Only HEAD, GET and DELETE are served.
+  the file size has been served (`MAX_SERVED_FACTOR`). `MAX_LINK_FAILURES` (10) wrong secrets revoke
+  the link. Only HEAD, GET and DELETE are served.
   The relay sends `Cache-Control: no-transform`. The pulling side uses `curl -C - --fail` with
   `If-Range` on the ETag and the secret on stdin.
 - `src/lib/networks/*`: servers sign each request and each response with Ed25519 (`x-vpsnet-*`
@@ -476,9 +490,10 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   active.
 - **Panel host change** (`handlers/system.rs`): rewrites `.env` with `COOKIE_SECURE=0` first so login
   keeps working over HTTP; if writing `.env`, the Postfix and Dovecot host settings or the panel vhost
-  fails (including `nginx -t`), all of them are put back. `COOKIE_SECURE` becomes 1 only after a
-  certificate is issued. The vhost takes `default_server` only when no other vhost has it, and the panel
-  restart is scheduled 5 s later through a systemd timer, so the task can finish reporting.
+  fails (including `nginx -t`), all of them are put back. `COOKIE_SECURE` becomes 1 only once a
+  usable certificate is in place (newly issued, or a still valid one on disk when the order fails).
+  The vhost takes `default_server` only when no other vhost has it, and the panel restart is scheduled
+  5 s later through a systemd timer, so the task can finish reporting.
 - **Web terminal** (`handlers/terminal.rs`, `src/app/api/terminal/exec/route.ts`): `bash -lc` as root
   with no jail, admin only. The audit row is written before the command is sent. The shell runs in its
   own process group with a timeout and a line cap, stdin from `/dev/null` and `TERM=dumb`. A command run
