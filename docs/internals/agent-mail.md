@@ -52,10 +52,10 @@ Order of work:
    `is_safe_subdomain` is anchored and rejects `/`, `..`, whitespace, `{`, `}` and any non-FQDN byte, closing all three at once. The handler is reachable via the public MCP tool `mail.create_domain` and any panel session, so the agent must be the enforcement point regardless of UI-side checks. A refused name is a 400 "mail domain must be a valid FQDN (lowercase letters, digits, hyphens and dots only; no '/', '..', spaces or newlines)".
 2. `INSERT ... ON DUPLICATE KEY UPDATE id = id` into `virtual_domains`. `affected_rows()` is 0 when the domain was there already: the panel calls this before every new mailbox. Only a newly created domain gets `ensure_postmaster` (its problem is logged as a warning).
 3. `ensure_dkim_key`; `dkim_status` is `ok` or `failed: <error>`.
-4. `publish_mail_records` with the public key: `Ok(true)` sets `records_published`; `Ok(false)` (no zone for the name in PowerDNS) adds the note "DKIM key generated. Add zone '<name>' on the Domains page to auto-publish records." (which `publish_for_new_zone` later honours); an error adds `record publish failed: <e>`.
+4. Only when a DKIM key was obtained: `publish_mail_records` with the public key: `Ok(true)` sets `records_published`; `Ok(false)` (no zone for the name in PowerDNS) adds the note "DKIM key generated. Add zone '<name>' on the Domains page to auto-publish records." (which `publish_for_new_zone` later honours); an error adds `record publish failed: <e>`.
 5. Ensure the minimal HTTP vhost for `mail.<tenant>` exists (`ensure_mail_http_vhost`) so ACME HTTP-01 validation succeeds when a cert renewal includes the `mail.<tenant>` SAN. Without it the order gets a 404 on the challenge path, the per-tenant cert never gets issued, which in turn leaves the Postfix/Dovecot SNI maps empty and breaks IMAP/SMTP TLS for the tenant. Best-effort: a failure is surfaced in the `note` field ("nginx mail.<name> helper vhost setup failed: <e>") so the operator sees it (and logged), but does not fail the whole call.
 6. Get `mail.<d>` a cert it can actually present. Either the tenant's site cert is re-issued with the mail SAN, or a standalone `mail.<d>` cert is ordered through the helper vhost above; the SNI maps are rewired when the task lands (`ssl::spawn_mail_cert_task`). Skipped when the caller is about to issue the site cert itself (`createSiteAction` passes `issue_ssl=false`): that cert carries `mail.<d>` because the tenant row now exists. In that case the SNI maps are regenerated right away (`ssl::regenerate_mail_sni`) in case a covering cert already exists.
-7. For a newly created domain only, on a server that sends over IPv6: is the new domain's SPF record fit for it (`mail_ip::domain_added`, whose notes are appended)? This runs after the records above were written, so a zone hosted here already answers with them.
+7. For a newly created domain only, on a server that sends over IPv6: is the new domain's SPF record fit for it (`mail_ip::domain_added`, whose note, if it has one, is appended)? This runs after the records above were written, so a zone hosted here already answers with them.
 
 `note` is all notes joined with spaces.
 
@@ -76,7 +76,7 @@ It only acts when nothing else serves `mail.<tenant>` over HTTP:
 - A panel site on that name (webmail; detected by `/etc/nginx/sites-enabled/site-mail.<tenant>` existing) answers the challenge path itself. The helper's file sorts before `site-mail.<tenant>` in `sites-enabled`, so nginx gave the helper port 80 for the name and `http://mail.<tenant>` was a 404 instead of the site. So when the site exists and the file at the helper path is the helper, the helper (link and file) is removed and nginx is reloaded if `nginx -t` passes; either way it returns.
 - An app on that name, or a vhost made by hand, lives in the very file the helper is written to. It used to be replaced by the helper, taking the app offline, on every certificate order and renewal check. Now a file there that is not the helper (`is_mail_helper_vhost`) is left alone.
 
-Rollback: if `nginx -t` (`nginx::test_config`) fails after the write, the helper file is what changed, so it is rolled back so the agent never leaves nginx unable to reload because of its write: the symlink is removed if it was just made, and the file is removed only if the agent wrote it fresh (a pre-existing file the operator may have customised is not deleted). The `nginx -t` error is returned. Otherwise `systemctl reload nginx`.
+Rollback: if `nginx -t` (`nginx::test_config`) fails after the write, the helper file is what changed, so it is rolled back so the agent never leaves nginx unable to reload because of its write: the symlink is removed if it was just made, and the file is removed only if the agent wrote it fresh (a pre-existing file the operator may have customised is not deleted; an older helper that was just rewritten keeps the new content). The `nginx -t` error is returned. Otherwise `systemctl reload nginx`.
 
 ### `is_mail_helper_vhost`
 
@@ -150,7 +150,7 @@ Once per server: postmaster@ for the mail domains made before it was made with e
 
 ### `publish_for_new_zone`
 
-A zone was just created for a name that is a mail domain already (the mail came first, its DNS elsewhere): its MX, SPF, DKIM and DMARC go in now, as `create_domain`'s note promised. Without this the zone was served with no mail records until someone ran Reconcile, and mail from it failed SPF and DKIM. Returns what went wrong, if anything (`mail records for <zone>: ...` or `DKIM key for <zone>: ...`); `None` also when the name is not a mail domain.
+A zone was just created for a name that is a mail domain already (the mail came first, its DNS elsewhere): its MX, SPF, DKIM and DMARC go in now, as `create_domain`'s note promised. Without this the zone was served with no mail records until someone ran Reconcile, and mail from it failed SPF and DKIM. Returns what went wrong, if anything (`mail records for <zone>: ...` or `DKIM key for <zone>: ...`); `None` also when the name is not a mail domain, and when the `mail` database cannot be reached or read (nothing is published then and nothing is reported).
 
 ### `publish_mail_records`
 
@@ -183,7 +183,7 @@ Every mailbox (`id`, `email`, `quota_mb`) by email, plus `server` = `config.pane
 
 ### `mailbox_parts`
 
-Splits and checks a mailbox address; returns (email, local, domain), lowercased and trimmed. Its parts name the maildir (`/var/vmail/<domain>/<local>`, Dovecot's `%d/%n`), so anything that could step outside that directory is refused. The local part is 1 to 64 characters of ASCII letters, digits and `.`, `_`, `-`, `+`, not starting or ending with `.` and without `..`; the domain must pass `is_safe_subdomain`. Also used by `mail_aliases.rs`.
+Splits and checks a mailbox address; returns (email, local, domain), lowercased and trimmed. Its parts name the maildir (`/var/vmail/<domain>/<local>`, Dovecot's `%d/%n`), so anything that could step outside that directory is refused. The local part is 1 to 64 characters of ASCII letters, digits and `.`, `_`, `-`, `+`, not starting or ending with `.` and without `..`; the domain must pass `is_safe_subdomain`. An address without `@` is a 400 "email must contain @"; any other refusal is a 400 "invalid email address". Also used by `mail_aliases.rs`.
 
 ### `create_mailbox`
 
@@ -259,7 +259,7 @@ The map query (`install.sh`, `update.sh::enable_forwarders`) also returns a mail
 
 ### `alias_source`
 
-Checked, lowercased source and its domain. `@example.com` is the catch-all (domain checked with `is_safe_subdomain`); anything else goes through `mail::mailbox_parts`.
+Checked, lowercased source and its domain. `@example.com` is the catch-all (domain checked with `is_safe_subdomain`, else 400 "invalid domain"); anything else goes through `mail::mailbox_parts`.
 
 ### `alias_destinations`
 
@@ -267,7 +267,7 @@ Checked, lowercased destinations: no blanks, no repeats, never the source ("`<em
 
 ### `create`
 
-`POST /mail/aliases`. The source's domain must be a mail domain here ("`<domain>` does not receive mail here yet: create a mailbox on it first"). Each destination not already forwarded to from that source is inserted. Afterwards `mail::postmaster_once_admin_address_exists`: a forwarder on the admin email lets it receive mail, so its domain can now get the postmaster@ forwarder that was refused before.
+`POST /mail/aliases`. The source's domain must be a mail domain here (400 "`<domain>` does not receive mail here yet: create a mailbox on it first"). Each destination not already forwarded to from that source is inserted. Afterwards `mail::postmaster_once_admin_address_exists`: a forwarder on the admin email lets it receive mail, so its domain can now get the postmaster@ forwarder that was refused before.
 
 ### `delete`
 
@@ -332,7 +332,7 @@ Public DNS as the checks see it. A trait so the checks run in tests against a ta
 
 - records found: returned; an empty answer: remembered, and a second empty answer returns `Empty` (the next resolver is asked once more first);
 - `dig` not found on the system: the whole run is marked down with "dig is not installed on this server (apt install bind9-dnsutils)";
-- no reply from this resolver (`dig` exits with 9, or the `DIG_TIMEOUT` passes): ask the next;
+- no reply from this resolver (`dig` exits with 9, or the `DIG_TIMEOUT` passes): ask the next; any other `dig` failure also moves on to the next resolver but does not count as "no reply";
 - after all resolvers: one empty answer gives `Empty`. When no resolver answered at all, the run is marked down ("this server could not reach a public DNS resolver"), because the rest of the run would only wait for the same timeouts. Anything else is about this one name: "dig could not look up `<name>`".
 - A name `dig_args` refuses fails at once ("`<name>` is not a name that can be looked up") without running `dig` and without marking the run down.
 
@@ -342,7 +342,7 @@ Builds `+short +time=2 +tries=1 @<resolver>` then `-x <addr>` for PTR (the name 
 
 ### `parse_dig_short`
 
-The records in `dig +short` output; blank and `;` lines (dig's error messages) are skipped. A lookup that goes through a CNAME prints the CNAME target first; only lines of the asked type are kept (A and AAAA must parse as addresses, TXT lines must start with a quote and are `unquote_txt`ed, SOA must parse with `parse_soa_short`). For MX, `0 .` is a null MX (the domain takes no mail) and is dropped; MX hosts are sorted by priority. PTR/NS lines that are addresses, contain whitespace or end in `.arpa` are dropped. Consecutive duplicates are removed.
+The records in `dig +short` output; blank and `;` lines (dig's error messages) are skipped. A lookup that goes through a CNAME prints the CNAME target first; only lines of the asked type are kept (A and AAAA must parse as addresses, TXT lines must start with a quote and are `unquote_txt`ed, SOA must parse with `parse_soa_short`, and only the first SOA line is kept). For MX, `0 .` is a null MX (the domain takes no mail) and is dropped; MX hosts are sorted by priority. PTR/NS lines that are addresses, contain whitespace or end in `.arpa` are dropped. Consecutive duplicates are removed.
 
 ### `parse_soa_short`
 
@@ -350,7 +350,7 @@ A 7-field SOA line: returns the primary name server (lowercase, no trailing dot)
 
 ### `unquote_txt`
 
-`"v=DKIM1; k=rsa; p=MIIB..." "...rest"` becomes the text: a TXT record longer than 255 bytes comes as several quoted strings that belong together. Inside quotes, `\` escapes the next character, and `\DDD` (three decimal digits) is that byte.
+`"v=DKIM1; k=rsa; p=MIIB..." "...rest"` becomes the text: a TXT record longer than 255 bytes comes as several quoted strings that belong together. Inside quotes, `\` escapes the next character, and `\DDD` (three decimal digits) is that byte; with fewer than three digits, or a value over 255, the backslash is dropped and the digits are kept as text.
 
 ### `Spf`
 
@@ -378,6 +378,7 @@ Address-in-network test for matching families (prefix clamped to 32 / 128, `/0` 
 Would a receiver that checks SPF accept mail for `domain` from `ip`? Evaluates the record as RFC 7208 says: first match wins, ten DNS lookups at most (one shared counter across includes and redirects). `exists`, `ptr` and macros are not followed: they never match here.
 
 - A term that needs DNS (`a`, `mx`, `include`, `exists`, `ptr`, `redirect`) counts against the limit of ten; the eleventh gives `Broken("it needs more than 10 DNS lookups")`.
+- `a` and `mx`: a failed lookup makes the result `Unknown` (the reason); no record simply does not match. The A/AAAA lookups of the MX hosts do not count against the limit separately.
 - For `a` and `mx` the length that applies is the one for the address family being checked (`/n` for IPv4, `//n` for IPv6, else a full host). `mx` follows at most 10 MX hosts.
 - `include`: a pass matches; fail, softfail and neutral do not match; an included domain with no record or multiple records makes the record `Broken("include:<d> has no usable SPF record")`; anything else (broken, unknown) is passed up.
 - `a`, `mx`, `include` with a macro (`%`) in the target, `exists` and `ptr` are not followed (they do not name fixed addresses): they spend a lookup and do not match.
@@ -407,7 +408,7 @@ Is the IPv4 address the records publish this server's, and the one mail really l
 
 ### `ipv6_address_item`
 
-Id `address`, label "Public IPv6 address". Ok when the address was chosen under Settings > DNS & SSL > IPv6 (Postfix sends over IPv6 from it only). When the lookup found no AAAA for the panel hostname the address is still there because Postfix is pinned to it (`mail_ip::mail_ipv6`): Warn. Not sending over IPv6 for every domain, it does so for the ones set to IPv6 with "Use IPv6 anyway", and the detail says which (`sends_ipv6`). Ok when it is the address the panel hostname publishes. Fail with `ipv6_missing`'s reason, or "This server has no public IPv6 address."
+Id `address`, label "Public IPv6 address". Ok when the address was chosen under Settings > DNS & SSL > IPv6 (Postfix sends over IPv6 from it only). When the lookup found no AAAA for the panel hostname just now, the address is still kept because Postfix is pinned to it (`mail_ip::mail_ipv6`): Warn. When Postfix is not sending over IPv6 for every domain (`sends_ipv6` false), it still does so for the ones set to IPv6 with "Use IPv6 anyway", and the detail then says it sends their mail from the address rather than all mail. Ok when it is the address the panel hostname publishes. Fail with `ipv6_missing`'s reason, or "This server has no public IPv6 address."
 
 ### `ptr_item`
 
@@ -423,7 +424,7 @@ Does a reverse name resolve back to the address (forward-confirmed reverse DNS)?
 
 ### `helo_item`
 
-Id `helo`, "HELO name resolves". For IPv6 in a zone on this panel, the zone's switch publishes the record, so a missing or wrong AAAA is a Fail with `hosted_aaaa_fix`. Otherwise: Ok when it resolves to the address; Fail with "Change its A/AAAA record"; Fail with "Add the record ... or set a panel hostname that has one (Settings > Panel hostname)"; Fail when the lookup failed.
+Id `helo`, "HELO name resolves". For IPv6 in a zone on this panel, the zone's switch publishes the record, so a missing or wrong AAAA (the lookup answered) is a Fail with `hosted_aaaa_fix`; a failed lookup falls through to the generic Fail below. Otherwise: Ok when it resolves to the address; Fail with "Change its A/AAAA record"; Fail with "Add the record ... or set a panel hostname that has one (Settings > Panel hostname)"; Fail when the lookup failed.
 
 ### `reverse_dns_items`
 
@@ -528,7 +529,7 @@ What Postfix's per-domain table does with a domain (`mail_ip.rs`):
 
 ### `ipv6_route_item`
 
-Id `ipv6`, "Outgoing mail over IPv6", always Warn, or `None` when there is nothing to say (no IPv6 address, no route, or the record allows the address and nothing holds the domain). What Postfix does with the domain's mail while its SPF record and the IPv6 address do not agree. `spf6` is the record checked against the IPv6 address just now; Pass or NoRecord counts as allowed, Unknown or not checked as unknown. Cases in order: held with IPv6 off (switch IPv6 on); forced with IPv6 off and not allowed; free with IPv6 off and not allowed (Postfix does not keep its mail on IPv4 yet: save Settings > Mail again); held but now allowed ("Nothing stands in the way now"); held and unknown (looked up again when Settings > Mail is saved and when the agent starts); held (publish the SPF record, then save again); forced and not allowed (publish the record or choose another protocol); free and not allowed (publish the record, or save again so the domain is sent over IPv4 only until the record is right).
+Id `ipv6`, "Outgoing mail over IPv6", always Warn, or `None` when there is nothing to say (no IPv6 address, no route, or the record allows the address and nothing holds the domain). What Postfix does with the domain's mail while its SPF record and the IPv6 address do not agree. `spf6` is the record checked against the IPv6 address just now; Pass or NoRecord counts as allowed, Unknown or not checked as unknown. Cases in order: held with IPv6 off (switch IPv6 on); forced with IPv6 off and not allowed; free with IPv6 off and not allowed (Postfix does not keep its mail on IPv4 yet: save Settings > Mail again); held but now allowed ("Nothing stands in the way now"); held and unknown (looked up again when Settings > Mail is saved and when the agent starts); held (publish the SPF record, then save again); forced and not allowed (publish the record or choose another protocol); free and not allowed (publish the record, or save again so the domain is sent over IPv4 only until the record is right). Forced or free with the record allowed or unknown gives `None`.
 
 ### `dkim_public_key`
 
@@ -546,13 +547,13 @@ The `p=` value of a DKIM record (tag name case-insensitive), without whitespace.
 
 Every check for one domain; returns whether Reconcile can repair it, and the items in order `ns` (only when it warns), `mx`, `a`, `aaaa`, `spf`, `ipv6` (only when it has something to say), `dkim`, `dmarc`.
 
-- A zone in the panel only helps when the domain is delegated to it: when the public NS records name none of the zone's NS records, `managed` is false and an `ns` Warn says the internet does not see the records kept here.
+- A zone in the panel only helps when the domain is delegated to it: when the public NS records name none of the zone's NS records, `managed` is false and an `ns` Warn says the internet does not see the records kept here (set them where the DNS is hosted, or point the domain at this server's name servers at the registrar). When the public NS lookup finds nothing or fails, a zone hosted here still counts as managed.
 - Without an MX, the host the panel would point it at (`mail.<d>`) is checked, so everything that is missing shows up in one run. Otherwise the best MX host is checked.
 - The A, AAAA, both SPF checks, DKIM and DMARC lookups run concurrently. The IPv6 SPF outcome is not given to `spf_item` when IPv6 is off for the domain.
 
 ### `domain_dns_check`
 
-`GET /mail/domains/{name}/dns-check`. 404 when the name is not a mail domain. `ipv6_route` is set only while Postfix sends over IPv6 (`sends_ipv6`): `Forced` when `ip_forced` and preference `ipv6`, `Held` when in `addrs.held`, else `Free`. `parent_zone` is only looked up when the domain is not a zone itself. A zone on this panel with IPv6 off: its records name no IPv6 address (`ipv6_off`). Bounded by `CHECK_TIMEOUT`; on timeout `managed` is whether the zone is here and the only item is the `dns` Fail "The lookups took too long."
+`GET /mail/domains/{name}/dns-check`. The name is trimmed, its trailing dot removed and lowercased; 404 when it is not a mail domain. `dkim_key` is read with `dns::read_dkim_pubkey` (`None` when it cannot be read). `ipv6_route` is set only while Postfix sends over IPv6 (`sends_ipv6`): `Forced` when `ip_forced` and preference `ipv6`, `Held` when in `addrs.held`, else `Free`. `parent_zone` is only looked up when the domain is not a zone itself. A zone on this panel with IPv6 off: its records name no IPv6 address (`ipv6_off`). Bounded by `CHECK_TIMEOUT`; on timeout `managed` is whether the zone is here and the only item is the `dns` Fail ("DNS lookups") "The lookups took too long. Try again in a moment."
 
 ### Tests
 
@@ -570,7 +571,7 @@ Every check for one domain; returns whether Reconcile can repair it, and the ite
 - `a_family_is_ready_when_every_check_passes`: item order `address`, `ptr`, `fcrdns`, `helo`, `spf`, for both families.
 - `no_ptr_means_not_ready_and_the_message_says_what_to_do`: the usual state of a new VPS (an address, no reverse DNS); pins the `550 5.7.25` and hosting-provider wording and `not_ready_message` with "1 more".
 - `a_ptr_that_does_not_resolve_back_fails_and_a_generic_one_warns`: a provider reverse name that is not the HELO name and does not resolve back gives Warn on `ptr`, Fail on `fcrdns`, not ready; a provider name that does resolve back is accepted, with a hint (Warn on `ptr`, Ok on `fcrdns`, still ready).
-- `one_domain_whose_spf_leaves_the_address_out_blocks_the_family`: a domain with no SPF record at all is a warning, not a block.
+- `one_domain_whose_spf_leaves_the_address_out_blocks_the_family`: one domain whose record leaves the IPv6 address out is a Fail naming that domain (and not a domain without SPF), and the family is not ready; a domain with no SPF record at all is a warning, not a block.
 - `without_an_address_or_without_dns_nothing_is_ready`: no dig, or no network, makes every lookup fail, and that is not "ready".
 - `a_domain_with_all_records_for_both_protocols_passes`: order `mx`, `a`, `aaaa`, `spf`, `dkim`, `dmarc`.
 - `a_zone_from_before_ipv6_is_told_to_reconcile`: SPF without `ip6` and a mail host without AAAA, what an old zone looks like once the server gets an IPv6 address; the same zone on a server without IPv6 is fine as it is.

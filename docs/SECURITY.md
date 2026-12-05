@@ -61,7 +61,7 @@ Adversaries we explicitly do NOT defend against:
 - Passwords for created mailboxes / DB users are returned exactly once, in the response, and never re-displayed (UI shows a copy-once dialog).
 
 ### Hardening checklist (applied by `scripts/install.sh`)
-- SSH: ships **permissive** out of the box — `PermitRootLogin yes`, `PasswordAuthentication yes`, `KbdInteractiveAuthentication yes`. This is deliberate: fresh VMs that were provisioned without an SSH key used to get locked out the moment `install.sh` finished. Tighten both via **Settings → SSH server** in the panel once you've added a key under `/ssh-keys` (the right long-term posture). fail2ban's `sshd` jail (default `maxretry=5`, `bantime=1h`, configurable from `/firewall`) blunts brute-force in the meantime. ed25519 host keys are preserved.
+- SSH: ships **permissive** out of the box - `PermitRootLogin yes`, `PasswordAuthentication yes`, `KbdInteractiveAuthentication yes`. This is deliberate: fresh VMs that were provisioned without an SSH key used to get locked out the moment `install.sh` finished. Tighten both via **Settings → SSH server** in the panel once you've added a key under `/ssh-keys` (the right long-term posture). fail2ban's `sshd` jail (default `maxretry=5`, `bantime=1h`, configurable from `/firewall`) blunts brute-force in the meantime. ed25519 host keys are preserved.
 - sysctl: `net.ipv4.tcp_syncookies=1`, `net.ipv4.conf.all.rp_filter=1`, `kernel.kptr_restrict=2`, `kernel.dmesg_restrict=1`, `fs.protected_hardlinks=1`, `fs.protected_symlinks=1`.
 - Unattended security upgrades enabled, auto-reboot at 04:00 if a kernel update needs it.
 - AppArmor: `apparmor`, `apparmor-utils` and `apparmor-profiles` are installed; the installer loads and enforces no profile of its own.

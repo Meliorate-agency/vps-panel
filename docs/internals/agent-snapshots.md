@@ -230,7 +230,7 @@ Makes the folder mode `0700`, owned by root (0:0), creating it if needed and fix
 
 ### `estimate`
 
-Walks everything a snapshot would hold, so the result is cached for 5 minutes (300 s) in a process-wide `OnceLock<Mutex<...>>`, keyed by `include_drive`. A cache hit refreshes only `free_bytes` and `fits`. It always plans with Drive included so `drive_bytes` is known, then drops the `drive` section when not asked for. Free space is read on `SNAPSHOT_DIR`, falling back to `/var/backups` (the folder may not exist yet).
+Walks everything a snapshot would hold, so the result is kept for 5 minutes (300 s) in a process-wide `OnceLock<Mutex<...>>`. That cache is a single slot (time, `include_drive`, estimate): it is reused only for a request with the same `include_drive`, and a request with the other value computes afresh and replaces it. A cache hit refreshes only `free_bytes` and `fits`. It always plans with Drive included so `drive_bytes` is known, then drops the `drive` section when not asked for. Free space is read on `SNAPSHOT_DIR`, falling back to `/var/backups` (the folder may not exist yet).
 
 ### `readme`
 
@@ -435,7 +435,7 @@ Reads the manifest (so a wrong passphrase fails here), looks for an unfinished j
 
 ### `occupied`
 
-What makes this panel not fresh: anything an import would collide with. Apps, sites and redirects in panel.db; any non-hidden entry in `/srv/apps`; mail domains; MariaDB databases that are neither reserved nor `vpsnap_*` scratch schemas; and DNS zones other than the zone of this panel's own name (the setup wizard can make it), i.e. a zone equal to the panel host or one the panel host ends in.
+What makes this panel not fresh: anything an import would collide with. Apps, sites and redirects in panel.db; any non-hidden entry in `/srv/apps`; mail domains; MariaDB databases that are neither reserved nor `vpsnap_*` scratch schemas; and DNS zones other than the zone of this panel's own name (the setup wizard can make it), i.e. a zone equal to the panel host or one the panel host ends in as `.<zone>` (both lowercased). The occupancy reasons are listed as `N app(s)`, `N site(s)`, `N redirect(s)`, `files in /srv/apps`, `N mail domain(s)`, `database(s) ...` and `DNS zone(s) ...`.
 
 ### `start`
 
@@ -495,7 +495,7 @@ Unpacks into the staging with permissions and ownership preserved, xattrs not un
 
 ### `CONTAINER_RECIPES`
 
-The panel's quick-install containers, named like their recipe: `qdrant`, `pgadmin`, `phpmyadmin`, `roundcube`, `n8n`.
+The old server's quick-install containers (the original comment called them "A's", A being the server the snapshot was made on), named like their recipe: `qdrant`, `pgadmin`, `phpmyadmin`, `roundcube`, `n8n`. The import checks the old server's container names (`old_containers`) against this list.
 
 ### `old_containers`
 
@@ -602,7 +602,7 @@ After both schemas:
 
 - `keep_own_host` once more, for a resume whose pdns merge an earlier attempt recorded but which stopped before the hostname's records were back (a no-op once done).
 - The zones move to this server's addresses. IPv4: with this server's IPv4 known (`dns::own_addrs`) and zones taken, `merge::move_zones_ipv4` from the manifest's old IPv4; unknown IPv4 gives the note that the DNS records still name the old server's.
-- IPv6, when the old server had one: the old v6 (and old v4) are added to the "own" address sets, and every taken zone whose IPv6 is on (`dns::zone_ipv6_on`) is collected. With an IPv6 here, `dns::move_zones_ipv6` moves them. Without one, IPv6 is switched off in those zones (`dns::set_zone_ipv6(.., false, ..)`), `merge::unpin_ipv6_mail` sends IPv6-pinned mail domains over IPv4, and a note says so (Domains > a domain > IPv6 switches it back on once there is an address).
+- IPv6, when the old server had one: the old v6 (and old v4) are added to the "own" address sets, and every taken zone whose IPv6 is on (`dns::zone_ipv6_on`) is collected. With an IPv6 here, `dns::move_zones_ipv6` moves them. Without one, and only when some taken zone had IPv6 on: IPv6 is switched off in those zones (`dns::set_zone_ipv6(.., false, ..)`), `merge::unpin_ipv6_mail` sends IPv6-pinned mail domains over IPv4 (every pinned row of `mail.virtual_domains`, not only the imported ones), and a note names the zones, says Domains > a domain > IPv6 switches it back on once there is an address, and how many mail domains now send over IPv4.
 - DNSSEC zones are signed again for their moved records: `pdnsutil rectify-zone` per taken zone.
 - PowerDNS learns of zones written straight into its database only when its zone list refreshes (every 5 minutes): until then it answered REFUSED for them, and its packet cache kept that answer. So `pdns_control rediscover` first, then `pdns_control purge` to empty the cache.
 
@@ -1087,7 +1087,7 @@ The time in a snapshot's name, as RFC 3339 (the manifest's own time is inside th
 
 ### `knows_commit`
 
-True when the panel's source has `commit` (so it is at that commit or newer, or knows it from another branch): a hex commit and `git merge-base --is-ancestor <commit> HEAD` in the repo folder.
+True when the panel's source has `commit` (so it is at that commit or newer, or knows it from another branch): a non-empty hex commit and `git merge-base --is-ancestor <commit> HEAD` in the repo folder (`system::repo_dir()`). Note on the code: `--is-ancestor` is true only when the commit is `HEAD` or an ancestor of it, so a commit that exists only on another branch not merged into `HEAD` gives false; "knows it from another branch" holds only for a branch whose commits `HEAD` contains.
 
 ### Tests
 

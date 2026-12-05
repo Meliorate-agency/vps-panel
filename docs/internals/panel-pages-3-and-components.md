@@ -78,7 +78,7 @@ Turns a multi-line paste into one command line. The box is a single-line input, 
 
 - Prop `users`: the Linux accounts offered in the "Run as" picker.
 - `recallIndex`: where Up/Down are in this session's own command list, which is separate from the saved per-folder history on the right.
-- `joinedLines`: true when a multi-line paste was joined into the box; it shows the note under the box. It is cleared whenever the box is emptied or replaced (the effect on `input === ""`).
+- `joinedLines`: true when a multi-line paste was joined into the box; it shows the note under the box. It is cleared whenever the box is emptied (the effect on `input === ""`) or its text is replaced.
 - Unmount effect `() => abortRef.current?.abort()`: leaving the page stops the running command. The stream would otherwise keep it alive until its timeout (up to 30 minutes), with no Stop button to reach it when the page is opened again. The agent kills the command's process group when the connection closes.
 - History effect on `cwd`: the saved history pane is per folder, so swapping folders swaps the list (`historyAction(cwd)`).
 - Auto-scroll effect: keeps the newest output in view, but only when already near the bottom (less than `120` px from it), so scrolling up to read something is not yanked away by a chatty command.
@@ -238,7 +238,7 @@ Order: `welcome`, `acme`, `hostname`, `services`, `nameservers`, `security`, `ap
 
 Exchanges the refresh cookie for a new access/refresh pair.
 
-- TOTP: a session that still owes its TOTP code (`payload.needsTotp`) never turns into a full one here. If two-factor was switched off meanwhile (the agent's password reset clears it), the password that opened this session may be the old one, so the answer is 401 "sign in again".
+- TOTP: a session that still owes its TOTP code (`payload.needsTotp`) never turns into a full one here: the new pair carries `needsTotp` forward. If two-factor was switched off meanwhile (the agent's password reset clears it), the password that opened this session may be the old one, so the answer is 401 "sign in again".
 - `remember`: Remember-me is carried forward across the refresh cycle. Without this the first refresh after a remembered login would silently downgrade the 30-day cookie (`REMEMBER_TTL_SECONDS`) back to the configured `panel.session_ttl_minutes` default.
 - `family`: the new pair belongs to the same sign-in, so signing out reaches it. Rows from before session families existed (`family` null) start one here with a fresh `randomUUID()`.
 - Single use: a refresh token is good for one exchange. The transaction claims it (`UPDATE sessions SET revoked = 1 WHERE jti = ? AND revoked = 0`) only if it is still unrevoked, in the same transaction as the inserts, so two refreshes sent at once with the same cookie cannot both mint a new chain: the second gets 401. The keep-alive ignores that 401; the first one's cookies are already in the browser.
@@ -283,7 +283,7 @@ Server-sent event stream of a unit's log, relayed from the agent's `/logs/<unit>
 - Admins only (403 otherwise): logs can carry mailbox usernames, client IPs, env values and build secrets, like everything else that exposes the server.
 - `upstream` holds the agent request so the stream's `cancel()` (a closed browser tab) can end it. Without `cancel()` every log view left an agent connection and a `journalctl -f` running on the server.
 - On an agent error status the route sends `event: error` with `data: agent <status>`, closes, and calls `res.resume()` to discard the error body, or the agent connection stays open.
-- `enqueue` after the controller has closed throws; that is swallowed.
+- `enqueue` after the controller has closed throws; that is swallowed. The `close()` on the agent's `end` and the `error()` on an agent or request error are wrapped the same way, since they too throw only on an already-closed controller.
 
 ## `src/app/api/mcp/route.ts`
 
@@ -356,7 +356,7 @@ Converts the registry's tools to the MCP `tools/list` shape: drops the implement
 
 ### `POST`
 
-`POST /api/peer/join`: a server joins a network this server owns, with a one-time join code. The request is signed with the joining server's key; before adding it, this server fetches `/api/peer/identity` at the address it gave (`fetchIdentity`) and checks that it answers with the same key. The answer is the new member list, signed with the owner key the joiner pinned from the code. A member moving to a new address comes through here too, without a code. Limited to `20` join attempts per `10 * 60_000` ms per address.
+`POST /api/peer/join`: a server joins a network this server owns, with a one-time join code. The request is signed with the joining server's key; before adding it, this server fetches `/api/peer/identity` at the address it gave (`fetchIdentity`) and checks that it answers with the same key. The answer is the new member list, signed with the owner key the joiner pinned from the code. A member moving to a new address comes through here too, without a code. Limited to `20` join attempts per `10 * 60_000` ms per address (429 "too many join attempts"), on top of `readSignedRequest(req, 60)`, the per-minute limit on the signed request itself.
 
 - `existing`: a member already in the network needs no code: it is moving to a new address (its panel's host name changed), and it is checked like a join below.
 - After the identity fetch, `existing` is checked again (`readdressMember` returning false gives 403): a member removed during the wait stays out. For a new member `claimInvite` claims the code only now, so a code used or expired meanwhile is refused.
@@ -455,7 +455,7 @@ iOS Safari zooms the whole page in when a field whose text is under 16px gets fo
 
 ### `GET`
 
-The browser-tab icon, in the operator's accent colour. The three gradient stops are in the path (`/icon/<glow>-<accent>-<deep>.svg`, matched by `STOPS_RE`, six lowercase hex digits each) rather than read here, so saving a new theme changes the URL: browsers cache a favicon hard, and a fixed path would keep showing the old colour until the cache was cleared. The root layout builds the URL from the derived theme, and each colour's icon is then immutable.
+The browser-tab icon, in the operator's accent colour. The three gradient stops are in the path (`/icon/<glow>-<accent>-<deep>.svg`, matched by `STOPS_RE`: six hex digits each, the decoded name lowercased before the match) rather than read here, so saving a new theme changes the URL: browsers cache a favicon hard, and a fixed path would keep showing the old colour until the cache was cleared. The root layout builds the URL from the derived theme, and each colour's icon is then immutable.
 
 - A stray `%` (`/icon/%zz`) that fails `decodeURIComponent` is not an icon either: 404. It used to answer 500.
 - The SVG is the same mark as `components/BoltMark` and the sidebar logo.
@@ -762,7 +762,7 @@ House rules for anything added here:
 - `drive`: a drive enclosure: a platter seam across the middle, two activity LEDs on the lower band. Resist adding a long slot line under the seam: a rounded rect with one full-width rule and one short one below it reads as a bank card.
 - `redirects`: a bent arrow: a request comes in along the top and is sent on somewhere else. It is the only arrow in the set, so it cannot be confused with the globe above it (the `domains` glyph).
 - `networks`: two servers with a pulse running between them: they check on each other. The only zigzag in the set; MCP's hub has no line between peers.
-- `backups`: an archive crate, kept deliberately flat so it never reads as the database drum (the `databases` glyph) sitting two rows above it.
+- `backups`: an archive crate, kept deliberately flat so it never reads as the database drum (the `databases` glyph) sitting near it in the sidebar. The removed note said "two rows above"; in the current sidebar (`SECTIONS` in `Sidebar.tsx`) and in `GLYPHS`, Databases is directly above Backups, so the two marks are neighbours and the distinction matters even more.
 - `serverSnapshots`: a two-unit server with an arrow leaving it: the whole server, moved.
 - `logs`: a frameless log stream: timestamp stubs paired with ragged output. A page outline here would collide with Audit, which is a page plus a magnifier.
 - `audit`: the record, plus a lens over it. The lens tucks over the page's corner rather than crossing its body, because overlapping outlines go to mush at 16px.
