@@ -4,6 +4,12 @@ This is the per-file reference for the panel pages under `src/app/(panel)/` from
 
 A note that applies to many pages below: several server pages call `requireSession()` as their first statement even though the `(panel)` layout already checks the session. That is deliberate: a client-side navigation renders the page without re-running the layout, so a page that relied on the layout alone would render for a signed-out visitor. Where this document says "checks the session itself", it means this.
 
+## `src/app/(panel)/domains/[domain]/NginxCustomForm.tsx`
+
+### `NginxCustomForm`
+
+The editor of the "Custom nginx directives" card on the domain page: one monospace textarea (wraps, so long lines stay readable on a phone; 6 to 24 rows by content) and Save, which `saveNginxCustomAction` sends to the agent. Save is disabled until the text differs from the saved one, and "Discard changes" puts the saved text back. Submitted by hand (`onSubmit`) like `EditRoutingForm`, so React does not reset the textarea after the action. After a save the text is replaced with what the agent stored (normalised), and the notice says nginx -t passed and nginx was reloaded, or that the directives were removed. An nginx refusal is shown in full (`pre-wrap`, breaks anywhere) and the text stays in the box for fixing. `readError` shows when the agent could not read the current file.
+
 ## `src/app/(panel)/domains/[domain]/RecordForm.tsx`
 
 The add-record form on a domain's DNS page.
@@ -34,6 +40,7 @@ The detail page of one domain (`DomainDetailPage`): DNS records, routing, SSL, I
 - `ipv6Status`: the routing form on this page creates a zone only for a name that has none (`!site && !zoneExistsInPdns && !parentManagedZone`), and only then does it offer the IPv6 choice, so the agent's IPv6 status is fetched only in that case.
 - SSL status reconcile: the agent issues certs in a background task and never writes back to `panel.db`, so the page self-heals. If a cert is on disk but the row still shows pending, it marks the row issued for this and future renders.
 - `<Ipv6Card key={domain}>`: keyed by domain so another domain's page starts with its own state.
+- `nginxCustom`: for a domain with a site row, the custom nginx directives are read from the agent with the rest; a failed read shows on the card instead of failing the page. The card is a `<details>`, open when directives are set (with an "in use" badge), so it stays one line on a phone otherwise.
 - The records `<Table>`:
   - `layout="auto"` so the Name column sizes to its content (the longest FQDN in the zone). Type, Prio, TTL and Actions keep their explicit widths. Content has NO width: the browser gives it the remaining row width.
   - Long TXT values (DKIM, SPF) still need an explicit max-width on the inner wrapper to force wrapping; otherwise auto layout would let the column grow unbounded and push everything else off the right side of the viewport. The content wrapper has the hard cap `maxWidth: "min(560px, 50vw)"` with `overflowWrap: "anywhere"`, so a 1000-char DKIM TXT does not widen its column. Operators see the full value wrapped inside the cell, and the raw string is also exposed via the `title` tooltip for quick copy.

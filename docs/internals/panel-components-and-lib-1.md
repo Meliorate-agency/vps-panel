@@ -255,6 +255,7 @@ Per-method notes (methods with no note here have none):
 - `files`: the visual filesystem browser behind `/files`. Every call is scoped to a named root (see the agent's `files::ROOTS`), which is also the jail: the agent canonicalises and refuses anything resolving outside it. Deletes go to a 30-day trash, never straight to `rm`.
 - `files.list`: lists one directory. `path` is relative to the root; `""` is the root.
 - `files.move`: moves items into `dest` (a directory relative to the same root). Partial success is normal: read `errors` for the ones that did not move.
+- `nginxCustom.get` / `nginxCustom.put`: read or replace the custom nginx directives of a site or app domain (`/sites/<domain>/nginx-custom`). The agent keeps them in `/etc/nginx/vps-redirects/<domain>/custom.conf`, runs `nginx -t` (rolling back on failure) and reloads; empty text removes them.
 - `redirects.put`: replaces the FULL redirect rule set for one domain. The agent rewrites `/etc/nginx/vps-redirects/<domain>/redirects.conf`, makes sure the vhost includes it, runs `nginx -t` (rolling back on failure) and reloads. An empty list removes the file. 409 when the domain has no panel-managed site or app vhost.
 - `tasks.list`, `tasks.get`: `QUICK_MS`.
 - `quickInstall.list`: lists the quick-install recipes. Pass `{ checkUpdates: true }` to also probe the registry for image updates (sets `update_available` on the n8n card). Off by default: only the `/apps` strip, which renders n8n, asks for it, so `/databases` does not pay the registry round trip.
@@ -861,7 +862,11 @@ Services are READ-ONLY in v1. Restart and stop are intentionally NOT exposed: st
 
 ## `src/lib/mcp/tools/sites.ts`
 
-The MCP tools for nginx sites on the Domains page: `sites.list`, `sites.status`, `sites.create`, `sites.update`. No site delete is exposed.
+The MCP tools for nginx sites on the Domains page: `sites.list`, `sites.status`, `sites.create`, `sites.update`, `sites.get_nginx_custom`, `sites.set_nginx_custom`. No site delete is exposed.
+
+### `sites.get_nginx_custom`, `sites.set_nginx_custom`
+
+Read and replace the custom nginx directives of a site or app domain (see `agent/src/handlers/nginx_custom.rs`). `set` takes the whole text (empty removes it); the agent refuses text that nginx -t rejects and keeps the old config. `get` is read-only; `set` is marked destructive and idempotent in the registry.
 
 ### `routeArgs`
 

@@ -10,14 +10,14 @@ When you change a file, update its section in the same change. A new file gets a
 - [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md): 6 files, from `agent/src/handlers/backups.rs` to `agent/src/handlers/dns_check.rs`
 - [agent-docker-files-firewall-network.md](agent-docker-files-firewall-network.md): 6 files, from `agent/src/handlers/docker_apps.rs` to `agent/src/handlers/logs.rs`
 - [agent-mail.md](agent-mail.md): 3 files, from `agent/src/handlers/mail.rs` to `agent/src/handlers/mail_check.rs`
-- [agent-mail-ip-nginx-panel-access.md](agent-mail-ip-nginx-panel-access.md): 5 files, from `agent/src/handlers/mail_ip.rs` to `agent/src/handlers/panel_access.rs`
+- [agent-mail-ip-nginx-panel-access.md](agent-mail-ip-nginx-panel-access.md): 6 files, from `agent/src/handlers/mail_ip.rs` to `agent/src/handlers/panel_access.rs`
 - [agent-postgres-privacy.md](agent-postgres-privacy.md): 3 files, from `agent/src/handlers/postgres.rs` to `agent/src/handlers/privacy_subject.rs`
 - [agent-quick-install-sites.md](agent-quick-install-sites.md): 4 files, from `agent/src/handlers/quick_install.rs` to `agent/src/handlers/sites.rs`
 - [agent-ssh-ssl-swap-system.md](agent-ssh-ssl-swap-system.md): 4 files, from `agent/src/handlers/ssh.rs` to `agent/src/handlers/system.rs`
 - [agent-services-and-runtime.md](agent-services-and-runtime.md): 9 files, from `agent/src/handlers/systemd.rs` to `agent/src/server_ip.rs`
 - [agent-snapshots.md](agent-snapshots.md): 12 files, from `agent/src/snapshot/archive.rs` to `agent/src/validate.rs`
 - [panel-pages-1.md](panel-pages-1.md): 66 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
-- [panel-pages-2.md](panel-pages-2.md): 84 files, from `src/app/(panel)/domains/[domain]/RecordForm.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
+- [panel-pages-2.md](panel-pages-2.md): 85 files, from `src/app/(panel)/domains/[domain]/NginxCustomForm.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
 - [panel-pages-3-and-components.md](panel-pages-3-and-components.md): 60 files, from `src/app/(panel)/tasks/[id]/LiveTaskLog.tsx` to `src/components/StatusBadge/StatusBadge.module.css`
 - [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 41 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
 - [panel-lib-2.md](panel-lib-2.md): 36 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
@@ -54,6 +54,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/handlers/mail_log.rs` | [agent-mail-ip-nginx-panel-access.md](agent-mail-ip-nginx-panel-access.md) |
 | `agent/src/handlers/mod.rs` | [agent-mail-ip-nginx-panel-access.md](agent-mail-ip-nginx-panel-access.md) |
 | `agent/src/handlers/nginx.rs` | [agent-mail-ip-nginx-panel-access.md](agent-mail-ip-nginx-panel-access.md) |
+| `agent/src/handlers/nginx_custom.rs` | [agent-mail-ip-nginx-panel-access.md](agent-mail-ip-nginx-panel-access.md) |
 | `agent/src/handlers/panel_access.rs` | [agent-mail-ip-nginx-panel-access.md](agent-mail-ip-nginx-panel-access.md) |
 | `agent/src/handlers/postgres.rs` | [agent-postgres-privacy.md](agent-postgres-privacy.md) |
 | `agent/src/handlers/privacy.rs` | [agent-postgres-privacy.md](agent-postgres-privacy.md) |
@@ -153,6 +154,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/domains/[domain]/EditRecordRow.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/domains/[domain]/EditRoutingForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/domains/[domain]/Ipv6Card.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/domains/[domain]/NginxCustomForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/domains/[domain]/RecordForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/domains/[domain]/ipv6Card.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/domains/[domain]/page.tsx` | [panel-pages-2.md](panel-pages-2.md) |

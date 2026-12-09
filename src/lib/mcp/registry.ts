@@ -31,6 +31,7 @@ const READ_ONLY_TOOLS = new Set([
   "domains.ipv6",
   "sites.list",
   "sites.status",
+  "sites.get_nginx_custom",
   "networks.status",
   "ssl.list",
   "mail.list_domains",
@@ -69,6 +70,7 @@ const DESTRUCTIVE_TOOLS = new Set([
   "privacy.set",
   "privacy.subject_erase",
   "sites.update",
+  "sites.set_nginx_custom",
 ]);
 
 const IDEMPOTENT_TOOLS = new Set([
@@ -84,6 +86,7 @@ const IDEMPOTENT_TOOLS = new Set([
   "mail.set_default_ip_protocol",
   "mail.set_domain_ip_preference",
   "privacy.set",
+  "sites.set_nginx_custom",
   "ssl.renew",
 ]);
 

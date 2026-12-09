@@ -911,6 +911,10 @@ Removing a bound slot would leave the app's unit listening for a vhost that no l
 
 Changes an existing site's mode, port, folder, Force www and SSL. Cannot change to `dns_only`. For a name bound to an app, the mode must stay `port` with the same port: the bound app's unit carries this port, and changing it here would desync the two; moving the app (its Domain form) is the supported path. After the agent accepted, the `sites` row is updated. When the agent started an SSL task, `last_ssl_error` is cleared and the task is followed with `pollSslTaskAndReconcile` like create does, so the row flips to valid or to "failed + Retry" instead of "issuing..." forever.
 
+### `saveNginxCustomAction`
+
+Saves the custom nginx directives of a domain through the agent (`agent.nginxCustom.put`), which tests them with `nginx -t` and keeps the old config when nginx refuses. Admin only; more than 32 KB is refused before the agent call. Audited as `sites.set_nginx_custom` with the text as the request, ok or error. The agent's message is passed through without its `invalid input: ` / `conflict: ` prefix. Returns the stored text as `data.directives`.
+
 ### `renewSslAction`
 
 Renews through the agent and clears `last_ssl_error`.

@@ -716,6 +716,36 @@ Bring the access-log format to the two settings: write, test, reload. Returns `O
 - `apply_and_settle` (helper): apply, then give nginx the 700 ms it takes to start the workers that log the new way.
 - `a_real_nginx_logs_masked_addresses_and_no_query_strings_and_is_put_back` (ignored, root only: needs a running nginx with the stock nginx.conf and changes its configuration for a moment): run on a disposable machine, by itself (the ignored privacy tests share the one nginx): `cargo test -- --ignored a_real_nginx`. It rewrites /etc/nginx/nginx.conf and reloads nginx several times, and puts everything back. In a container without systemd, put a `systemctl` on PATH that runs `nginx -s reload` for `reload nginx`. It uses a test vhost on port 18088 where `$remote_addr` comes from an `X-Test-Addr` header (so IPv6 clients can be tried on a machine without IPv6), and a hand-written vhost on 18089 with a log of its own. It proves: off is nginx's own format with nothing of ours on disk; masked and stripped logs each request once in that form; the hand-written vhost is found, not rewritten, and logs in full; every shape of IPv6 address and IPv4 matches `mask_ip`; each setting alone; a configuration nginx refuses (a broken drop-in) puts both files back as they were, to the modification time; off again restores the stock file to the byte and the stock line format.
 
+## `agent/src/handlers/nginx_custom.rs`
+
+Custom nginx directives per site or app domain (Domains > <domain> > Custom nginx directives, MCP `sites.get_nginx_custom` / `sites.set_nginx_custom`). `GET` and `PUT /sites/{domain}/nginx-custom`.
+
+The text lives on disk only, in `/etc/nginx/vps-redirects/<domain>/custom.conf`: there is no panel.db copy. That folder is already included (`include /etc/nginx/vps-redirects/<domain>/*.conf;`) right after `server_name <domain>;` in the port 80 and port 443 server blocks of every panel-written site and app vhost, so the directives are in server context, survive every vhost re-render (routing, SSL issue or removal), and ride along in server snapshots, whose config section already carries `vps-redirects`. They are removed with the domain's vhost through `redirects::remove_domain_files` (site delete, app removed or moved to another domain, the name taken by the panel host). The `www.<domain>` redirect blocks do not include them.
+
+On an SSL site the port 80 block also gets them; its `location /` only redirects to https, but an extra `location` there is served over plain http too. `location /` itself cannot be added (nginx refuses a duplicate location).
+
+### `MAX_BYTES`, `HEADER`, `conf_path`
+
+32 KiB. The file starts with a two-line `# Managed by vps-panel` header that `strip_header` takes off again, so the panel shows exactly what was saved. `conf_path` is `<redirects::domain_dir>/custom.conf`.
+
+### `normalise`, `check_braces`
+
+CRLF and CR become LF, leading blank lines and trailing whitespace are trimmed. Refused: more than `MAX_BYTES`, a NUL byte, an unclosed quote, and braces that do not balance outside quotes and comments. A `}` that would close more than the text opened is refused with its line number: it would end the site's server block and let the rest of the text sit at http level, where `nginx -t` could accept it (for example a whole extra `server {}`).
+
+### `clean_nginx_error`, `nginx_rejection`
+
+A refused `nginx -t` becomes an invalid-input error, "nginx -t refused the custom directives, so nothing was changed: <reason>", where the reason is nginx's stderr without the timestamp, level and pid prefix and without the "configuration file ... test failed" summary line. The reason names the file and line nginx stopped at (the custom file, or the vhost line it collides with).
+
+### `get`
+
+The saved text without the header, `""` when there is no file. Works for any safe domain name, also one with no vhost.
+
+### `put`
+
+Replaces the text. The panel host is refused (its vhost has no such include). Empty text removes the file (and the folder when nothing else is in it), tests and reloads; the file is put back if nginx refuses. Otherwise `redirects::find_vhost` must find a panel-owned site or app vhost, the include is injected with `redirects::with_include` when an older vhost lacks it, the file is written, and `nginx -t` runs. When it fails, the previous file (or none, and the folder when this call created it) and the previous vhost are put back and nginx is not reloaded. On success `systemctl reload nginx`. Answers with the saved text, as `get`.
+
+Tests: braces inside quotes, comments and `$`-regex counts pass while closing the server block, an unclosed block and an unclosed quote are refused; header round trip and line-ending normalisation; size and NUL limits; nginx error cleanup; the file sits in the folder the vhosts include.
+
 ## `agent/src/handlers/panel_access.rs`
 
 Panel access allowlist (Settings > Panel access): which client addresses nginx lets through to the panel, the MCP endpoint included. Every server block of the panel vhost includes `ACCESS_CONF`; with no entries the file only holds a comment and nothing is restricted. The setting used to be stored and never applied. Locked out (a new home IP)? On the server: `vps-panel-agent access-reset`.
