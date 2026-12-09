@@ -227,6 +227,8 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/settings/ThemeForm.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/ThemeForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/TimezoneForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/TimezonePicker.module.css` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/TimezonePicker.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/ipv6.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/mailIp.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/mailIpParts.tsx` | [panel-pages-2.md](panel-pages-2.md) |
