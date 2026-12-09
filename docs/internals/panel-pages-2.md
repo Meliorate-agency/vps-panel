@@ -868,14 +868,41 @@ A miniature of the panel: that theme's accent gradient on that theme's own card 
 
 ## `src/app/(panel)/settings/TimezoneForm.tsx`
 
-### `COMMON_ZONES`
-
-A curated list of common IANA zones. Operators can still type any other IANA name into the input; the server validates it via `Intl`.
-
 ### `TimezoneForm`
 
+- The zone itself is picked with `TimezonePicker`; the server still validates whatever arrives via `Intl`.
 - `browserTz`: read once on mount from `Intl.DateTimeFormat().resolvedOptions().timeZone`. Some old browsers do not expose `.timeZone`; that is fine, the value is left `null` (the error is swallowed on purpose).
-- The local `tz` state is synced with the server's saved `value` after `revalidatePath`; otherwise the input stays on whatever the user typed last, including an invalid value that the server rejected.
+- The local `tz` state is synced with the server's saved `value` after `revalidatePath`; otherwise the picker stays on whatever the user chose last, including a value that the server rejected.
+
+## `src/app/(panel)/settings/TimezonePicker.module.css`
+
+Settings > Panel > timezone dropdown. Colours come from the theme variables only.
+
+- `.popover` uses `--bg-elev-solid`, not `--bg-elev`, so the rows under it never show through.
+- `.option[aria-selected="true"]`: the saved zone gets an inset accent rail; `[data-active]` (keyboard / hover position) gets the tinted background, so the two can be told apart when they differ.
+
+## `src/app/(panel)/settings/TimezonePicker.tsx`
+
+### `FALLBACK_ZONES`
+
+Used only when the browser has no `Intl.supportedValuesOf("timeZone")`.
+
+### `allZoneNames`
+
+Every zone the browser knows, sorted, with `UTC` pinned first (some engines leave it out of `supportedValuesOf`).
+
+### `describe`
+
+Builds one row: the `UTC+hh:mm` offset (from `longOffset`, with bare `GMT` shown as `UTC+00:00`), the long name ("Central European Standard Time"), the lowercase text that search matches against, and `offsetKeys`, every spelling of the offset an operator might type. Offsets are matched whole against those keys, so `+1` finds `+01:00` zones but not `+10:00`.
+
+### `TimezonePicker`
+
+- The zone list is built in an effect after mount, never during render: offsets and names come from the browser's ICU data, and computing them on the server could differ and break hydration.
+- The submitted value is a hidden `<input name>`, so the form and server action are unchanged.
+- Search terms are ANDed. A term shaped like an offset (`+1`, `utc+5:30`, `gmt-03`) matches `offsetKeys`; a bare `utc` / `gmt` matches everything (every row is labelled UTC); anything else is a substring of the zone name (underscores and slashes read as spaces) or its long name.
+- Enter in the search box is prevented so it picks the highlighted row instead of submitting the form. Escape closes and returns focus to the trigger; a mousedown outside closes without moving focus.
+- Rows call `preventDefault` on mousedown so clicking one does not blur the search box before the click lands.
+- A saved value that is not in the browser's list (an alias like `Asia/Calcutta`) still shows on the trigger, with its offset from `describe`.
 
 ## `src/app/(panel)/settings/ipv6.module.css`
 

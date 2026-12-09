@@ -2,37 +2,9 @@
 
 import { useActionState, useEffect, useState } from "react";
 import styles from "@/components/page.module.css";
+import TimezonePicker from "./TimezonePicker";
 
 type Result = { ok: true } | { ok: false; error: string };
-
-const COMMON_ZONES = [
-  "UTC",
-  "Europe/Berlin",
-  "Europe/London",
-  "Europe/Paris",
-  "Europe/Madrid",
-  "Europe/Rome",
-  "Europe/Amsterdam",
-  "Europe/Warsaw",
-  "Europe/Athens",
-  "Europe/Moscow",
-  "America/New_York",
-  "America/Chicago",
-  "America/Denver",
-  "America/Los_Angeles",
-  "America/Sao_Paulo",
-  "America/Toronto",
-  "Asia/Tokyo",
-  "Asia/Shanghai",
-  "Asia/Singapore",
-  "Asia/Hong_Kong",
-  "Asia/Seoul",
-  "Asia/Dubai",
-  "Asia/Kolkata",
-  "Australia/Sydney",
-  "Australia/Melbourne",
-  "Pacific/Auckland",
-];
 
 export default function TimezoneForm({
   value,
@@ -89,30 +61,14 @@ export default function TimezoneForm({
   return (
     <form action={formAction}>
       <div className={styles.formRow}>
-        <label className={styles.field}>
-          Timezone
-          <input
-            name="timezone"
-            list="timezone-list"
-            className={styles.input}
-            value={tz}
-            onChange={(e) => setTz(e.target.value)}
-            placeholder="UTC"
-            required
-            autoComplete="off"
-          />
-          <datalist id="timezone-list">
-            {COMMON_ZONES.map((z) => (
-              <option key={z} value={z} />
-            ))}
-          </datalist>
+        <div className={styles.field}>
+          <span>Timezone</span>
+          <TimezonePicker name="timezone" value={tz} onChange={setTz} />
           <span className={styles.muted} style={{ fontSize: 12, marginTop: 4 }}>
-            IANA timezone name. Pick from the dropdown or type any valid one
-            (e.g. <span className={styles.code}>Africa/Cairo</span>). Saved
-            value is used for the top-bar clock and the audit log&apos;s day
-            grouping.
+            Search by city, region, zone name or UTC offset. Saved value is
+            used for the top-bar clock and the audit log&apos;s day grouping.
           </span>
-        </label>
+        </div>
       </div>
 
       <div
