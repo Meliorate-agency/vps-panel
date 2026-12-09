@@ -4,6 +4,9 @@ import { agent, type UpdateCheckResult } from "@/lib/agent";
 import { requireAdmin, requireSession } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { agentErrorMessage } from "@/lib/redirects";
+import { setSetting } from "@/lib/settings";
+import { PANEL_AUTO_UPDATE_KEY } from "@/lib/panelAutoUpdate";
+import { revalidatePath } from "next/cache";
 
 export type CheckResult =
   | { ok: true; data: UpdateCheckResult }
@@ -44,4 +47,17 @@ export async function triggerUpdateAction(): Promise<TriggerResult> {
     });
     return { ok: false, error: msg };
   }
+}
+
+export async function setPanelAutoUpdateAction(enabled: boolean): Promise<void> {
+  const s = await requireAdmin();
+  setSetting(PANEL_AUTO_UPDATE_KEY, enabled ? "1" : "0");
+  writeAudit({
+    actorId: s.userId,
+    action: "settings.set",
+    target: PANEL_AUTO_UPDATE_KEY,
+    result: "ok",
+    message: enabled ? "on" : "off",
+  });
+  revalidatePath("/settings");
 }

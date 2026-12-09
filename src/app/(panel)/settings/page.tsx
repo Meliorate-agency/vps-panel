@@ -67,6 +67,9 @@ import SettingsTabs from "./SettingsTabs";
 import MailIpSection, { loadMailIpSettings } from "./MailIpSection";
 import PrivacySection, { loadPrivacy } from "./PrivacySection";
 import Ipv6Section, { loadIpv6Status } from "./Ipv6Section";
+import PanelAutoUpdateForm from "./PanelAutoUpdateForm";
+import { getPanelAutoUpdateStatus } from "@/lib/panelAutoUpdate";
+import { setPanelAutoUpdateAction } from "@/server-actions/update";
 
 export const dynamic = "force-dynamic";
 
@@ -101,6 +104,7 @@ export default async function SettingsPage() {
   const mailIp = await loadMailIpSettings();
   const privacy = await loadPrivacy();
   const ipv6 = await loadIpv6Status();
+  const autoUpdate = getPanelAutoUpdateStatus();
   const pdnsZones = await agent.dns.listZones().catch(() => []);
   const panelHostCertStatus = config.panelHost
     ? await agent.sites
@@ -125,7 +129,7 @@ export default async function SettingsPage() {
         {
           id: "panel",
           label: "Panel",
-          anchors: ["panel-host", "uploads"],
+          anchors: ["panel-host", "panel-updates", "uploads"],
           content: (
             <>
             <div className={styles.section} id="panel-host">
@@ -153,6 +157,22 @@ export default async function SettingsPage() {
                       completeAction={completePanelHostSetupAction}
                       managedZones={pdnsZones.map((z) => z.name)}
                       certStatus={panelHostCertStatus}
+                    />
+                  </div>
+
+            <div className={styles.section} id="panel-updates">
+                    <h2 className={styles.sectionTitle}>Panel updates</h2>
+                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                      Once a day the panel checks GitHub for a new version and, when there is
+                      one, installs it by itself, the same as pressing Update in the top bar. The
+                      panel restarts for about half a minute during an update, and a failed update
+                      is rolled back to the version that was running. A check waits while other
+                      tasks are running. Turn this off to update only by hand.
+                    </p>
+                    <PanelAutoUpdateForm
+                      status={autoUpdate}
+                      canManage={session?.role === "admin"}
+                      action={setPanelAutoUpdateAction}
                     />
                   </div>
 

@@ -212,6 +212,8 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/settings/MailIpSection.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/McpTokenForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/NameserverPairForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/PanelAutoUpdateForm.module.css` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/PanelAutoUpdateForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PanelHostForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PrivacyLogsForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PrivacyLookupsForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
@@ -358,6 +360,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/quickInstallRecipes.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/rateLimit.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/redirects.ts` | [panel-lib-2.md](panel-lib-2.md) |
+| `src/lib/panelAutoUpdate.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/serverAddress.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/serverSnapshots/links.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/serverSnapshots/passphrase.ts` | [panel-lib-2.md](panel-lib-2.md) |

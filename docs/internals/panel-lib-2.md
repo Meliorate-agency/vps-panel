@@ -1124,3 +1124,7 @@ Moves (or unassigns) an app to/from a folder; `folderId === null` puts the app b
 ### `toggleAppFolderCollapsedAction`
 
 Toggles the folder's `collapsed` flag. Persisted so the UI state survives a page refresh or a different session. Returns void because the UI does not need confirmation: `revalidatePath` re-renders with the new row.
+
+## `src/lib/panelAutoUpdate.ts`
+
+`PANEL_AUTO_UPDATE_KEY` = `panel.auto_update`. `getPanelAutoUpdateStatus()` reads it (on unless `"0"`) and what the agent's `auto_update_loop` saved: `panel.auto_update.checked_at` (unix seconds, formatted in the panel timezone), `.result` and `.task`.

@@ -67,6 +67,7 @@ async fn serve() -> Result<()> {
 
     tokio::spawn(handlers::ssl::renewal_loop(state.clone()));
     tokio::spawn(handlers::system::finalize_self_update(state.clone()));
+    tokio::spawn(handlers::system::auto_update_loop(state.clone()));
     handlers::files::ensure_drive_dir().await;
     handlers::apps::ensure_app_unit_defaults().await;
     tokio::spawn(handlers::apps::recover_interrupted_builds(state.clone()));
