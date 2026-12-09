@@ -882,7 +882,8 @@ A miniature of the panel: that theme's accent gradient on that theme's own card 
 
 Settings > Panel > timezone dropdown. Colours come from the theme variables only.
 
-- `.popover` uses `--bg-elev-solid`, not `--bg-elev`, so the rows under it never show through.
+- `.popover` uses `--bg-elev-solid`, not `--bg-elev`, so the rows under it never show through. `[data-up]` flips it above the trigger.
+- `.list` caps at `min(300px, 45vh)` so the popup fits a phone screen whichever way it opens.
 - `.option[aria-selected="true"]`: the saved zone gets an inset accent rail; `[data-active]` (keyboard / hover position) gets the tinted background, so the two can be told apart when they differ.
 
 ## `src/app/(panel)/settings/TimezonePicker.tsx`
@@ -902,6 +903,7 @@ Builds one row: the `UTC+hh:mm` offset (from `longOffset`, with bare `GMT` shown
 ### `TimezonePicker`
 
 - The zone list is built in an effect after mount, never during render: offsets and names come from the browser's ICU data, and computing them on the server could differ and break hydration.
+- `dropUp`: measured when the popup opens. It opens upward only when there is under 380px below the trigger and more room above.
 - The submitted value is a hidden `<input name>`, so the form and server action are unchanged.
 - Search terms are ANDed. A term shaped like an offset (`+1`, `utc+5:30`, `gmt-03`) matches `offsetKeys`; a bare `utc` / `gmt` matches everything (every row is labelled UTC); anything else is a substring of the zone name (underscores and slashes read as spaces) or its long name.
 - Enter in the search box is prevented so it picks the highlighted row instead of submitting the form. Escape closes and returns focus to the trigger; a mousedown outside closes without moving focus.

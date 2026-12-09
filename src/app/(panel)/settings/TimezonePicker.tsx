@@ -121,6 +121,7 @@ export default function TimezonePicker({
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const [zones, setZones] = useState<Zone[] | null>(null);
+  const [dropUp, setDropUp] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -165,6 +166,13 @@ export default function TimezonePicker({
     setQuery("");
     const idx = (zones ?? []).findIndex((z) => z.name === value);
     setActive(idx >= 0 ? idx : 0);
+    // Open upward only when the space below can't fit the popup and the
+    // space above is bigger, e.g. the setting scrolled near the bottom.
+    const r = triggerRef.current?.getBoundingClientRect();
+    if (r) {
+      const below = window.innerHeight - r.bottom;
+      setDropUp(below < 380 && r.top > below);
+    }
     setOpen(true);
   };
 
@@ -273,12 +281,23 @@ export default function TimezonePicker({
       </button>
 
       {open && (
-        <div className={styles.popover}>
+        <div className={styles.popover} data-up={dropUp || undefined}>
+          <div className={styles.searchWrap}>
+            <svg
+              className={styles.searchIcon}
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              aria-hidden="true"
+            >
+              <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+              <path d="M10.5 10.5 14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
           <input
             ref={searchRef}
             type="text"
             className={styles.search}
-            placeholder="Search city, region or offset (e.g. Zagreb, +1)"
+            placeholder="Search city or offset…"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -295,6 +314,7 @@ export default function TimezonePicker({
             autoComplete="off"
             spellCheck={false}
           />
+          </div>
           <ul
             id={listId}
             ref={listRef}
