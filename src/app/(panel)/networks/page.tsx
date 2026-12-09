@@ -4,9 +4,9 @@ import styles from "@/components/page.module.css";
 import { config } from "@/lib/config";
 import { getSetting } from "@/lib/settings";
 import { nodeIdentity, ownUrl } from "@/lib/networks/identity";
-import { HEARTBEAT_MS, type PeerStats } from "@/lib/networks/protocol";
+import { HEARTBEAT_MS, type McpState, type PeerStats } from "@/lib/networks/protocol";
 import { serverLocations, type ServerLocation } from "@/lib/networks/geo";
-import { ownStats } from "@/lib/networks/stats";
+import { ownMcp, ownStats } from "@/lib/networks/stats";
 import { listOpenInvites, networksView, type MemberView, type NetworkView } from "@/lib/networks/store";
 import {
   createInviteAction,
@@ -37,6 +37,30 @@ const STATUS = {
   self: { text: "this server", tone: "info" },
 } as const;
 
+const MCP = {
+  full: { text: "on (full)", tone: "ok", hint: "The MCP endpoint is on with a full-access token." },
+  read: { text: "on (read)", tone: "info", hint: "The MCP endpoint is on with a read-only token." },
+  off: { text: "off", tone: "muted", hint: "No MCP token is set, so the MCP endpoint is off." },
+} as const;
+
+function mcpBadge(state: McpState | undefined, known: boolean) {
+  if (!state) {
+    return known ? (
+      <span className={local.nowrap} title="This server runs an older panel that does not report MCP.">
+        unknown
+      </span>
+    ) : (
+      "-"
+    );
+  }
+  const b = MCP[state];
+  return (
+    <span title={b.hint}>
+      <StatusBadge text={b.text} tone={b.tone} />
+    </span>
+  );
+}
+
 function ago(ms: number | null, now: number): string {
   if (!ms) return "never";
   const s = Math.max(0, Math.round((now - ms) / 1000));
@@ -60,9 +84,11 @@ function memberRow(
   m: MemberView,
   now: number,
   mine: PeerStats | null,
+  myMcp: McpState,
   loc: ServerLocation | null,
 ) {
   const stats = m.self ? mine : m.stats;
+  const mcp = m.self ? myMcp : stats?.mcp;
   const status = STATUS[m.status];
   const rtt = m.self ? "" : m.rttMs !== null && !m.error && m.status !== "offline" ? `${m.rttMs} ms` : "-";
   return {
@@ -97,6 +123,7 @@ function memberRow(
       </div>
     ),
     seen: m.self ? "" : <span className={local.nowrap}>{ago(m.lastSeen, now)}</span>,
+    mcp: mcpBadge(mcp, stats !== null),
     load: <span className={local.nowrap}>{stats ? `${stats.load1.toFixed(2)} / ${stats.cpus}` : "-"}</span>,
     mem: stats ? `${stats.mem}%` : "-",
     disk: stats ? `${stats.disk}%` : "-",
@@ -118,12 +145,14 @@ function NetworkCard({
   net,
   now,
   mine,
+  myMcp,
   ownAddress,
   locations,
 }: {
   net: NetworkView;
   now: number;
   mine: PeerStats | null;
+  myMcp: McpState;
   ownAddress: string | null;
   locations: Map<string, ServerLocation | null>;
 }) {
@@ -179,13 +208,14 @@ function NetworkCard({
           { key: "server", label: "Server", width: "260px" },
           { key: "latency", label: "Latency", width: "150px" },
           { key: "seen", label: "Last seen", width: "110px" },
+          { key: "mcp", label: "MCP", width: "110px" },
           { key: "load", label: "Load / CPUs", width: "120px" },
           { key: "mem", label: "Memory", width: "90px" },
           { key: "disk", label: "Disk", width: "80px" },
           { key: "uptime", label: "Uptime", width: "100px" },
           { key: "actions", label: "", width: "110px" },
         ]}
-        rows={net.members.map((m) => memberRow(net, m, now, mine, locations.get(m.url) ?? null))}
+        rows={net.members.map((m) => memberRow(net, m, now, mine, myMcp, locations.get(m.url) ?? null))}
         rowKey={(_, i) => net.members[i].key}
       />
       {invites.length > 0 && (
@@ -213,6 +243,7 @@ export default async function NetworksPage() {
   const now = Date.now();
   const networks = networksView(now);
   const mine = networks.length > 0 ? await ownStats() : null;
+  const myMcp = ownMcp();
   const locations = serverLocations(networks.flatMap((n) => n.members.map((m) => m.url)));
 
   return (
@@ -238,6 +269,8 @@ export default async function NetworksPage() {
           <dl className={local.facts}>
             <dt>Address</dt>
             <dd>{own.url ? <span className={styles.code}>{own.url}</span> : <span className={styles.muted}>none yet</span>}</dd>
+            <dt>MCP</dt>
+            <dd>{mcpBadge(myMcp, true)}</dd>
             <dt>Key fingerprint</dt>
             <dd>
               <span className={styles.code}>{id.fingerprint}</span>
@@ -264,7 +297,7 @@ export default async function NetworksPage() {
         </div>
       ) : (
         networks.map((net) => (
-          <NetworkCard key={net.id} net={net} now={now} mine={mine} ownAddress={own.url} locations={locations} />
+          <NetworkCard key={net.id} net={net} now={now} mine={mine} myMcp={myMcp} ownAddress={own.url} locations={locations} />
         ))
       )}
     </ActionDialogs>
