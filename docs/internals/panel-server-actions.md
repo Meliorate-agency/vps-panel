@@ -913,7 +913,7 @@ Changes an existing site's mode, port, folder, Force www and SSL. Cannot change 
 
 ### `saveNginxCustomAction`
 
-Saves the custom nginx directives of a domain through the agent (`agent.nginxCustom.put`), which tests them with `nginx -t` and keeps the old config when nginx refuses. Admin only; more than 32 KB is refused before the agent call. Audited as `sites.set_nginx_custom` with the text as the request, ok or error. The agent's message is passed through without its `invalid input: ` / `conflict: ` prefix. Returns the stored text as `data.directives`.
+Saves the custom nginx directives of a domain through the agent (`agent.nginxCustom.put`), which tests them with `nginx -t` and keeps the old config when nginx refuses. Admin only; more than 32 KB is refused before the agent call. Audited as `sites.set_nginx_custom` with the text as the request, ok or error. The agent's message is passed through without its `invalid input: ` / `conflict: ` prefix. Revalidates the domain page and the app pages (the card is on both). Returns the stored text as `data.directives`.
 
 ### `renewSslAction`
 

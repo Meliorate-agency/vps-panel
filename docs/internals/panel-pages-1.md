@@ -397,6 +397,7 @@ The app detail page (`AppDetailPage`) for panel-managed, external and Docker app
 - External branch, `notDeployed = !app.active`: the panel writes the app row only on Deploy, so an app pulled / installed / built from the deploy form but not deployed yet lands here too. Without a unit of its own it is that, not someone else's app; the section is titled "Finish deploying" instead of "Set up panel management".
 - External branch: the deploy form carries the Project env files editor itself once the folder has code; a second editor on this page showed every file twice, so there is none.
 - Docker branch, `canManage` / `env`: the env file holds secrets, so it is read for admins only, who are also the only ones the settings form would let save.
+- `<NginxCustomCard>` (from the domain page's folder) sits under the Domain card of Node and Docker apps that have a domain: the same custom nginx directives editor as on `/domains/<domain>`, for the app's vhost.
 - The two-card grids use `gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))"`: side by side while both fit, one above the other on a phone.
 
 ## `src/app/(panel)/apps/new/DeployForm.tsx`

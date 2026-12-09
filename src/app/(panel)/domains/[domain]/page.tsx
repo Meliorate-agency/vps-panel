@@ -25,13 +25,11 @@ import {
   renewSslAction,
   retrySslAction,
   siteFormDispatchAction,
-  saveNginxCustomAction,
 } from "@/server-actions/sites";
 import RecordForm from "./RecordForm";
 import EditRecordRow from "./EditRecordRow";
 import EditRoutingForm from "./EditRoutingForm";
-import NginxCustomForm from "./NginxCustomForm";
-import { agentErrorMessage } from "@/lib/redirects";
+import NginxCustomCard from "./NginxCustomCard";
 import EnableDnsForm from "./EnableDnsForm";
 import AddDomainForm from "../AddDomainForm";
 import ReconcileButton from "./ReconcileButton";
@@ -92,7 +90,7 @@ export default async function DomainDetailPage({
       .get(`%.${domain.replace(/[%_]/g, "\\$&")}`, domain) as { n: number }
   ).n;
 
-  const [siteStatus, records, allZones, nginxCustom] = await Promise.all([
+  const [siteStatus, records, allZones] = await Promise.all([
     site
       ? agent.sites.status(domain).catch<SiteStatus>(() => ({
           cert_exists: false,
@@ -102,12 +100,6 @@ export default async function DomainDetailPage({
       : Promise.resolve(null),
     dnsZone ? agent.dns.listRecords(domain).catch(() => []) : Promise.resolve([]),
     agent.dns.listZones().catch(() => []),
-    site
-      ? agent.nginxCustom
-          .get(domain)
-          .then((r) => ({ directives: r.directives, error: null as string | null }))
-          .catch((e: unknown) => ({ directives: "", error: agentErrorMessage(e) }))
-      : Promise.resolve(null),
   ]);
   const zoneExistsInPdns = dnsZone
     ? true
@@ -179,31 +171,7 @@ export default async function DomainDetailPage({
         )}
       </div>
 
-      {site && nginxCustom && (
-        <div className={styles.section}>
-          <details open={nginxCustom.directives.trim() !== ""}>
-            <summary style={{ cursor: "pointer", minHeight: 32 }}>
-              <h2 className={styles.sectionTitle} style={{ margin: 0, display: "inline" }}>
-                Custom nginx directives
-              </h2>
-              {nginxCustom.directives.trim() !== "" && (
-                <span style={{ marginLeft: 8 }}>
-                  <StatusBadge text="in use" tone="ok" />
-                </span>
-              )}
-            </summary>
-            <div style={{ marginTop: 12 }}>
-              <NginxCustomForm
-                key={domain}
-                domain={domain}
-                initialDirectives={nginxCustom.directives}
-                readError={nginxCustom.error}
-                action={saveNginxCustomAction.bind(null, domain)}
-              />
-            </div>
-          </details>
-        </div>
-      )}
+      {site && <NginxCustomCard domain={domain} />}
 
       {dnsZone && (
         <Ipv6Card

@@ -799,6 +799,7 @@ export async function saveNginxCustomAction(
       result: "ok",
     });
     revalidatePath(`/domains/${domain}`);
+    revalidatePath("/apps/[name]", "page");
     return { ok: true, data: { directives: saved.directives } };
   } catch (e: unknown) {
     const msg = agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
