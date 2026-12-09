@@ -1,10 +1,24 @@
 import "server-only";
 import { agent } from "../agent";
-import type { PeerStats } from "./protocol";
+import { getMcpTokenInfo } from "../mcpToken";
+import type { McpState, PeerStats } from "./protocol";
 
 type Cache = { at: number; stats: Promise<PeerStats | null> };
 
-export function ownStats(): Promise<PeerStats | null> {
+export async function ownStats(): Promise<PeerStats | null> {
+  const stats = await cachedStats();
+  return stats ? { ...stats, mcp: ownMcp() } : null;
+}
+
+export function ownMcp(): McpState {
+  try {
+    return getMcpTokenInfo()?.scope ?? "off";
+  } catch {
+    return "off";
+  }
+}
+
+function cachedStats(): Promise<PeerStats | null> {
   const g = globalThis as { __vpsnetStats?: Cache };
   const c = g.__vpsnetStats;
   if (c && Date.now() - c.at < 8_000) return c.stats;
