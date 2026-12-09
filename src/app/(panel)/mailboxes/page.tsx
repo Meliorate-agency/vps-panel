@@ -243,9 +243,11 @@ export default async function MailboxesPage() {
         {aliases.length > 0 && (
           <div style={{ marginTop: 16 }}>
             <Table
+              scrollX="always"
+              layout="fixed"
               columns={[
-                { key: "source", label: "Address" },
-                { key: "destination", label: "Forwards to" },
+                { key: "source", label: "Address", width: "260px" },
+                { key: "destination", label: "Forwards to", width: "260px" },
                 { key: "actions", label: "", width: "100px" },
               ]}
               rowKey={(_, i) => aliases[i].id}
