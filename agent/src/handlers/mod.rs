@@ -20,6 +20,7 @@ pub mod mail_check;
 pub mod mail_ip;
 pub mod mail_log;
 pub mod nginx;
+pub mod nginx_custom;
 pub mod panel_access;
 pub mod postgres;
 pub mod privacy;
@@ -99,6 +100,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/sites/{domain}/status", get(sites::status))
         .route("/redirects/{domain}", put(redirects::put))
+        .route(
+            "/sites/{domain}/nginx-custom",
+            get(nginx_custom::get).put(nginx_custom::put),
+        )
         .route("/services", get(systemd::list_services))
         .route(
             "/services/{unit}/{action}",

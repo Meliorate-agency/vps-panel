@@ -8,6 +8,7 @@ import { requireAdmin } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { config } from "@/lib/config";
 import { db } from "@/lib/db";
+import { agentErrorMessage } from "@/lib/redirects";
 import { pollSslTaskAndReconcile } from "@/lib/sslReconciler";
 import type { SslTaskResult } from "@/lib/sslTaskResult";
 import {
@@ -776,4 +777,40 @@ export async function installSslAction(domain: string): Promise<ActionResult> {
   }
   revalidatePath("/domains");
   return { ok: true };
+}
+
+export async function saveNginxCustomAction(
+  domain: string,
+  _prev: ActionResult<{ directives: string }> | null,
+  fd: FormData,
+): Promise<ActionResult<{ directives: string }>> {
+  const s = await requireAdmin();
+  const directives = String(fd.get("directives") ?? "");
+  if (directives.length > 32 * 1024) {
+    return { ok: false, error: "custom directives are limited to 32 KB" };
+  }
+  try {
+    const saved = await agent.nginxCustom.put(domain, directives);
+    writeAudit({
+      actorId: s.userId,
+      action: "sites.set_nginx_custom",
+      target: domain,
+      request: { directives },
+      result: "ok",
+    });
+    revalidatePath(`/domains/${domain}`);
+    revalidatePath("/apps/[name]", "page");
+    return { ok: true, data: { directives: saved.directives } };
+  } catch (e: unknown) {
+    const msg = agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
+    writeAudit({
+      actorId: s.userId,
+      action: "sites.set_nginx_custom",
+      target: domain,
+      request: { directives },
+      result: "error",
+      message: msg,
+    });
+    return { ok: false, error: msg };
+  }
 }

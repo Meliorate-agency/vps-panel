@@ -29,6 +29,7 @@ import {
 import RecordForm from "./RecordForm";
 import EditRecordRow from "./EditRecordRow";
 import EditRoutingForm from "./EditRoutingForm";
+import NginxCustomCard from "./NginxCustomCard";
 import EnableDnsForm from "./EnableDnsForm";
 import AddDomainForm from "../AddDomainForm";
 import ReconcileButton from "./ReconcileButton";
@@ -169,6 +170,8 @@ export default async function DomainDetailPage({
           </div>
         )}
       </div>
+
+      {site && <NginxCustomCard domain={domain} />}
 
       {dnsZone && (
         <Ipv6Card

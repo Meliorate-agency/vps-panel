@@ -144,4 +144,41 @@ export const TOOLS: Tool[] = [
       return resp;
     },
   },
+  {
+    page: "Domains",
+    name: "sites.get_nginx_custom",
+    description:
+      "Read the custom nginx directives of a site or app domain: the text the panel includes inside the domain's server blocks (port 80 and 443), right after server_name. Empty when none are set.",
+    inputSchema: {
+      type: "object",
+      properties: { domain: { type: "string", description: "Site or app domain (e.g. app.example.com)." } },
+      required: ["domain"],
+      additionalProperties: false,
+    },
+    call: async (args) => agent.nginxCustom.get(requireString(args, "domain")),
+  },
+  {
+    page: "Domains",
+    name: "sites.set_nginx_custom",
+    description:
+      "Replace the custom nginx directives of a site or app domain. The text goes inside the domain's server blocks (server context, port 80 and 443), so use server-level directives such as client_max_body_size, add_header, or extra location blocks (not `location /`, which the panel already writes). Braces must balance. The panel runs nginx -t before reloading; if nginx refuses the text, the previous directives are put back, nginx is not reloaded, and the error says why. An empty string removes them. They survive routing and SSL changes, and are removed with the domain's vhost (deleting the site, or moving an app to another domain).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        domain: { type: "string", description: "Site or app domain (e.g. app.example.com)." },
+        directives: {
+          type: "string",
+          description: "The full set of directives, one per line, e.g. \"client_max_body_size 200m;\". Replaces what is there; empty removes all.",
+        },
+      },
+      required: ["domain", "directives"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const domain = requireString(args, "domain");
+      const directives = args.directives;
+      if (typeof directives !== "string") throw new Error("argument directives must be a string");
+      return agent.nginxCustom.put(domain, directives);
+    },
+  },
 ];

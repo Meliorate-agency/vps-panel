@@ -29,7 +29,7 @@ pub struct PutRedirects {
     pub rules: Vec<RedirectRule>,
 }
 
-fn domain_dir(domain: &str) -> PathBuf {
+pub(crate) fn domain_dir(domain: &str) -> PathBuf {
     PathBuf::from(format!("{REDIRECTS_ROOT}/{domain}"))
 }
 
@@ -252,7 +252,7 @@ fn loops_back(domain: &str, r: &RedirectRule) -> bool {
     path == source || path.starts_with(&format!("{source}/"))
 }
 
-fn with_include(vhost: &str, domain: &str) -> Option<String> {
+pub(crate) fn with_include(vhost: &str, domain: &str) -> Option<String> {
     let needle = format!("server_name {domain};");
     let include = include_line(domain);
     let lines: Vec<&str> = vhost.lines().collect();
@@ -284,7 +284,7 @@ fn with_include(vhost: &str, domain: &str) -> Option<String> {
     Some(s)
 }
 
-async fn find_vhost(domain: &str) -> AgentResult<PathBuf> {
+pub(crate) async fn find_vhost(domain: &str) -> AgentResult<PathBuf> {
     let site = PathBuf::from(format!("/etc/nginx/sites-available/site-{domain}"));
     if tokio::fs::try_exists(&site).await.map_err(AgentError::Io)? {
         return Ok(site);
@@ -315,10 +315,15 @@ fn nginx_rejection(e: AgentError) -> AgentError {
     }
 }
 
-pub async fn remove_domain_files(domain: &str) -> AgentResult<()> {
+async fn remove_redirects_file(domain: &str) -> AgentResult<()> {
     fs_atomic::remove_if_exists(&conf_path(domain)).await?;
     let _ = tokio::fs::remove_dir(domain_dir(domain)).await;
     Ok(())
+}
+
+pub async fn remove_domain_files(domain: &str) -> AgentResult<()> {
+    fs_atomic::remove_if_exists(&crate::handlers::nginx_custom::conf_path(domain)).await?;
+    remove_redirects_file(domain).await
 }
 
 pub async fn put(
@@ -338,7 +343,7 @@ pub async fn put(
     if req.rules.is_empty() {
         let conf = conf_path(&domain);
         let conf_before = tokio::fs::read(&conf).await.ok();
-        remove_domain_files(&domain).await?;
+        remove_redirects_file(&domain).await?;
         if let Err(e) = nginx_handler::test_config().await {
             if let Some(prev) = conf_before {
                 let _ = fs_atomic::write(&conf, &prev, 0o644).await;
@@ -381,7 +386,7 @@ pub async fn put(
                 let _ = fs_atomic::write(&conf, prev.as_bytes(), 0o644).await;
             }
             None => {
-                let _ = remove_domain_files(&domain).await;
+                let _ = remove_redirects_file(&domain).await;
             }
         }
         if vhost_after.is_some() {

@@ -4,6 +4,7 @@ import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import Table from "@/components/Table/Table";
 import styles from "@/components/page.module.css";
 import { getSession, requireSession } from "@/lib/auth";
+import NginxCustomCard from "../../domains/[domain]/NginxCustomCard";
 import {
   startAppAction,
   stopAppAction,
@@ -266,6 +267,8 @@ export default async function AppDetailPage({
           />
         </div>
 
+        {app.subdomain && <NginxCustomCard domain={app.subdomain} />}
+
         {app.docker_build && (
           <div className={styles.section}>
             <h2 className={styles.sectionTitle}>Updates</h2>
@@ -485,6 +488,8 @@ export default async function AppDetailPage({
           action={setDomain}
         />
       </div>
+
+      {app.subdomain && <NginxCustomCard domain={app.subdomain} />}
 
       <div className={styles.section}>
         <h2 className={styles.sectionTitle}>Updates</h2>

@@ -416,7 +416,7 @@ Turns a failed `nginx -t` (`AgentError::Subprocess`) into an invalid-input error
 
 ### `remove_domain_files`
 
-`pub`. Removes the per-domain include file and then its directory. Best effort on the directory (`remove_dir` only succeeds when empty): if an operator dropped extra files in there, they are left. Also called by `sites::delete`.
+`pub`. Removes the domain's custom nginx directives (`nginx_custom::conf_path`) and the redirects include file, then the directory. The redirects `PUT` itself only ever removes or restores `redirects.conf` (`remove_redirects_file`), so emptying the redirect rules leaves the custom directives alone. Best effort on the directory (`remove_dir` only succeeds when empty): if an operator dropped extra files in there, they are left. Also called by `sites::delete`.
 
 ### `put`
 

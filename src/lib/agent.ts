@@ -852,6 +852,20 @@ export const agent = {
         timeoutMs: READ_MS,
       }),
   },
+  nginxCustom: {
+    get: (domain: string) =>
+      agentRequest<NginxCustomDirectives>({
+        method: "GET",
+        path: `/sites/${encodeURIComponent(domain)}/nginx-custom`,
+        timeoutMs: READ_MS,
+      }),
+    put: (domain: string, directives: string) =>
+      agentRequest<NginxCustomDirectives>({
+        method: "PUT",
+        path: `/sites/${encodeURIComponent(domain)}/nginx-custom`,
+        body: { directives },
+      }),
+  },
   redirects: {
     put: (domain: string, rules: RedirectRuleInput[]) =>
       agentRequest<Ok>({
@@ -1703,6 +1717,12 @@ export type SiteStatus = {
   cert_not_after: string | null;
   days_remaining: number | null;
   covered_by?: string | null;
+};
+
+export type NginxCustomDirectives = {
+  domain: string;
+  directives: string;
+  path: string;
 };
 
 export type RedirectRuleInput = {

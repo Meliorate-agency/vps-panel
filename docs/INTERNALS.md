@@ -76,7 +76,7 @@ the doc that describes it. Read the matching doc before changing a file; this pa
 | `nginx_template.rs`, `systemd_template.rs` | Renderers for vhosts and units. |
 | `notify.rs` | Email and webhook notifications. |
 | `server_ip.rs` | The server's own addresses and private range checks. |
-| `handlers/*` | One module per feature (apps, app_git, docker_apps, app_update_queue, sites, redirects, ssl, dns, dns_check, mail, mail_aliases, mail_check, mail_ip, mail_log, databases, postgres, backups, files, firewall, ssh, terminal, cron, system, systemd, logs, diag, health, hostname, ipv6, nginx, panel_access, privacy, privacy_subject, quick_install, server_snapshots, swap, tailscale, tasks). `mail_schema.sql` and `pdns_schema.sql` are the mail and PowerDNS schemas. |
+| `handlers/*` | One module per feature (apps, app_git, docker_apps, app_update_queue, sites, redirects, ssl, dns, dns_check, mail, mail_aliases, mail_check, mail_ip, mail_log, databases, postgres, backups, files, firewall, ssh, terminal, cron, system, systemd, logs, diag, health, hostname, ipv6, nginx, nginx_custom, panel_access, privacy, privacy_subject, quick_install, server_snapshots, swap, tailscale, tasks). `mail_schema.sql` and `pdns_schema.sql` are the mail and PowerDNS schemas. |
 | `snapshot/*` | Whole-server snapshot export, import, merge and pull. |
 
 ## Panel request path
@@ -389,6 +389,10 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   443 is refused; a clash on the `www` name is checked against the vhosts on disk. `issue_ssl: false`
   never drops working HTTPS; only `remove_ssl` does. Redirect rules use a strict character set, a rule
   that redirects to itself is refused, and the include glob stays in place permanently.
+- Custom nginx directives (`handlers/nginx_custom.rs`): free text per site or app domain in
+  `vps-redirects/<domain>/custom.conf`, so the same include glob puts it in the domain's server blocks.
+  Braces must balance (the text cannot close the server block); a save that fails `nginx -t` is rolled
+  back and nginx is not reloaded. Removed with the domain's vhost.
 - nginx (`handlers/nginx.rs`): `ensure_http_defaults` sets `server_names_hash_bucket_size` to 128,
   because names longer than 46 characters fail otherwise. The first-line markers
   (`# vps-app:<name>`, `# vps-site:<domain>`, `# vps-panel-host:`) and the Sites file name
