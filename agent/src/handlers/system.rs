@@ -1186,6 +1186,11 @@ pub async fn finalize_self_update(state: AppState) {
 }
 
 pub async fn self_update(State(state): State<AppState>) -> AgentResult<Json<TaskAccepted>> {
+    let task_id = start_self_update(&state, None).await?;
+    Ok(Json(TaskAccepted { task_id }))
+}
+
+async fn start_self_update(state: &AppState, reason: Option<&str>) -> AgentResult<String> {
     let running = state.tasks.live_kinds();
     if !running.is_empty() {
         return Err(AgentError::Conflict(format!(
@@ -1200,8 +1205,12 @@ pub async fn self_update(State(state): State<AppState>) -> AgentResult<Json<Task
     let task = state.tasks.create("system:self-update");
     let task_id = task.id.clone();
 
+    let reason = reason.map(str::to_string);
     tokio::spawn(async move {
         task.start();
+        if let Some(reason) = reason {
+            task.log(reason);
+        }
         task.log(format!("source: {dir}"));
 
         let mut output = String::new();
@@ -1324,7 +1333,118 @@ pub async fn self_update(State(state): State<AppState>) -> AgentResult<Json<Task
         }
     });
 
-    Ok(Json(TaskAccepted { task_id }))
+    Ok(task_id)
+}
+
+pub const AUTO_UPDATE_KEY: &str = "panel.auto_update";
+pub const AUTO_UPDATE_CHECKED_AT_KEY: &str = "panel.auto_update.checked_at";
+pub const AUTO_UPDATE_RESULT_KEY: &str = "panel.auto_update.result";
+pub const AUTO_UPDATE_TASK_KEY: &str = "panel.auto_update.task";
+const AUTO_UPDATE_INTERVAL_SECS: i64 = 24 * 60 * 60;
+const AUTO_UPDATE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const AUTO_UPDATE_POLL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn commits(n: u32) -> String {
+    if n == 1 { "1 new commit".to_string() } else { format!("{n} new commits") }
+}
+
+fn auto_update_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+fn auto_update_due(now: i64, checked_at: Option<i64>) -> bool {
+    match checked_at {
+        Some(at) if at <= now => now - at >= AUTO_UPDATE_INTERVAL_SECS,
+        _ => true,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum AutoUpdatePlan {
+    Install,
+    Skip(String),
+}
+
+fn auto_update_plan(fetch_error: Option<&str>, ahead: u32, behind: u32) -> AutoUpdatePlan {
+    if let Some(err) = fetch_error {
+        let first = err.lines().next().unwrap_or("").trim();
+        return AutoUpdatePlan::Skip(format!("Could not check for an update: {first}"));
+    }
+    match (ahead, behind) {
+        (_, 0) => AutoUpdatePlan::Skip("Up to date.".to_string()),
+        (0, _) => AutoUpdatePlan::Install,
+        (a, b) => AutoUpdatePlan::Skip(format!(
+            "Not updated: this server's copy has {a} local commit(s) the update does not have \
+             ({}). Update it by hand.",
+            commits(b)
+        )),
+    }
+}
+
+fn read_setting(state: &AppState, key: &str) -> Option<String> {
+    state
+        .panel_db
+        .with(|c| c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)))
+        .ok()
+}
+
+fn write_setting(state: &AppState, key: &str, value: &str) {
+    let res = state.panel_db.with(|c| {
+        c.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )
+    });
+    if let Err(e) = res {
+        tracing::warn!(error = %e, key, "could not save the auto-update state");
+    }
+}
+
+pub async fn auto_update_loop(state: AppState) {
+    tokio::time::sleep(AUTO_UPDATE_FIRST_DELAY).await;
+    loop {
+        auto_update_tick(&state).await;
+        tokio::time::sleep(AUTO_UPDATE_POLL).await;
+    }
+}
+
+async fn auto_update_tick(state: &AppState) {
+    if !auto_update_enabled(read_setting(state, AUTO_UPDATE_KEY).as_deref()) {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let checked_at = read_setting(state, AUTO_UPDATE_CHECKED_AT_KEY).and_then(|v| v.parse().ok());
+    if !auto_update_due(now, checked_at) {
+        return;
+    }
+    if !state.tasks.live_kinds().is_empty() || self_update_unit_active().await {
+        return;
+    }
+    write_setting(state, AUTO_UPDATE_CHECKED_AT_KEY, &now.to_string());
+    let dir = repo_dir();
+    let fetch_err = fetch_error(&dir).await;
+    let (ahead, behind) = git_count_diverged(&dir).await.unwrap_or((0, 0));
+    let mut task_id = String::new();
+    let result = match auto_update_plan(fetch_err.as_deref(), ahead, behind) {
+        AutoUpdatePlan::Skip(why) => why,
+        AutoUpdatePlan::Install => {
+            let reason = format!(
+                "started by the daily automatic panel update ({}); turn it off in Settings > Panel",
+                commits(behind)
+            );
+            match start_self_update(state, Some(&reason)).await {
+                Ok(id) => {
+                    task_id = id;
+                    format!("Update found ({}), installing it.", commits(behind))
+                }
+                Err(e) => format!("Update found but not started: {e}"),
+            }
+        }
+    };
+    tracing::info!(%result, "daily panel auto-update check");
+    write_setting(state, AUTO_UPDATE_RESULT_KEY, &result);
+    write_setting(state, AUTO_UPDATE_TASK_KEY, &task_id);
 }
 
 #[derive(Deserialize)]
@@ -1816,10 +1936,41 @@ pub async fn delete_system_user(
 #[cfg(test)]
 mod tests {
     use super::{
-        dpkg_status_installed, panel_vhost_serves_https, publickey_hint, render_panel_vhost,
-        validate_fqdn,
+        auto_update_due, auto_update_enabled, auto_update_plan, dpkg_status_installed,
+        panel_vhost_serves_https, publickey_hint, render_panel_vhost, validate_fqdn,
+        AutoUpdatePlan,
     };
     use crate::nginx_template::{PEER_API_LOCATION, SNAPSHOT_PULL_LOCATION};
+
+    #[test]
+    fn auto_update_is_on_unless_switched_off() {
+        assert!(auto_update_enabled(None));
+        assert!(auto_update_enabled(Some("1")));
+        assert!(auto_update_enabled(Some("")));
+        assert!(!auto_update_enabled(Some("0")));
+        assert!(!auto_update_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn auto_update_checks_once_a_day() {
+        let day = 24 * 60 * 60;
+        assert!(auto_update_due(1_000_000, None));
+        assert!(!auto_update_due(1_000_000, Some(1_000_000 - day + 60)));
+        assert!(auto_update_due(1_000_000, Some(1_000_000 - day)));
+        assert!(auto_update_due(1_000_000, Some(1_000_000 + 3600)), "a clock moved back");
+    }
+
+    #[test]
+    fn auto_update_installs_only_a_plain_fast_forward() {
+        assert_eq!(auto_update_plan(None, 0, 3), AutoUpdatePlan::Install);
+        assert_eq!(auto_update_plan(None, 0, 0), AutoUpdatePlan::Skip("Up to date.".into()));
+        assert_eq!(auto_update_plan(None, 2, 0), AutoUpdatePlan::Skip("Up to date.".into()));
+        assert!(matches!(auto_update_plan(None, 1, 4), AutoUpdatePlan::Skip(s) if s.contains("by hand")));
+        assert!(matches!(
+            auto_update_plan(Some("fatal: unable to access\nhint"), 0, 5),
+            AutoUpdatePlan::Skip(s) if s == "Could not check for an update: fatal: unable to access"
+        ));
+    }
 
     #[test]
     fn a_held_package_is_installed() {

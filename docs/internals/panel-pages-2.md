@@ -657,6 +657,10 @@ Settings > Mail: which IP protocol outgoing mail uses, server-wide and per domai
 
 The shared `dns.ns_pair` setting: one field per nameserver, saved as `"ns1,ns2"`.
 
+## `src/app/(panel)/settings/PanelAutoUpdateForm.tsx`
+
+The "Panel updates" switch on Settings > Panel (anchor `#panel-updates`). Flips at once and calls `setPanelAutoUpdateAction`, flipping back with the error on failure; disabled for non-admins. Under it, from `getPanelAutoUpdateStatus()`: the last automatic check in the panel timezone, its result and a link to the update task it started, or a line saying no check has run yet / updates are off. The switch and row are 44 px tall for touch.
+
 ## `src/app/(panel)/settings/PanelHostForm.tsx`
 
 ### `findParentManagedZone`

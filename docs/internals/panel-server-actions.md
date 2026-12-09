@@ -1086,6 +1086,7 @@ The panel's self-update.
 
 - `checkUpdateAction`: session-level read of `agent.system.updateCheck()`.
 - `triggerUpdateAction`: starts the agent's self-update task and returns its id. A refusal comes back without its `conflict: ` prefix, e.g. "wait for the running tasks to finish before updating the panel: apps.update:x".
+- `setPanelAutoUpdateAction(enabled)`: admin only. Writes `panel.auto_update` as `"1"` or `"0"` (the agent's daily `auto_update_loop` reads it; no row means on), audits `settings.set` with "on"/"off", revalidates `/settings`.
 
 ## `src/server-actions/users.ts`
 

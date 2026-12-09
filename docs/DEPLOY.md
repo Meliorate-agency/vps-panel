@@ -40,6 +40,8 @@ Running the installer again on an installed server keeps what was set since: the
 
 ## Update
 
+Automatic by default: once a day the agent checks for a new version and installs it the same way as the Update button, unless a task is running (it tries again an hour later) or the clone on the server has local commits. Turn it off, and see the last check, in Settings > Panel > Panel updates.
+
 The Update button in the panel's top bar, or by hand:
 
 ```bash
