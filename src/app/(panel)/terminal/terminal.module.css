@@ -378,11 +378,21 @@
   line-height: 1;
   padding: 4px 6px;
   cursor: pointer;
-  opacity: 0;
 }
 
-.historyItem:hover .historyDrop {
-  opacity: 1;
+/* Hide the × until hover only where a real hover exists. On touch screens
+   iOS Safari treats a tap that reveals hidden content (opacity 0 → 1 here)
+   as a hover, so the first tap on a command did nothing and a second tap
+   was needed to load it. Touch devices just show the × all the time. */
+@media (hover: hover) and (pointer: fine) {
+  .historyDrop {
+    opacity: 0;
+  }
+
+  .historyItem:hover .historyDrop,
+  .historyDrop:focus-visible {
+    opacity: 1;
+  }
 }
 
 .historyDrop:hover {
