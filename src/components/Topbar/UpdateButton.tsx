@@ -96,6 +96,7 @@ export default function UpdateButton() {
 
   const onInstall = () => {
     setInstallError(null);
+    if (window.matchMedia?.("(max-width: 768px)").matches) setOpen(false);
     setConfirmOpen(true);
   };
 
@@ -105,6 +106,7 @@ export default function UpdateButton() {
       if (!r.ok) {
         setInstallError(r.error);
         setConfirmOpen(false);
+        setOpen(true);
         return;
       }
       setConfirmOpen(false);
