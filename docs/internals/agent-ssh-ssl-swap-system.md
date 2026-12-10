@@ -328,8 +328,8 @@ The ACME part of an order: account, HTTP-01 challenges, finalize. Returns the ce
 - Account: `load_acme_account` reuses the saved account for this directory and email ("using the saved ACME account at ..."); otherwise `Account::create` with contact `mailto:<email>`, terms of service agreed, and the credentials are saved.
 - Authorizations already `Valid` are skipped; anything but `Pending`/`Valid` fails ("unexpected authorization status"); an authorization without an HTTP-01 challenge fails ("no http-01 challenge offered").
 - Each challenge token is written to `<nginx_template::ACME_WEBROOT>/.well-known/acme-challenge/<token>` (dir `0o755`, file `0o644`) with the key authorization, then marked ready.
-- Polls the order every 2 s, at most 30 times (about 60 s; "order did not become ready in time"). On `Invalid` it fetches the authorizations to build `detail` (`format_invalid_order`) and `unvalidated` (`unvalidated_names`); if they cannot be fetched, every name counts as unvalidated.
-- Once every name is validated the challenge files have done their job and are removed (they used to stay in the webroot for good).
+- Polls the order with a growing pause (2, 4, 8, then every 10 s) for up to `POLL_LIMIT` (180 s). It used to stop after 60 s, which is shorter than Let's Encrypt keeps an authorization pending while its validators wait out a connection to port 80 that is dropped (firewall, or an A/AAAA record that points elsewhere), so such a name failed with a bare "order did not become ready in time" and never showed the CA's own verdict. On `Invalid` it fetches the authorizations to build `detail` (`format_invalid_order`) and `unvalidated` (`unvalidated_names`); if they cannot be fetched, every name counts as unvalidated. Still pending at `POLL_LIMIT`: it fetches the authorizations, logs "order still pending: ..." and fails with "order did not become ready within 180 s: <`format_stuck_order`>".
+- The challenge files are held in a `TokenFiles` guard that deletes them when it is dropped: after every name is validated, and on every failure path too (they used to stay in the webroot whenever an order failed).
 - Generates a fresh key pair and a CSR with `rcgen` (empty distinguished name, the names as SANs), finalizes, then polls `certificate()` every 2 s until it is issued (bounded only by `ORDER_TIMEOUT`).
 
 ### `live_panel_host`
@@ -343,6 +343,10 @@ The ACME part of an order: account, HTTP-01 challenges, finalize. Returns the ce
 ### `cert_order_lock`
 
 One async lock per cert primary name, shared by every issuing path (a static `HashMap` of `Arc<tokio::sync::Mutex<()>>`).
+
+### `POLL_LIMIT` / `TokenFiles` / `format_stuck_order`
+
+`POLL_LIMIT`: 180 s, how long `order_certificate` waits for the order to leave `Pending`; it stays inside `ORDER_TIMEOUT`. `TokenFiles`: the challenge files of one order, removed on drop. Test `token_files_are_removed_on_drop`. `format_stuck_order`: for each non-valid authorization, `<name> http-01 <challenge status>` (lowercased) joined with `; `, followed by a hint that the CA was still trying port 80 and that the A/AAAA records and any firewall should be checked; "every name validated, waiting on the CA" when nothing is left. Tests `stuck_order_names_the_pending_challenge_and_port_80`, `stuck_order_with_every_name_valid_blames_the_ca`.
 
 ### `unvalidated_names` / `format_invalid_order`
 

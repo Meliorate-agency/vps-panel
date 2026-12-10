@@ -396,6 +396,17 @@ async fn order_and_install(
 }
 
 const ORDER_TIMEOUT: Duration = Duration::from_secs(300);
+const POLL_LIMIT: Duration = Duration::from_secs(180);
+
+struct TokenFiles(Vec<PathBuf>);
+
+impl Drop for TokenFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 async fn order_certificate(
     cfg: &Config,
@@ -445,7 +456,7 @@ async fn order_certificate(
         .await
         .map_err(|e| AgentError::Other(anyhow::anyhow!("acme authorizations: {e}")))?;
 
-    let mut token_files = Vec::new();
+    let mut token_files = TokenFiles(Vec::new());
     for auth in &authorizations {
         match auth.status {
             AuthorizationStatus::Pending => {}
@@ -472,7 +483,7 @@ async fn order_certificate(
         task.log(format!("placing challenge token at {}", token_path.display()));
         fs_atomic::ensure_dir(token_path.parent().unwrap(), 0o755).await?;
         fs_atomic::write(&token_path, key_auth.as_str().as_bytes(), 0o644).await?;
-        token_files.push(token_path);
+        token_files.0.push(token_path);
 
         order
             .set_challenge_ready(&challenge.url)
@@ -481,23 +492,17 @@ async fn order_certificate(
     }
 
     task.log("polling order status");
-    let mut tries = 0;
+    let deadline = tokio::time::Instant::now() + POLL_LIMIT;
+    let mut delay = Duration::from_secs(2);
     loop {
-        tries += 1;
-        if tries > 30 {
-            return Err(AgentError::Other(anyhow::anyhow!(
-                "order did not become ready in time"
-            ))
-            .into());
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(10));
         let state = order
             .refresh()
             .await
             .map_err(|e| AgentError::Other(anyhow::anyhow!("order refresh: {e}")))?;
         match state.status {
             OrderStatus::Ready => break,
-            OrderStatus::Pending => continue,
             OrderStatus::Invalid => {
                 let (detail, unvalidated) = match order.authorizations().await {
                     Ok(auths) => (format_invalid_order(&auths), unvalidated_names(&auths)),
@@ -509,12 +514,22 @@ async fn order_certificate(
                 task.log(format!("order invalid: {detail}"));
                 return Err(OrderError::Invalid { unvalidated, detail });
             }
+            _ if tokio::time::Instant::now() >= deadline => {
+                let detail = match order.authorizations().await {
+                    Ok(auths) => format_stuck_order(&auths),
+                    Err(e) => format!("could not fetch authorizations: {e}"),
+                };
+                task.log(format!("order still pending: {detail}"));
+                return Err(AgentError::Other(anyhow::anyhow!(
+                    "order did not become ready within {} s: {detail}",
+                    POLL_LIMIT.as_secs()
+                ))
+                .into());
+            }
             _ => continue,
         }
     }
-    for token_file in &token_files {
-        let _ = tokio::fs::remove_file(token_file).await;
-    }
+    drop(token_files);
 
     let mut params = rcgen::CertificateParams::new(names.to_vec())
         .map_err(|e| AgentError::Other(anyhow::anyhow!("rcgen params: {e}")))?;
@@ -617,6 +632,36 @@ fn unvalidated_names(auths: &[instant_acme::Authorization]) -> Vec<String> {
             Identifier::Dns(d) => d.to_ascii_lowercase(),
         })
         .collect()
+}
+
+fn format_stuck_order(auths: &[instant_acme::Authorization]) -> String {
+    use instant_acme::{AuthorizationStatus, Identifier};
+    let parts: Vec<String> = auths
+        .iter()
+        .filter(|auth| auth.status != AuthorizationStatus::Valid)
+        .map(|auth| {
+            let Identifier::Dns(id) = &auth.identifier;
+            let challenges: Vec<String> = auth
+                .challenges
+                .iter()
+                .filter(|c| c.r#type == instant_acme::ChallengeType::Http01)
+                .map(|c| format!("http-01 {:?}", c.status).to_lowercase())
+                .collect();
+            if challenges.is_empty() {
+                format!("{id} {:?}", auth.status).to_lowercase()
+            } else {
+                format!("{id} {}", challenges.join(", "))
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "every name validated, waiting on the CA".to_string()
+    } else {
+        format!(
+            "{}. The CA was still trying to fetch the challenge over http on port 80, which usually means port 80 for that name does not reach this server: check its A and AAAA records and any firewall in front of the server",
+            parts.join("; ")
+        )
+    }
 }
 
 fn format_invalid_order(auths: &[instant_acme::Authorization]) -> String {
@@ -1159,9 +1204,47 @@ async fn write_mail_sni(sni: &MailSni) -> AgentResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_san_names, renewal_retry_names, renewal_suspects, unvalidated_names,
-        vhost_has_server_name,
+        format_stuck_order, parse_san_names, renewal_retry_names, renewal_suspects,
+        unvalidated_names, vhost_has_server_name, TokenFiles,
     };
+
+    fn auth(name: &str, status: &str, challenge: &str) -> instant_acme::Authorization {
+        serde_json::from_value(serde_json::json!({
+            "identifier": {"type": "dns", "value": name},
+            "status": status,
+            "challenges": [{"type": "http-01", "url": "https://ca/c", "token": "t", "status": challenge}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn stuck_order_names_the_pending_challenge_and_port_80() {
+        let auths = vec![
+            auth("node1.example.com", "pending", "processing"),
+            auth("www.example.com", "valid", "valid"),
+        ];
+        let detail = format_stuck_order(&auths);
+        assert!(detail.starts_with("node1.example.com http-01 processing."), "{detail}");
+        assert!(!detail.contains("www.example.com"));
+        assert!(detail.contains("port 80"));
+    }
+
+    #[test]
+    fn stuck_order_with_every_name_valid_blames_the_ca() {
+        let detail = format_stuck_order(&[auth("a.example.com", "valid", "valid")]);
+        assert_eq!(detail, "every name validated, waiting on the CA");
+    }
+
+    #[test]
+    fn token_files_are_removed_on_drop() {
+        let dir = std::env::temp_dir().join(format!("acme-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tok");
+        std::fs::write(&file, "x").unwrap();
+        drop(TokenFiles(vec![file.clone()]));
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir(&dir);
+    }
 
     fn list(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
