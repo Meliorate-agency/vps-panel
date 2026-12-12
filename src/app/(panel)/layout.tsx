@@ -4,6 +4,7 @@ import { getSetting } from "@/lib/settings";
 import { getMcpTokenInfo } from "@/lib/mcpToken";
 import Sidebar from "@/components/Sidebar/Sidebar";
 import Topbar from "@/components/Topbar/Topbar";
+import { NavPendingContent, NavPendingProvider } from "@/components/NavPending/NavPending";
 import RefreshKeepAlive from "@/components/RefreshKeepAlive/RefreshKeepAlive";
 import styles from "./layout.module.css";
 
@@ -25,13 +26,17 @@ export default async function PanelLayout({ children }: { children: React.ReactN
   const ttlSeconds = s.remember ? REMEMBER_TTL_SECONDS : resolveSessionTtl().accessSeconds;
   const mcpOn = getMcpTokenInfo() !== null;
   return (
-    <div className={styles.shell}>
-      <RefreshKeepAlive ttlSeconds={ttlSeconds} />
-      <Sidebar mcpOn={mcpOn} />
-      <div className={styles.main}>
-        <Topbar email={s.email} timezone={timezone} />
-        <main className={styles.content}>{children}</main>
+    <NavPendingProvider>
+      <div className={styles.shell}>
+        <RefreshKeepAlive ttlSeconds={ttlSeconds} />
+        <Sidebar mcpOn={mcpOn} />
+        <div className={styles.main}>
+          <Topbar email={s.email} timezone={timezone} />
+          <main className={styles.content}>
+            <NavPendingContent>{children}</NavPendingContent>
+          </main>
+        </div>
       </div>
-    </div>
+    </NavPendingProvider>
   );
 }

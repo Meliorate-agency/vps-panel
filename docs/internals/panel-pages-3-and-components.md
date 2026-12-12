@@ -712,6 +712,14 @@ A one-line box for any other tailscale command (advertise routes, serve, ping a 
 
 Output text with its `https` links clickable, because `tailscale up` and `tailscale serve` print the URL to open.
 
+## `src/components/NavPending/NavPending.tsx`
+
+Shows the page skeleton in the content area while a sidebar link is loading. History: the sidebar row got a spinner (`useLinkStatus`) but the old page stayed on screen until the new one arrived; `(panel)/loading.tsx` does not cover navigation between sibling pages, because the router keeps the old page up until the server answers.
+
+- `NavPendingProvider`: holds a count of links that report pending; `pending` is `count > 0`. A count, not a flag, so a second click while the first is still loading does not clear it early.
+- `useReportNavPending(pending)`: called from `SidebarLinkLabel` with its `useLinkStatus().pending`. Adds one while true and takes it back in the effect cleanup, so a link that unmounts mid-load cannot leave the skeleton stuck.
+- `NavPendingContent`: renders `SkeletonPage` (`role="status"`) and hides the old page with `display: none` instead of unmounting it, so its state is kept if the navigation is cancelled. `display: contents` otherwise, so the wrapper adds no box to the layout.
+
 ## `src/components/RefreshKeepAlive/RefreshKeepAlive.tsx`
 
 ### `RefreshKeepAlive`
@@ -789,6 +797,7 @@ House rules for anything added here:
 ### `SidebarLinkLabel`
 
 - Prop `status`: a feature switched on or off, shown as a badge after the label.
+- `pending` (`useLinkStatus`): replaces the badge with a spinner, and is passed to `useReportNavPending` so the content area shows the skeleton too.
 
 ### `StatusBadge`
 

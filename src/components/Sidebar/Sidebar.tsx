@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import Link, { useLinkStatus } from "next/link";
 import { usePathname } from "next/navigation";
+import { useReportNavPending } from "@/components/NavPending/NavPending";
 import BoltMark from "@/components/BoltMark/BoltMark";
 import NavIcon, { type NavIconName } from "./NavIcon";
 import styles from "./Sidebar.module.css";
@@ -174,6 +175,7 @@ function SidebarLinkLabel({
   status?: "on" | "off";
 }) {
   const { pending } = useLinkStatus();
+  useReportNavPending(pending);
   return (
     <span className={styles.linkRow}>
       <NavIcon name={icon} className={styles.linkIcon} />
