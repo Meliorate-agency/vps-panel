@@ -778,7 +778,7 @@ Looks up a tool by its dotted JSON-RPC name. Returns null when missing; the rout
 
 ## `src/lib/mcp/tools/apps.ts`
 
-The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.add_env`, `apps.replace_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env access over MCP is write-only by design: nothing reads, lists or deletes env variables or `.env` files (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
+The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.list_env_names`, `apps.add_env`, `apps.replace_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env values over MCP are write-only by design: nothing returns a value, nothing deletes a variable or `.env` file, and `apps.list_env_names` gives names only (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
 
 ### `APPS_BASE_DIR`
 
@@ -792,6 +792,10 @@ The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `app
 - `source_dir`: a build's checkout is where a Node app's is (`/srv/apps/<name>`); an image has none (`""`); a re-run on saved Docker settings keeps what `panel.db` recorded.
 - `exec_start` and `env`: omitted means keep what the app already has. A re-run used to reset a custom entrypoint and wipe the env file.
 - `env` is refused for an app that already exists (a `panel.db` row, a non-empty env file, or a row in `agent.apps.list()`, checked in that order so the cheap file read comes before the systemctl-backed list), so `apps.create` cannot be used to replace an env file. Only a brand-new app gets its first env this way.
+
+### `apps.list_env_names` `call`
+
+Returns `{ names }` from `agent.apps.envNames` (agent `GET /apps/{name}/env/names`), keeping only strings. Names only, sorted and de-duplicated by the agent. In `READ_ONLY_TOOLS`.
 
 ### `apps.add_env` `call`
 

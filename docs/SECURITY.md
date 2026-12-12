@@ -56,7 +56,7 @@ Adversaries we explicitly do NOT defend against:
   - `apps.add_env` creates a new variable. Its exact full name must match `^BY_AGENT_[A-Z0-9_]+$`, so an agent cannot plant `NODE_OPTIONS`, `LD_PRELOAD`, `PATH` and the like, and a name that already exists is refused.
   - `apps.replace_env` overwrites a variable that already exists, given its exact name; a name that does not exist is refused and nothing is created. Names that control how programs start (`PORT`, `PATH`, `NODE_OPTIONS`, `LD_*`, `DYLD_*`, `PYTHONPATH`, `BASH_ENV` and similar, case-insensitive) are refused even when they exist.
   - Values may not hold a line break, carriage return or null byte (which could smuggle in a second variable). Values are never returned or logged; the audit log gets the tool name with `app:NAME`. The agent copies the file to `/etc/vps-panel/apps/env-backups/` (root-only, newest 20 per app) before every write, and nothing is restarted. `apps.create` refuses `env` for an app that already exists.
-  - Because a refusal says whether a name exists, an agent can probe names one by one, though never values. This bounds what the tools do, not what deployed code can do: a full-access agent can still deploy code that reads its own app's env.
+  - This bounds what the tools do, not what deployed code can do: a full-access agent can still deploy code that reads its own app's env.
 - Every tool call, refused ones included, writes an audit-log row (`mcp.call`) with the tool, the result, the client address and the token scope.
 
 ### Secret hygiene
