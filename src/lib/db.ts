@@ -253,6 +253,16 @@ function applyMigrations(handle: Database.Database) {
       completed_at    INTEGER,
       revoked_at      INTEGER
     );
+    CREATE TABLE IF NOT EXISTS mcp_keys (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      name            TEXT NOT NULL,
+      token_hash      TEXT NOT NULL UNIQUE,
+      hint            TEXT NOT NULL DEFAULT '',
+      scope           TEXT NOT NULL DEFAULT 'full',
+      disabled_tools  TEXT NOT NULL DEFAULT '[]',
+      created_at      TEXT,
+      last_used_at    TEXT
+    );
   `);
 
   migrateSitesSchema(handle);

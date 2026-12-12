@@ -294,11 +294,11 @@ The MCP (Model Context Protocol) server endpoint. External AI clients (Claude De
 - `tools/call`: dispatches into the matching `Tool.call`.
 - `ping`: cheap liveness.
 
-Auth is a bearer token in the `Authorization` header, checked against the SHA-256 stored by `lib/mcpToken.ts` (or `MCP_TOKEN` from `.env`). No token configured gives 503; a wrong header gives 401. The token's scope decides which tools it sees and may call (`"read"` means `READ_ONLY_TOOLS` in the registry). Requests are rate-limited per client address, and an address that keeps sending wrong tokens is refused for a while.
+Auth is a bearer token in the `Authorization` header, matched against the MCP keys stored by `lib/mcpToken.ts` (or `MCP_TOKEN` from `.env` while no key exists). No key configured gives 503; a wrong header gives 401. `toolAllowed` decides which tools the key sees in `tools/list` and may call: a read-only key gets only `READ_ONLY_TOOLS`, and any tool turned off for the key is left out of the list and refused on call with `-32600` ("<tool> is turned off for this MCP key"). Requests are rate-limited per client address, and an address that keeps sending wrong tokens is refused for a while.
 
 Errors follow JSON-RPC 2.0 conventions: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params, `-32603` internal error (`ERROR_CODES`). Tool-call failures are returned as `result.isError: true` with the error message in the text content, per the MCP spec: they are successful JSON-RPC calls that surface a logical failure to the AI.
 
-Audit: every tool call (and every refused one) writes an audit-log row with `actorId: null` and `message: "via=mcp ip=<client> scope=<scope>"`.
+Audit: every tool call (and every refused one) writes an audit-log row with `actorId: null` and `message: "via=mcp ip=<client> key=\"<key name>\" scope=<scope>"`.
 
 ### `MAX_BATCH`
 

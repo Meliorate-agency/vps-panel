@@ -44,8 +44,8 @@ export default function ConnectionInfo({ enabled, endpoint, token, tokenSource }
           className={`${local.pill} ${enabled ? local.pillOk : local.pillOff}`}
           title={
             enabled
-              ? "MCP_TOKEN is set; the endpoint accepts authenticated requests."
-              : "MCP_TOKEN is not set — the endpoint returns 503."
+              ? "An MCP key exists; the endpoint accepts authenticated requests."
+              : "No MCP key exists — the endpoint returns 503."
           }
         >
           <span
@@ -56,9 +56,9 @@ export default function ConnectionInfo({ enabled, endpoint, token, tokenSource }
         </span>
         {!enabled && (
           <span className={pageStyles.muted} style={{ fontSize: 12 }}>
-            No token set.{" "}
+            No key yet.{" "}
             <Link href="/settings#mcp-token" className={pageStyles.code}>
-              Generate one in Settings →
+              Create a key in Settings →
             </Link>
           </span>
         )}
@@ -75,7 +75,7 @@ export default function ConnectionInfo({ enabled, endpoint, token, tokenSource }
           <span className={pageStyles.muted} style={{ fontSize: 12 }}>
             Token managed in{" "}
             <Link href="/settings#mcp-token" className={pageStyles.code}>
-              Settings → MCP token
+              Settings → MCP keys
             </Link>
           </span>
         )}

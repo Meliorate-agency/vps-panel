@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { writeAudit } from "@/lib/audit";
-import { getMcpTokenInfo, verifyMcpToken, type McpScope } from "@/lib/mcpToken";
+import { getMcpTokenInfo, toolAllowed, verifyMcpToken, type McpCaller } from "@/lib/mcpToken";
 import { getTool, listTools } from "@/lib/mcp/registry";
 
 export const runtime = "nodejs";
@@ -42,7 +42,7 @@ function err(id: JsonRpcId, code: number, message: string, data?: unknown): Json
   return { jsonrpc: "2.0", id, error: { code, message, ...(data !== undefined ? { data } : {}) } };
 }
 
-type Caller = { scope: McpScope; ip: string };
+type Caller = { key: McpCaller; ip: string };
 
 function clientIp(req: NextRequest): string {
   return (
@@ -95,20 +95,20 @@ function authorize(
     return {
       ok: false,
       status: 503,
-      body: "MCP disabled — generate a token under Settings → MCP token, or set MCP_TOKEN in /etc/vps-panel/.env.",
+      body: "MCP disabled — create a key under Settings → MCP keys, or set MCP_TOKEN in /etc/vps-panel/.env.",
     };
   }
   const header = req.headers.get("authorization") ?? "";
   const m = header.match(/^Bearer\s+(.+)$/i);
   if (!m) return denyAuth(ip, 401, "missing bearer token");
-  const scope = verifyMcpToken(m[1].trim());
-  if (!scope) return denyAuth(ip, 401, "invalid bearer token");
-  return { ok: true, scope, ip };
+  const key = verifyMcpToken(m[1].trim());
+  if (!key) return denyAuth(ip, 401, "invalid bearer token");
+  return { ok: true, key, ip };
 }
 
-function serializeToolsForList(scope: McpScope) {
+function serializeToolsForList(key: McpCaller) {
   return listTools()
-    .filter((t) => scope === "full" || t.readOnly)
+    .filter((t) => toolAllowed(key, t))
     .map((t) => ({
     name: t.name,
     description: t.description,
@@ -136,7 +136,7 @@ async function dispatch(
   message: JsonRpcRequest,
   caller: Caller,
 ): Promise<JsonRpcSuccess | JsonRpcError | null> {
-  const via = `via=mcp ip=${caller.ip} scope=${caller.scope}`;
+  const via = `via=mcp ip=${caller.ip} key=${JSON.stringify(caller.key.name)} scope=${caller.key.scope}`;
   const id: JsonRpcId = message.id ?? null;
   if (message.jsonrpc !== "2.0" || typeof message.method !== "string") {
     if (message.id === undefined) return null;
@@ -162,7 +162,7 @@ async function dispatch(
   }
 
   if (method === "tools/list") {
-    return ok(id, { tools: serializeToolsForList(caller.scope) });
+    return ok(id, { tools: serializeToolsForList(caller.key) });
   }
 
   if (method === "tools/call") {
@@ -174,19 +174,19 @@ async function dispatch(
     if (!tool) {
       return err(id, ERROR_CODES.METHOD_NOT_FOUND, `unknown tool: ${params.name}`);
     }
-    if (caller.scope === "read" && !tool.readOnly) {
+    if (!toolAllowed(caller.key, tool)) {
+      const reason =
+        caller.key.scope === "read" && !tool.readOnly
+          ? `${tool.name} needs a full-access MCP key; this key is read-only`
+          : `${tool.name} is turned off for this MCP key`;
       writeAudit({
         actorId: null,
         action: "mcp.call",
         target: tool.name,
         result: "error",
-        message: `${via}; refused: needs a full-access token`,
+        message: `${via}; refused: ${reason}`,
       });
-      return err(
-        id,
-        ERROR_CODES.INVALID_REQUEST,
-        `${tool.name} needs a full-access MCP token; this token is read-only`,
-      );
+      return err(id, ERROR_CODES.INVALID_REQUEST, reason);
     }
     const args =
       params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
