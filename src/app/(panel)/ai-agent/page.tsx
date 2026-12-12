@@ -58,11 +58,11 @@ export default async function AiAgentPage() {
         <h2 className={styles.sectionTitle}>Exposed tools</h2>
         <div className={local.toolsSummary}>
           {totalTools} tool{totalTools === 1 ? "" : "s"} across{" "}
-          {groups.length} page{groups.length === 1 ? "" : "s"}. A read-only token sees the{" "}
-          {readOnlyTools} tools that list and check status. A full-access token also gets the
-          rest: deploy, rebuild, start, stop and restart apps, edit app env files, open and
+          {groups.length} page{groups.length === 1 ? "" : "s"}. Each MCP key can have any of them
+          turned off in Settings. A read-only key sees at most the {readOnlyTools} tools that list
+          and check status. A full-access key can also get the rest: deploy, rebuild, start, stop and restart apps, edit app env files, open and
           close firewall ports, change DNS records and mailbox passwords. No tool deletes
-          anything or touches SSH keys. Treat a full-access token like a root password.
+          anything or touches SSH keys. Treat a full-access key like a root password.
         </div>
         <ToolPreview groups={groups} />
       </div>

@@ -17,7 +17,7 @@ When you change a file, update its section in the same change. A new file gets a
 - [agent-services-and-runtime.md](agent-services-and-runtime.md): 9 files, from `agent/src/handlers/systemd.rs` to `agent/src/server_ip.rs`
 - [agent-snapshots.md](agent-snapshots.md): 12 files, from `agent/src/snapshot/archive.rs` to `agent/src/validate.rs`
 - [panel-pages-1.md](panel-pages-1.md): 66 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
-- [panel-pages-2.md](panel-pages-2.md): 86 files, from `src/app/(panel)/domains/[domain]/NginxCustomCard.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
+- [panel-pages-2.md](panel-pages-2.md): 87 files, from `src/app/(panel)/domains/[domain]/NginxCustomCard.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
 - [panel-pages-3-and-components.md](panel-pages-3-and-components.md): 60 files, from `src/app/(panel)/tasks/[id]/LiveTaskLog.tsx` to `src/components/StatusBadge/StatusBadge.module.css`
 - [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 42 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
 - [panel-lib-2.md](panel-lib-2.md): 36 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
@@ -214,7 +214,8 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/settings/MailIpDefaultForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/MailIpDomains.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/MailIpSection.tsx` | [panel-pages-2.md](panel-pages-2.md) |
-| `src/app/(panel)/settings/McpTokenForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/McpKeys.module.css` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/McpKeysForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/NameserverPairForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PanelAutoUpdateForm.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PanelAutoUpdateForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |

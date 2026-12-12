@@ -4,6 +4,35 @@ This is the per-file reference for 36 panel source files: `src/lib/mcpToken.ts`,
 
 ## `src/lib/mcpToken.ts`
 
+The bearer keys external AI clients send to `/api/mcp`. There can be many, each with a name, an access level and a list of tools turned off for it.
+
+- Keys live in the `mcp_keys` table (`src/lib/db.ts`): `name`, `token_hash` (SHA-256 hex, unique), `hint` (last four characters), `scope` (`read` or `full`), `disabled_tools` (JSON array of tool names), `created_at` and `last_used_at` (ISO). The token itself is shown once, when it is made.
+- Turned-off tools are stored as a deny list, so every tool is on for a new key and a tool added to the panel later is on for existing full-access keys. Read-only keys still never get a write tool: the scope check comes first (`toolAllowed`).
+- History: a single token used to sit in settings, first in plaintext (`mcp.token`), later as a hash with scope, hint and creation time (`mcp.token_hash`, `mcp.token_scope`, `mcp.token_hint`, `mcp.token_created`). `migrateSingleToken` turns either into a key named "Default key" with the same hash (plaintext ones get scope `full`) and blanks those settings, in one transaction, so connected clients keep working. It runs from `listMcpKeys` and `createMcpKey`.
+- `MCP_TOKEN` in `/etc/vps-panel/.env` (`config.mcpToken`) still works as a full-access fallback with every tool, but only while no key exists.
+
+### `McpScope`
+
+`"read" | "full"`. `"read"` allows only the tools that read state without exposing secrets (`READ_ONLY_TOOLS`); `"full"` allows every tool not turned off for the key.
+
+### `McpTokenInfo` / `getMcpTokenInfo`
+
+Whether MCP is on: `source` `"db"` (at least one key) or `"env"` (the fallback), `scope` `"full"` when any key has full access, and the number of keys. Null when MCP is off. Used by the sidebar badge, `/ai-agent` and the network stats (`ownMcp`).
+
+### `verifyMcpToken`
+
+Returns the caller (key id, name, scope, set of turned-off tools) for a presented token, or null. The token is hashed, looked up by hash, and the stored hash compared again with `timingSafeEqual`. A match stamps `last_used_at`. With no keys, the presented token is compared with the hash of `MCP_TOKEN`; the env caller is named `MCP_TOKEN (.env)` with full scope and nothing turned off.
+
+### `toolAllowed`
+
+False for a write tool on a read-only key, and for a tool in the key's turned-off set. The route uses it for both `tools/list` and `tools/call`.
+
+### `createMcpKey` / `regenerateMcpKey` / `updateMcpKey` / `deleteMcpKey`
+
+Create returns the new id and the token (32 random bytes as hex). Regenerate replaces one key's token, resets its creation time and clears `last_used_at`; name, scope and turned-off tools stay. Update changes any of name, scope and turned-off tools. Validation (names, duplicates, unknown tools) is in the server actions. `MAX_KEY_NAME` is 60 and `MAX_KEYS` 50.
+
+## `src/lib/mcpToken.ts`
+
 The bearer token external AI clients send to `/api/mcp`.
 
 - Only the token's SHA-256 is stored (settings key `mcp.token_hash`), together with its scope (`mcp.token_scope`), its last four characters (`mcp.token_hint`) and its creation time (`mcp.token_created`). The token itself is shown once, when it is generated.

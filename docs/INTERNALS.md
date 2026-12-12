@@ -116,7 +116,7 @@ the doc that describes it. Read the matching doc before changing a file; this pa
   action's result is serialised as a whole.
 - `setSettingAction` only takes its allowlisted keys (`PLAIN_SETTING_KEYS`: `dns.ns_pair`,
   `panel.ip_allowlist`, `panel.session_ttl_minutes`), and checks each of them there. Settings with a
-  validating action of their own (panel access list, timezone, upload limit, MCP token, tab title, ...)
+  validating action of their own (panel access list, timezone, upload limit, MCP keys, tab title, ...)
   must be saved through that action.
 - Saving the panel access list refuses a list that would shut out the address making the request.
   `panel.ip_allowlist` entries must be an IP or CIDR with no leading zeros, because the agent writes
@@ -176,10 +176,11 @@ What SECURITY.md lists (argon2id, cookies, TOTP, login limits, revocation) holds
 `ping`; `GET` answers 405. Token storage, scopes, rate limits, annotations, auditing and the tools left
 out of the read-only set are in SECURITY.md ("MCP server"). What the code adds:
 
-- **Token.** `src/lib/mcpToken.ts` stores the SHA-256 of a random 32-byte token (`mcp.token_hash`), its
-  scope (`read` or `full`) and its last 4 characters. A plaintext `mcp.token` from an older version is
-  hashed on first read. With no stored token, `MCP_TOKEN` from `.env` is a full-access fallback. No
-  token at all answers 503; a wrong or missing one is 401, writes an `mcp.auth` audit row and counts
+- **Keys.** `src/lib/mcpToken.ts` keeps any number of named keys in the `mcp_keys` table: the SHA-256 of
+  a random 32-byte token, its scope (`read` or `full`), its last 4 characters and the tools turned off
+  for it (every tool is on by default). The single token of older versions (plaintext `mcp.token` or
+  `mcp.token_hash`) becomes a key named "Default key" on first read. With no key, `MCP_TOKEN` from
+  `.env` is a full-access fallback. No key at all answers 503; a wrong or missing one is 401, writes an `mcp.auth` audit row and counts
   toward the route's own in-process failure limit per client address (10, then 429). It does not touch
   the panel's `login_attempts`.
 - **Arguments are not checked against `inputSchema`** by the route. Every tool validates its own

@@ -478,11 +478,12 @@ Live checks, slow because of DNS lookups: `mailIpCheckAction` checks both protoc
 
 ## `src/server-actions/mcpToken.ts`
 
-The MCP bearer token on Settings and `/ai-agent`. Scopes are `read` and `full` (`validScope`); every change revalidates `/settings` and `/ai-agent` (`refresh`).
+MCP keys on Settings. All admin-only; every change revalidates `/settings` and `/ai-agent` (`refresh`) and writes an audit row naming the key by id and name.
 
-- `generateMcpTokenAction(scope)`: generates or rotates the token with the given scope and returns the plaintext this one time: only its hash is stored, so it cannot be shown again later. Audit `mcp.token.rotate`, `scope=<scope>`.
-- `setMcpScopeAction(scope)`: changes what the current token may do without replacing it.
-- `clearMcpTokenAction`: removes the panel's token. The `MCP_TOKEN` environment fallback then applies if one is set; otherwise the MCP endpoint is off.
+- `createMcpKeyAction(name, scope)`: trims and collapses spaces in the name, which must be 1-60 characters and unique (case-insensitive); at most 50 keys. Returns the token this one time. Audit `mcp.key.create`.
+- `regenerateMcpKeyAction(id)`: new token for one key, returned once. Audit `mcp.key.rotate`.
+- `updateMcpKeyAction(id, patch)`: any of `name`, `scope`, `disabledTools`. The tool list is de-duplicated, sorted, and refused if it names a tool the registry does not know. Audit `mcp.key.update` with the new scope and turned-off list when they were sent, and `renamed_from` on a rename.
+- `deleteMcpKeyAction(id)`: removes the key; its clients get 401 at once. With no keys left, `MCP_TOKEN` applies if set, otherwise MCP is off. Audit `mcp.key.delete`.
 
 ## `src/server-actions/networks.ts`
 
