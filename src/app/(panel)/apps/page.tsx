@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import Link from "next/link";
 import { agent, type AppRow, type DockerImageStatus, type GitStatusResp } from "@/lib/agent";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
@@ -38,8 +39,7 @@ import { getSession, requireSession } from "@/lib/auth";
 import { tailscaleCard } from "@/lib/tailscale";
 import styles from "@/components/page.module.css";
 import DeployMethodButton from "./DeployMethodButton";
-import GitStatusBadge from "./GitStatusBadge";
-import ImageStatusBadge from "./ImageStatusBadge";
+import { GitStatusSlot, ImageStatusSlot } from "./UpdateStatusSlot";
 import CommentCell from "./CommentCell";
 import { listAppComments, setAppCommentAction } from "@/server-actions/appComments";
 import AutoUpdateCheckToggle from "./AutoUpdateCheckToggle";
@@ -65,8 +65,8 @@ const COLUMNS = [
 
 function buildAppRow(
   a: AppRow,
-  gitStatuses: Map<string, GitStatusResp>,
-  imageStatuses: Map<string, DockerImageStatus>,
+  gitStatuses: Map<string, Promise<GitStatusResp | undefined>>,
+  imageStatuses: Map<string, Promise<DockerImageStatus | undefined>>,
   comments: Record<string, string>,
   folderMeta: {
     currentFolderId: number | null;
@@ -112,19 +112,13 @@ function buildAppRow(
     ),
     port: a.port || "-",
     git: autoCheck && isImageApp ? (
-      <ImageStatusBadge
-        appName={a.name}
-        status={imageStatuses.get(a.name)}
-        updateAction={updateAppAction}
-      />
+      <ImageStatusSlot appName={a.name} status={imageStatuses.get(a.name) ?? Promise.resolve(undefined)} />
     ) : autoCheck ? (
-      <GitStatusBadge
+      <GitStatusSlot
         appName={a.name}
-        status={gitStatuses.get(a.name)}
+        status={gitStatuses.get(a.name) ?? Promise.resolve(undefined)}
         isExternal={isExternal}
-        updateAction={updateAppAction}
-        refreshAction={refreshGitStatusAction}
-        docker={a.docker_build}
+        docker={!!a.docker_build}
       />
     ) : isExternal ? (
       <span className={styles.muted}>—</span>
@@ -184,6 +178,16 @@ function buildAppRow(
   };
 }
 
+async function CheckedQuickInstallStrip({
+  recipes,
+  stripProps,
+}: {
+  recipes: ReturnType<typeof agent.quickInstall.list>;
+  stripProps: Omit<React.ComponentProps<typeof QuickInstallStrip>, "recipes">;
+}) {
+  return <QuickInstallStrip recipes={await recipes} {...stripProps} />;
+}
+
 export default async function AppsPage() {
   await requireSession();
   const [autoCheck, n8nAutoCheck] = await Promise.all([
@@ -193,7 +197,7 @@ export default async function AppsPage() {
 
   const [apps, recipes, addr, folders, folderAssignments, tsStatus, session, comments, updateQueue] = await Promise.all([
     agent.apps.list().catch(() => []),
-    agent.quickInstall.list({ checkUpdates: n8nAutoCheck }).catch(() => []),
+    agent.quickInstall.list({ checkUpdates: false }).catch(() => []),
     getServerAddress(),
     listAppFolders(),
     listAppFolderAssignments(),
@@ -203,31 +207,23 @@ export default async function AppsPage() {
     agent.apps.updateQueue().catch(() => null),
   ]);
   const serverAddress = addr.domain ?? addr.ip ?? null;
+  const checkedRecipes = n8nAutoCheck
+    ? agent.quickInstall.list({ checkUpdates: true }).catch(() => recipes)
+    : null;
   const tailscale = recipes.some((r) => r.slug === "tailscale" && r.installed)
     ? { card: tailscaleCard(tsStatus), canManage: session?.role === "admin" }
     : null;
 
-  const gitStatuses = new Map<string, GitStatusResp>();
-  const imageStatuses = new Map<string, DockerImageStatus>();
+  const gitStatuses = new Map<string, Promise<GitStatusResp | undefined>>();
+  const imageStatuses = new Map<string, Promise<DockerImageStatus | undefined>>();
   if (autoCheck) {
-    const imageFetches = apps
-      .filter((a) => a.runtime === "docker" && !a.docker_build)
-      .map(async (a) => {
-        try {
-          imageStatuses.set(a.name, await agent.apps.imageStatus(a.name));
-        } catch {
-        }
-      });
-    const fetches = apps
-      .filter((a) => a.kind !== "external" && !(a.runtime === "docker" && !a.docker_build) && a.source_dir)
-      .map(async (a) => {
-        try {
-          const status = await agent.apps.gitStatus(a.name);
-          gitStatuses.set(a.name, status);
-        } catch {
-        }
-      });
-    await Promise.all([...fetches, ...imageFetches]);
+    for (const a of apps) {
+      if (a.runtime === "docker" && !a.docker_build) {
+        imageStatuses.set(a.name, agent.apps.imageStatus(a.name).catch(() => undefined));
+      } else if (a.kind !== "external" && a.source_dir) {
+        gitStatuses.set(a.name, agent.apps.gitStatus(a.name).catch(() => undefined));
+      }
+    }
   }
 
   const orphans = apps.filter(
@@ -236,6 +232,23 @@ export default async function AppsPage() {
       !(a.runtime === "docker" && !a.docker_build) &&
       (a.source_dir_state === "missing" || a.source_dir_state === "empty"),
   );
+
+  const stripProps = {
+    serverAddress: serverAddress,
+    installAction: quickInstallAction,
+    bindAction: setBindAction,
+    getRoundcubeSettings: getRoundcubeSettingsAction,
+    updateRoundcubeSettings: updateRoundcubeSettingsAction,
+    getN8nSettings: getN8nSettingsAction,
+    updateN8nSettings: updateN8nSettingsAction,
+    updateN8n: updateN8nAction,
+    n8nAutoCheck: n8nAutoCheck,
+    setN8nAutoCheck: setN8nAutoCheckAction,
+    getPhpMyAdminSettings: getPhpMyAdminSettingsAction,
+    updatePhpMyAdminSettings: updatePhpMyAdminSettingsAction,
+    showRouteButton: false,
+    tailscale: tailscale,
+  };
 
   const panelApps = apps.filter((a) => a.kind !== "external");
   const externalApps = apps.filter((a) => a.kind === "external");
@@ -375,23 +388,13 @@ export default async function AppsPage() {
       )}
 
       <div style={{ marginTop: 24 }}>
-        <QuickInstallStrip
-          recipes={recipes}
-          serverAddress={serverAddress}
-          installAction={quickInstallAction}
-          bindAction={setBindAction}
-          getRoundcubeSettings={getRoundcubeSettingsAction}
-          updateRoundcubeSettings={updateRoundcubeSettingsAction}
-          getN8nSettings={getN8nSettingsAction}
-          updateN8nSettings={updateN8nSettingsAction}
-          updateN8n={updateN8nAction}
-          n8nAutoCheck={n8nAutoCheck}
-          setN8nAutoCheck={setN8nAutoCheckAction}
-          getPhpMyAdminSettings={getPhpMyAdminSettingsAction}
-          updatePhpMyAdminSettings={updatePhpMyAdminSettingsAction}
-          showRouteButton={false}
-          tailscale={tailscale}
-        />
+        {n8nAutoCheck ? (
+          <Suspense fallback={<QuickInstallStrip recipes={recipes} {...stripProps} />}>
+            <CheckedQuickInstallStrip recipes={checkedRecipes!} stripProps={stripProps} />
+          </Suspense>
+        ) : (
+          <QuickInstallStrip recipes={recipes} {...stripProps} />
+        )}
       </div>
     </div>
   );

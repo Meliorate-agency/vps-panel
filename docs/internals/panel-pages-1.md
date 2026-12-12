@@ -249,6 +249,13 @@ The Update all queue on `/apps`: which app is being checked or updated, which wa
 - `seenInitial`: a page refresh (Update all started, or the run ended) hands a newer queue down; when `initial` changes the local `queue` is replaced by it.
 - `notable`: up-to-date apps are only counted; the rest (results other than `up_to_date`) get a line each.
 
+## `src/app/(panel)/apps/UpdateStatusSlot.tsx`
+
+Server components for the Updates cell when the page-load auto-check is on. `AppsPage` starts every app's check at once and hands each row its own promise; `GitStatusSlot` and `ImageStatusSlot` wrap that promise in a `Suspense` boundary so the page is sent straight away and each cell fills in as its own check answers.
+
+- `Checking`: the fallback, a spinner and "checking…". Pure markup, so it renders on the server with the shell.
+- `GitResolved` / `ImageResolved`: await the promise, then render the same `GitStatusBadge` / `ImageStatusBadge` the page always showed. A failed check resolves to `undefined` (the page catches it), which the badges already show as a dash / "not checked".
+
 ## `src/app/(panel)/apps/[name]/AppServiceControls.module.css`
 
 - `.pill:empty`: the pill is a permanently mounted live region (see `AppServiceControls`). When idle it must stay in the accessibility tree (`display: none` would drop it and screen readers would skip the next outcome announcement), but it must not take layout space or an `.actions` flex gap, hence `position: absolute`, no padding, no border.
@@ -504,12 +511,13 @@ Builds the row data for one app. Extracted so every bucket (named folders, ungro
 
 - `await requireSession()` is checked here, not only in the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - Both preferences are read first (local SQLite, sub-millisecond): the apps-wide toggle (`getAutoCheckUpdates`) gates the per-app git fetches below; the n8n-specific one (`getN8nAutoCheck`) gates the quick-install registry probe. They are deliberately independent so the operator can keep app checks on without paying for Docker Hub, or vice versa.
-- `agent.quickInstall.list({ checkUpdates: n8nAutoCheck })`: `checkUpdates` reaches out to Docker Hub for the n8n image tag (6 s timeout), the single slowest thing on this page. It is gated by n8n's own auto-check toggle (in its settings popup), NOT the apps-wide one; when off, the card just does not show its update badge until the operator turns it back on.
+- `agent.quickInstall.list({ checkUpdates: false })`: the recipe list without the Docker Hub probe, so it answers at once and the page (and the `tailscale` card) does not wait on the network.
+- `checkedRecipes`: only when n8n's own auto-check toggle is on (in its settings popup), NOT the apps-wide one. A second `quickInstall.list({ checkUpdates: true })` reaches out to Docker Hub for the n8n image tag (6 s timeout). It is not awaited: `CheckedQuickInstallStrip` sits in a `Suspense` boundary whose fallback is the strip built from the quick list, and it swaps in the checked list when it arrives. A failed probe falls back to the quick list. `stripProps` holds the rest of the strip's props so both renders get the same ones.
 - `agent.tailscale.status()`: local CLI calls with an 8 s cap on the agent side; answers at once when Tailscale is not installed.
 - `agent.apps.updateQueue()`: the Update all queue, held in the agent's memory, answers at once.
 - `tailscale`: only the phase and the tailnet IP reach the client (`tailscaleCard(tsStatus)`); the full status carries the login link, which the dialog fetches for admins only.
-- `gitStatuses`: for every panel-managed app, `git fetch` runs in parallel and local HEAD is compared to upstream, to show "up to date" versus "N behind" on each row. External apps (no panel-managed unit) are skipped, since there is no clean way to know which directory they live in. The whole thing is skipped when the operator has turned auto-check off: it is one network round trip per app on every page load, and the per-row Check button covers the same ground on demand. A failed fetch leaves the entry unset and the row renders a dash.
-- `imageStatuses`: Docker apps from a registry ask the registry instead (10 s cap per app on the agent). A failed check leaves the entry unset and the cell says "not checked".
+- `gitStatuses`: for every panel-managed app, a `git fetch` starts in parallel and local HEAD is compared to upstream, to show "up to date" versus "N behind" on each row. The map holds the unawaited promises: the page never waits for them. Each row's `GitStatusSlot` (`UpdateStatusSlot.tsx`) streams its badge in when its own check answers, so one slow or unreachable remote (the agent gives up after 15 s) only keeps its own cell spinning. Before this the page awaited every check, after the quick-install list, so it showed nothing until the slowest app had answered. External apps (no panel-managed unit) are skipped, since there is no clean way to know which directory they live in. The whole thing is skipped when the operator has turned auto-check off and the per-row Check button covers the same ground on demand. A failed fetch resolves to `undefined` and the row renders a dash.
+- `imageStatuses`: Docker apps from a registry ask the registry instead (10 s cap per app on the agent), streamed the same way through `ImageStatusSlot`. A failed check resolves to `undefined` and the cell says "not checked".
 - Panel-managed apps are bucketed by `folder_id` (`panelApps`, `externalApps`, `folderList`).
 - Rendering: named folders come first, in their persisted sort order. The Ungrouped section is always shown when it has at least one app, OR when there are no folders yet (so the operator sees their apps even without creating folders first). The External section holds apps drift-detected from `/srv/apps/`; they cannot be foldered because they have no `panel.db` row, and folder assignment lives there.
 
