@@ -188,6 +188,12 @@ export const agent = {
         path: `/apps/${encodeURIComponent(name)}/env/append`,
         body: { key, value },
       }),
+    envNames: (name: string) =>
+      agentRequest<{ names: string[] }>({
+        method: "GET",
+        path: `/apps/${encodeURIComponent(name)}/env/names`,
+        timeoutMs: READ_MS,
+      }),
     replaceAgentEnv: (name: string, key: string, value: string) =>
       agentRequest<{ ok: boolean; key: string; restarted: boolean; backup: string }>({
         method: "POST",
