@@ -382,6 +382,10 @@ Binds a panel app to a routing slot, or takes it off its slot (`domain` null). I
 - An agent failure writes an `apps.domain.set` audit row with `result: "error"` and rethrows; on success the `apps` row gets the new `subdomain` and `port` (`""` and `0` when unassigned) and an `ok` audit row, whose message notes "assigned, but the app did not bind the port (stopped)" when the agent reports `state === "assigned"` and not `bound`.
 - For an unassign, the returned `domain` and `port` are the ones that just went dark (the app's previous values).
 
+## `src/lib/agentEnv.ts`
+
+The panel-side copy of the rules for MCP env appends (`apps.add_env`), so a bad call fails before it reaches the agent. `AGENT_ENV_KEY_RE` is `^BY_AGENT_[A-Z0-9_]+$`, names are at most `AGENT_ENV_KEY_MAX` (128) characters, values at most `AGENT_ENV_VALUE_MAX` (8192) UTF-8 bytes and free of `\r`, `\n` and `\0`. `checkReplaceEnvKey` (for `apps.replace_env`) takes any env name (`[A-Za-z_][A-Za-z0-9_]*`) except the protected ones: `PROTECTED_NAMES` and anything starting `LD_` or `DYLD_`, compared upper-cased. Must stay in step with `agent/src/handlers/agent_env.rs`, which enforces the same limits.
+
 ## `src/lib/appRows.ts`
 
 `panel.db` bookkeeping for app deploys, shared by the `/apps` deploy form and the MCP `apps.create` tool. MCP deploys used to write no row at all, so their slot looked free to the pickers and `apps.set_domain` refused them.
@@ -746,7 +750,7 @@ The MCP tool registry: collects the `TOOLS` arrays of every module under `src/li
 
 ### `READ_ONLY_TOOLS`
 
-Tools a read-only token may call: they read state and return no secrets. Anything not listed needs a full-access token, so a new tool is write-level until someone decides otherwise. Left out on purpose: `apps.list_env_files` (returns `.env` contents), `tasks.get` (task logs can hold build output and env values), `mail.track_delivery` (who mails whom), `cron.list` (every job's command line, which can hold a token or a password; the `/cron` page is for admins for the same reason) and `privacy.subject_search` (log lines and records about one person).
+Tools a read-only token may call: they read state and return no secrets. Anything not listed needs a full-access token, so a new tool is write-level until someone decides otherwise. Left out on purpose: `tasks.get` (task logs can hold build output and env values), `mail.track_delivery` (who mails whom), `cron.list` (every job's command line, which can hold a token or a password; the `/cron` page is for admins for the same reason) and `privacy.subject_search` (log lines and records about one person).
 
 ### `DESTRUCTIVE_TOOLS`, `IDEMPOTENT_TOOLS`, `OPEN_WORLD_TOOLS`
 
@@ -774,7 +778,7 @@ Looks up a tool by its dotted JSON-RPC name. Returns null when missing; the rout
 
 ## `src/lib/mcp/tools/apps.ts`
 
-The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.patch_env`, `apps.list_env_files`, `apps.save_env_file`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. `apps.getEnv` (the EnvironmentFile with its secrets) is deliberately not a tool.
+The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.add_env`, `apps.replace_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env access over MCP is write-only by design: nothing reads, lists or deletes env variables or `.env` files (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
 
 ### `APPS_BASE_DIR`
 
@@ -787,6 +791,15 @@ The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `app
 - `docker` settings are sent only with an image or a build; defaults `container_port 0`, `memory_mb 1024`, `cpus 1`, no volumes. Without them a re-run keeps the saved Docker settings.
 - `source_dir`: a build's checkout is where a Node app's is (`/srv/apps/<name>`); an image has none (`""`); a re-run on saved Docker settings keeps what `panel.db` recorded.
 - `exec_start` and `env`: omitted means keep what the app already has. A re-run used to reset a custom entrypoint and wipe the env file.
+- `env` is refused for an app that already exists (a `panel.db` row, a non-empty env file, or a row in `agent.apps.list()`, checked in that order so the cheap file read comes before the systemctl-backed list), so `apps.create` cannot be used to replace an env file. Only a brand-new app gets its first env this way.
+
+### `apps.add_env` `call`
+
+Appends one `BY_AGENT_*` variable through `agent.apps.appendAgentEnv` (agent `POST /apps/{name}/env/append`, see `agent/src/handlers/agent_env.rs`). Both env tools go through `envWrite`: the name and value are checked here first (`checkAgentEnvKey` or `checkReplaceEnvKey`, and `checkAgentEnvValue`, in `src/lib/agentEnv.ts`) and again by the agent, which owns the real rules. It writes its own audit row (the tool name, target `app:KEY`, never the value; an error message has a value of 8+ characters cut out in case it ever appears, shorter ones would mangle the text) next to the route's `mcp.call` row. The response is `{ ok, key, restarted: false, backup }`: the value is not echoed and nothing is restarted. The `value` property is marked `sensitive` so the AI agent page shows it as such. Not in `DESTRUCTIVE_TOOLS` (it only adds) nor `IDEMPOTENT_TOOLS` (a second identical call is refused).
+
+### `apps.replace_env` `call`
+
+Overwrites one existing variable by its exact name through `agent.apps.replaceAgentEnv` (agent `POST /apps/{name}/env/replace`), via `envWrite` with `checkReplaceEnvKey`. Same response shape and audit as `apps.add_env`. In `DESTRUCTIVE_TOOLS` (it replaces a value) and `IDEMPOTENT_TOOLS` (the same call twice leaves the same file).
 - Always sends `skip_dns_check: true`; `issue_ssl` defaults to false and `step` to `"all"`.
 - For `step` `deploy` or `all` (the steps that persist the `apps` row), a `slotConflict` refuses a port or subdomain another app holds before the agent is called, and `recordAppDeploy` records the accepted deploy (see `appRows.ts`).
 

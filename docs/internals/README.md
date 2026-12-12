@@ -6,7 +6,7 @@ When you change a file, update its section in the same change. A new file gets a
 
 ## Docs
 
-- [agent-core-and-apps.md](agent-core-and-apps.md): 8 files, from `agent/src/auth.rs` to `agent/src/handlers/apps.rs`
+- [agent-core-and-apps.md](agent-core-and-apps.md): 9 files, from `agent/src/auth.rs` to `agent/src/handlers/apps.rs`
 - [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md): 6 files, from `agent/src/handlers/backups.rs` to `agent/src/handlers/dns_check.rs`
 - [agent-docker-files-firewall-network.md](agent-docker-files-firewall-network.md): 6 files, from `agent/src/handlers/docker_apps.rs` to `agent/src/handlers/logs.rs`
 - [agent-mail.md](agent-mail.md): 3 files, from `agent/src/handlers/mail.rs` to `agent/src/handlers/mail_check.rs`
@@ -19,7 +19,7 @@ When you change a file, update its section in the same change. A new file gets a
 - [panel-pages-1.md](panel-pages-1.md): 66 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
 - [panel-pages-2.md](panel-pages-2.md): 86 files, from `src/app/(panel)/domains/[domain]/NginxCustomCard.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
 - [panel-pages-3-and-components.md](panel-pages-3-and-components.md): 60 files, from `src/app/(panel)/tasks/[id]/LiveTaskLog.tsx` to `src/components/StatusBadge/StatusBadge.module.css`
-- [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 41 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
+- [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 42 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
 - [panel-lib-2.md](panel-lib-2.md): 36 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
 - [panel-server-actions.md](panel-server-actions.md): 32 files, from `src/server-actions/apps.ts` to `src/server-actions/users.ts`
 
@@ -32,6 +32,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/error.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/exec.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/fs_atomic.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
+| `agent/src/handlers/agent_env.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/app_git.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/app_update_queue.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/apps.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
@@ -318,6 +319,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/instrumentation.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/accent.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/agent.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
+| `src/lib/agentEnv.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/appRouting.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/appRows.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/appSlots.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |

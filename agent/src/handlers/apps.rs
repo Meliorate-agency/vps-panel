@@ -2536,7 +2536,7 @@ fn validate_env_keys(env: &[EnvKv]) -> AgentResult<()> {
     Ok(())
 }
 
-fn render_app_env(env: &[EnvKv], docker: bool) -> String {
+pub(crate) fn render_app_env(env: &[EnvKv], docker: bool) -> String {
     if docker {
         render_env_file(env)
     } else {
@@ -2544,7 +2544,7 @@ fn render_app_env(env: &[EnvKv], docker: bool) -> String {
     }
 }
 
-fn parse_app_env(body: &str, docker: bool) -> Vec<EnvKv> {
+pub(crate) fn parse_app_env(body: &str, docker: bool) -> Vec<EnvKv> {
     if docker {
         parse_env_file(body)
     } else {
@@ -2556,7 +2556,7 @@ fn unit_env_to_docker(body: &str) -> String {
     render_env_file(&parse_unit_env_file(body))
 }
 
-fn systemd_env_quote(value: &str) -> String {
+pub(crate) fn systemd_env_quote(value: &str) -> String {
     let plain = !value.contains(['\\', '\n'])
         && !value.starts_with(['\'', '"', ' ', '\t'])
         && !value.ends_with([' ', '\t']);
