@@ -213,7 +213,7 @@ Strategy: `reject_untrusted_symlinks(path)` first, then walk up to the first exi
 
 ## `agent/src/handlers/agent_env.rs`
 
-Write-only env variables for AI agents: the backend of the MCP tools `apps.add_env` (route `POST /apps/{name}/env/append`) and `apps.replace_env` (route `POST /apps/{name}/env/replace`), both with `{ key, value }`.
+Write-only env variables for AI agents: the backend of the MCP tools `apps.add_env` (route `POST /apps/{name}/env/append`) and `apps.replace_env` (route `POST /apps/{name}/env/replace`), both with `{ key, value }`, plus `apps.list_env_names` (route `GET /apps/{name}/env/names`).
 
 ### Rules (`validate_agent_key`, `validate_agent_value`)
 
@@ -235,6 +235,10 @@ The whole operation, with the env directory as a parameter so tests run in a tem
 4. One line is appended to the raw text (a missing final newline is added first), so comments and the other lines stay byte for byte. systemd apps get `systemd_env_quote`d values (from `apps.rs`), Docker apps the plain `KEY=value` docker reads. Written atomically `0640`, chowned `root:apps`.
 
 Nothing is restarted (`restarted: false`): the value takes effect at the next restart, or after an Update for build-time variables. The handler logs `agent env variable appended` with app and key only.
+
+### `names_at`
+
+The names in `<name>.env` as `parse_app_env` reads them (so commented lines are not names), sorted and de-duplicated, with nothing about values. An app without an env file is refused like the other two. Handler: `env_names`.
 
 ### `replace_at`
 

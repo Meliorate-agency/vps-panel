@@ -24,6 +24,7 @@ const READ_ONLY_TOOLS = new Set([
   "apps.get",
   "apps.git_status",
   "apps.source_state",
+  "apps.list_env_names",
   "db.list_users",
   "db.list_databases",
   "dns.list_zones",

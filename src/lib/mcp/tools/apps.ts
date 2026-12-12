@@ -330,9 +330,25 @@ export const TOOLS: Tool[] = [
   },
   {
     page: "Apps",
+    name: "apps.list_env_names",
+    description:
+      "List the NAMES of the variables in an app's EnvironmentFile, sorted, without values (values are never returned by any tool). Use it to find the exact name for apps.replace_env, or to check that a BY_AGENT_ name is free before apps.add_env.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string", description: "App name." } },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const r = await agent.apps.envNames(requireString(args, "name"));
+      return { names: Array.isArray(r.names) ? r.names.filter((n) => typeof n === "string") : [] };
+    },
+  },
+  {
+    page: "Apps",
     name: "apps.add_env",
     description:
-      "Add ONE new environment variable to an existing app's EnvironmentFile. Append-only: the name must be new and start with BY_AGENT_ (then only A-Z, 0-9, _), e.g. BY_AGENT_STRIPE_KEY; a name that already exists is refused and never overwritten (change an existing variable with apps.replace_env). There is no tool to read, list or delete env variables. The value may not contain line breaks or null bytes (max 8 KB) and is never returned. The app is NOT restarted: the variable takes effect at the next restart (apps.restart) or, for build-time variables, after apps.update. Returns { ok, key, restarted: false, backup } where backup is the path of the copy of the file taken before the change.",
+      "Add ONE new environment variable to an existing app's EnvironmentFile. Append-only: the name must be new and start with BY_AGENT_ (then only A-Z, 0-9, _), e.g. BY_AGENT_STRIPE_KEY; a name that already exists is refused and never overwritten (change an existing variable with apps.replace_env). No tool returns values or deletes variables (apps.list_env_names gives names only). The value may not contain line breaks or null bytes (max 8 KB) and is never returned. The app is NOT restarted: the variable takes effect at the next restart (apps.restart) or, for build-time variables, after apps.update. Returns { ok, key, restarted: false, backup } where backup is the path of the copy of the file taken before the change.",
     inputSchema: {
       type: "object",
       properties: {
@@ -357,7 +373,7 @@ export const TOOLS: Tool[] = [
     page: "Apps",
     name: "apps.replace_env",
     description:
-      "Overwrite the value of ONE variable that already exists in an app's EnvironmentFile. You must give its exact name (case-sensitive); a name that does not exist is refused and nothing is created (new variables go through apps.add_env). Variables that control how programs start (PORT, PATH, NODE_OPTIONS, LD_*, DYLD_*, PYTHONPATH, BASH_ENV and similar) are protected and refused. There is no tool to read, list or delete env variables, and the old value is never returned. The value may not contain line breaks or null bytes (max 8 KB). The app is NOT restarted: the new value takes effect at the next restart (apps.restart) or, for build-time variables, after apps.update. Returns { ok, key, restarted: false, backup } where backup is the path of the copy of the file taken before the change.",
+      "Overwrite the value of ONE variable that already exists in an app's EnvironmentFile. You must give its exact name (case-sensitive); a name that does not exist is refused and nothing is created (new variables go through apps.add_env). Variables that control how programs start (PORT, PATH, NODE_OPTIONS, LD_*, DYLD_*, PYTHONPATH, BASH_ENV and similar) are protected and refused. No tool returns values or deletes variables, and the old value is never returned; apps.list_env_names gives the exact names. The value may not contain line breaks or null bytes (max 8 KB). The app is NOT restarted: the new value takes effect at the next restart (apps.restart) or, for build-time variables, after apps.update. Returns { ok, key, restarted: false, backup } where backup is the path of the copy of the file taken before the change.",
     inputSchema: {
       type: "object",
       properties: {
