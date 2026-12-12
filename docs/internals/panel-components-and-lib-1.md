@@ -384,7 +384,7 @@ Binds a panel app to a routing slot, or takes it off its slot (`domain` null). I
 
 ## `src/lib/agentEnv.ts`
 
-The panel-side copy of the rules for MCP env appends (`apps.add_env`), so a bad call fails before it reaches the agent. `AGENT_ENV_KEY_RE` is `^BY_AGENT_[A-Z0-9_]+$`, names are at most `AGENT_ENV_KEY_MAX` (128) characters, values at most `AGENT_ENV_VALUE_MAX` (8192) UTF-8 bytes and free of `\r`, `\n` and `\0`. Must stay in step with `agent/src/handlers/agent_env.rs`, which enforces the same limits.
+The panel-side copy of the rules for MCP env appends (`apps.add_env`), so a bad call fails before it reaches the agent. `AGENT_ENV_KEY_RE` is `^BY_AGENT_[A-Z0-9_]+$`, names are at most `AGENT_ENV_KEY_MAX` (128) characters, values at most `AGENT_ENV_VALUE_MAX` (8192) UTF-8 bytes and free of `\r`, `\n` and `\0`. `checkReplaceEnvKey` (for `apps.replace_env`) takes any env name (`[A-Za-z_][A-Za-z0-9_]*`) except the protected ones: `PROTECTED_NAMES` and anything starting `LD_` or `DYLD_`, compared upper-cased. Must stay in step with `agent/src/handlers/agent_env.rs`, which enforces the same limits.
 
 ## `src/lib/appRows.ts`
 
@@ -778,7 +778,7 @@ Looks up a tool by its dotted JSON-RPC name. Returns null when missing; the rout
 
 ## `src/lib/mcp/tools/apps.ts`
 
-The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.add_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env access over MCP is append-only by design: nothing reads, lists, changes or deletes env variables or `.env` files (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
+The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.add_env`, `apps.replace_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env access over MCP is write-only by design: nothing reads, lists or deletes env variables or `.env` files (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
 
 ### `APPS_BASE_DIR`
 
@@ -795,7 +795,11 @@ The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `app
 
 ### `apps.add_env` `call`
 
-Appends one `BY_AGENT_*` variable through `agent.apps.appendAgentEnv` (agent `POST /apps/{name}/env/append`, see `agent/src/handlers/agent_env.rs`). The name and value are checked here first with `checkAgentEnvKey` / `checkAgentEnvValue` (`src/lib/agentEnv.ts`) and again by the agent, which owns the real rules. Writes its own audit row (`apps.add_env`, target `app:KEY`, never the value; an error message has the value cut out in case it ever appears) next to the route's `mcp.call` row. The response is `{ ok, key, restarted: false, backup }`: the value is not echoed and nothing is restarted. The `value` property is marked `sensitive` so the AI agent page shows it as such. Not in `DESTRUCTIVE_TOOLS` (it only adds) nor `IDEMPOTENT_TOOLS` (a second identical call is refused).
+Appends one `BY_AGENT_*` variable through `agent.apps.appendAgentEnv` (agent `POST /apps/{name}/env/append`, see `agent/src/handlers/agent_env.rs`). Both env tools go through `envWrite`: the name and value are checked here first (`checkAgentEnvKey` or `checkReplaceEnvKey`, and `checkAgentEnvValue`, in `src/lib/agentEnv.ts`) and again by the agent, which owns the real rules. It writes its own audit row (the tool name, target `app:KEY`, never the value; an error message has a value of 8+ characters cut out in case it ever appears, shorter ones would mangle the text) next to the route's `mcp.call` row. The response is `{ ok, key, restarted: false, backup }`: the value is not echoed and nothing is restarted. The `value` property is marked `sensitive` so the AI agent page shows it as such. Not in `DESTRUCTIVE_TOOLS` (it only adds) nor `IDEMPOTENT_TOOLS` (a second identical call is refused).
+
+### `apps.replace_env` `call`
+
+Overwrites one existing variable by its exact name through `agent.apps.replaceAgentEnv` (agent `POST /apps/{name}/env/replace`), via `envWrite` with `checkReplaceEnvKey`. Same response shape and audit as `apps.add_env`. In `DESTRUCTIVE_TOOLS` (it replaces a value) and `IDEMPOTENT_TOOLS` (the same call twice leaves the same file).
 - Always sends `skip_dns_check: true`; `issue_ssl` defaults to false and `step` to `"all"`.
 - For `step` `deploy` or `all` (the steps that persist the `apps` row), a `slotConflict` refuses a port or subdomain another app holds before the agent is called, and `recordAppDeploy` records the accepted deploy (see `appRows.ts`).
 

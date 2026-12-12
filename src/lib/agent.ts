@@ -188,6 +188,12 @@ export const agent = {
         path: `/apps/${encodeURIComponent(name)}/env/append`,
         body: { key, value },
       }),
+    replaceAgentEnv: (name: string, key: string, value: string) =>
+      agentRequest<{ ok: boolean; key: string; restarted: boolean; backup: string }>({
+        method: "POST",
+        path: `/apps/${encodeURIComponent(name)}/env/replace`,
+        body: { key, value },
+      }),
     updateQueue: () =>
       agentRequest<AppUpdateQueue>({ method: "GET", path: "/apps-update-queue", timeoutMs: QUICK_MS }),
     updateAll: (names: string[] = []) =>

@@ -3,7 +3,7 @@ import { agent, type CreateApp } from "@/lib/agent";
 import { applyAppRouting } from "@/lib/appRouting";
 import { recordAppDeploy, recordedApp, slotConflict } from "@/lib/appRows";
 import { writeAudit } from "@/lib/audit";
-import { checkAgentEnvKey, checkAgentEnvValue } from "@/lib/agentEnv";
+import { checkAgentEnvKey, checkAgentEnvValue, checkReplaceEnvKey } from "@/lib/agentEnv";
 import {
   optionalBoolean,
   optionalNumber,
@@ -332,7 +332,7 @@ export const TOOLS: Tool[] = [
     page: "Apps",
     name: "apps.add_env",
     description:
-      "Add ONE new environment variable to an existing app's EnvironmentFile. Append-only: the name must be new and start with BY_AGENT_ (then only A-Z, 0-9, _), e.g. BY_AGENT_STRIPE_KEY; a name that already exists is refused and never overwritten. There is no tool to read, list, change or delete env variables. The value may not contain line breaks or null bytes (max 8 KB) and is never returned. The app is NOT restarted: the variable takes effect at the next restart (apps.restart) or, for build-time variables, after apps.update. Returns { ok, key, restarted: false, backup } where backup is the path of the copy of the file taken before the change.",
+      "Add ONE new environment variable to an existing app's EnvironmentFile. Append-only: the name must be new and start with BY_AGENT_ (then only A-Z, 0-9, _), e.g. BY_AGENT_STRIPE_KEY; a name that already exists is refused and never overwritten (change an existing variable with apps.replace_env). There is no tool to read, list or delete env variables. The value may not contain line breaks or null bytes (max 8 KB) and is never returned. The app is NOT restarted: the variable takes effect at the next restart (apps.restart) or, for build-time variables, after apps.update. Returns { ok, key, restarted: false, backup } where backup is the path of the copy of the file taken before the change.",
     inputSchema: {
       type: "object",
       properties: {
@@ -350,28 +350,58 @@ export const TOOLS: Tool[] = [
       required: ["name", "key", "value"],
       additionalProperties: false,
     },
-    call: async (args) => {
-      const name = requireString(args, "name");
-      const key = requireString(args, "key");
-      const value = args.value;
-      if (typeof value !== "string") throw new Error("missing required string argument: value");
-      checkAgentEnvKey(key);
-      checkAgentEnvValue(value);
-      try {
-        const r = await agent.apps.appendAgentEnv(name, key, value);
-        writeAudit({ actorId: null, action: "apps.add_env", target: `${name}:${key}`, result: "ok" });
-        return { ok: r.ok, key: r.key, restarted: false, backup: r.backup };
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        writeAudit({
-          actorId: null,
-          action: "apps.add_env",
-          target: `${name}:${key}`,
-          result: "error",
-          message: value ? msg.split(value).join("[value]") : msg,
-        });
-        throw e;
-      }
+    call: async (args) =>
+      envWrite(args, "apps.add_env", checkAgentEnvKey, (n, k, v) => agent.apps.appendAgentEnv(n, k, v)),
+  },
+  {
+    page: "Apps",
+    name: "apps.replace_env",
+    description:
+      "Overwrite the value of ONE variable that already exists in an app's EnvironmentFile. You must give its exact name (case-sensitive); a name that does not exist is refused and nothing is created (new variables go through apps.add_env). Variables that control how programs start (PORT, PATH, NODE_OPTIONS, LD_*, DYLD_*, PYTHONPATH, BASH_ENV and similar) are protected and refused. There is no tool to read, list or delete env variables, and the old value is never returned. The value may not contain line breaks or null bytes (max 8 KB). The app is NOT restarted: the new value takes effect at the next restart (apps.restart) or, for build-time variables, after apps.update. Returns { ok, key, restarted: false, backup } where backup is the path of the copy of the file taken before the change.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "App name." },
+        key: { type: "string", description: "Exact name of an existing variable, e.g. DATABASE_URL." },
+        value: {
+          type: "string",
+          description: "New value. Single line, no line breaks or null bytes, at most 8 KB.",
+          sensitive: true,
+        },
+      },
+      required: ["name", "key", "value"],
+      additionalProperties: false,
     },
+    call: async (args) =>
+      envWrite(args, "apps.replace_env", checkReplaceEnvKey, (n, k, v) => agent.apps.replaceAgentEnv(n, k, v)),
   },
 ];
+
+async function envWrite(
+  args: Record<string, unknown>,
+  action: string,
+  checkKey: (key: string) => void,
+  send: (name: string, key: string, value: string) => Promise<{ ok: boolean; key: string; backup: string }>,
+) {
+  const name = requireString(args, "name");
+  const key = requireString(args, "key");
+  const value = args.value;
+  if (typeof value !== "string") throw new Error("missing required string argument: value");
+  checkKey(key);
+  checkAgentEnvValue(value);
+  try {
+    const r = await send(name, key, value);
+    writeAudit({ actorId: null, action, target: `${name}:${key}`, result: "ok" });
+    return { ok: r.ok, key: r.key, restarted: false, backup: r.backup };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    writeAudit({
+      actorId: null,
+      action,
+      target: `${name}:${key}`,
+      result: "error",
+      message: value.length >= 8 ? msg.split(value).join("[value]") : msg,
+    });
+    throw e;
+  }
+}

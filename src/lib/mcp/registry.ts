@@ -59,6 +59,7 @@ const READ_ONLY_TOOLS = new Set([
 const DESTRUCTIVE_TOOLS = new Set([
   "apps.stop",
   "apps.update",
+  "apps.replace_env",
   "apps.set_domain",
   "dns.update_record",
   "domains.set_ipv6",
@@ -74,6 +75,7 @@ const DESTRUCTIVE_TOOLS = new Set([
 const IDEMPOTENT_TOOLS = new Set([
   "apps.start",
   "apps.stop",
+  "apps.replace_env",
   "apps.set_domain",
   "dns.create_zone",
   "domains.set_ipv6",

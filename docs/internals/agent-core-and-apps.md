@@ -213,13 +213,17 @@ Strategy: `reject_untrusted_symlinks(path)` first, then walk up to the first exi
 
 ## `agent/src/handlers/agent_env.rs`
 
-Append-only env variables for AI agents: the backend of the MCP tool `apps.add_env`, route `POST /apps/{name}/env/append` with `{ key, value }`.
+Write-only env variables for AI agents: the backend of the MCP tools `apps.add_env` (route `POST /apps/{name}/env/append`) and `apps.replace_env` (route `POST /apps/{name}/env/replace`), both with `{ key, value }`.
 
 ### Rules (`validate_agent_key`, `validate_agent_value`)
 
 - Name: `BY_AGENT_` (`AGENT_ENV_PREFIX`) then at least one of `A-Z`, `0-9`, `_`, at most `MAX_KEY_LEN` (128) characters. The prefix keeps an agent away from names that change how a program starts (`NODE_OPTIONS`, `LD_PRELOAD`, `PATH`, `BASH_ENV`, ...) and from every name the app already uses.
 - Value: at most `MAX_VALUE_LEN` (8192) bytes, no `\n`, `\r` or `\0`: a line break would let one value add a second variable.
 - Error messages never contain the value.
+
+### `validate_replace_key`
+
+For `replace_at`: any valid env name (an existing variable may be lower-case) up to 128 characters, except `PROTECTED_NAMES` and names starting `LD_` or `DYLD_`, compared upper-cased: variables that change how a program starts (`NODE_OPTIONS`, `PATH`, `BASH_ENV`, `PYTHONPATH`, ...) or `PORT`, which the panel owns (`rewrite_env_file_port`).
 
 ### `append_at`
 
@@ -231,6 +235,10 @@ The whole operation, with the env directory as a parameter so tests run in a tem
 4. One line is appended to the raw text (a missing final newline is added first), so comments and the other lines stay byte for byte. systemd apps get `systemd_env_quote`d values (from `apps.rs`), Docker apps the plain `KEY=value` docker reads. Written atomically `0640`, chowned `root:apps`.
 
 Nothing is restarted (`restarted: false`): the value takes effect at the next restart, or after an Update for build-time variables. The handler logs `agent env variable appended` with app and key only.
+
+### `replace_at`
+
+Same lock, env-file and backup steps (`read_env`, `backup_then_write`). The name must already be in the parsed file (`parse_app_env`), else refused with nothing written and no backup; every entry with that name gets the new value and the file is rendered again with `render_app_env`, the way `patch_env` does, so comments and quoting style of other lines are normalised. Logs `agent env variable replaced`.
 
 ## `agent/src/handlers/app_git.rs`
 

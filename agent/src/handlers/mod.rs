@@ -58,6 +58,7 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/{name}/update", post(apps::update))
         .route("/apps/{name}/env", get(apps::get_env).patch(apps::patch_env))
         .route("/apps/{name}/env/append", post(agent_env::append_env))
+        .route("/apps/{name}/env/replace", post(agent_env::replace_env))
         .route("/apps/{name}/entrypoint", patch(apps::set_entrypoint))
         .route("/apps/{name}/routing", patch(apps::set_routing))
         .route(
