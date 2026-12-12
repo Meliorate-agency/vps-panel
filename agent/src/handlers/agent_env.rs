@@ -204,6 +204,20 @@ pub async fn replace_at(
     })
 }
 
+#[derive(Serialize, Debug)]
+pub struct EnvNamesResp {
+    pub names: Vec<String>,
+}
+
+pub async fn names_at(dir: &FsPath, name: &str, docker: bool) -> AgentResult<EnvNamesResp> {
+    validate_name(name)?;
+    let body = read_env(&dir.join(format!("{name}.env")), name).await?;
+    let mut names: Vec<String> = parse_app_env(&body, docker).into_iter().map(|e| e.key).collect();
+    names.sort();
+    names.dedup();
+    Ok(EnvNamesResp { names })
+}
+
 async fn read_env(env_path: &FsPath, name: &str) -> AgentResult<String> {
     match tokio::fs::read_to_string(env_path).await {
         Ok(b) => Ok(b),
@@ -294,6 +308,13 @@ pub async fn replace_env(
     .await?;
     tracing::info!(app = %name, key = %resp.key, "agent env variable replaced");
     Ok(Json(resp))
+}
+
+pub async fn env_names(Path(name): Path<String>) -> AgentResult<Json<EnvNamesResp>> {
+    validate_name(&name)?;
+    Ok(Json(
+        names_at(&PathBuf::from(APPS_ENV_DIR), &name, docker_apps::is_docker_app(&name)).await?,
+    ))
 }
 
 fn now_stamp() -> String {
@@ -471,6 +492,18 @@ mod tests {
         std::fs::write(d.join("box.env"), "A=1\nB=2\n").unwrap();
         replace_at(&d, "box", "B", "x=\"y\"", true, 0, "1").await.unwrap();
         assert_eq!(std::fs::read_to_string(d.join("box.env")).unwrap(), "A=1\nB=x=\"y\"\n");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn names_come_back_sorted_without_values() {
+        let d = tmp();
+        std::fs::write(d.join("web.env"), "ZED=secret-z\n# COMMENTED=x\nAPI_KEY=\"secret-a\"\nZED=again\nB=\n").unwrap();
+        let r = names_at(&d, "web", false).await.unwrap();
+        assert_eq!(r.names, vec!["API_KEY", "B", "ZED"]);
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("secret"));
+        assert!(names_at(&d, "ghost", false).await.is_err());
         let _ = std::fs::remove_dir_all(d);
     }
 }
