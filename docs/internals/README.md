@@ -290,6 +290,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/components/HealthChart/HealthChart.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/InfoTooltip/InfoTooltip.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/InfoTooltip/InfoTooltip.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
+| `src/components/NavPending/NavPending.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/QuickInstallStrip/N8nSettings.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/QuickInstallStrip/N8nUpdateButton.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/QuickInstallStrip/PhpMyAdminSettings.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |

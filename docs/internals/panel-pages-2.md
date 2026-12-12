@@ -289,6 +289,7 @@ Pulls the first integer (up to 5 digits) out of the display string. Handles `"22
 The `(panel)` layout: session check, setup redirect, sidebar, top bar.
 
 - `mcpOn`: the sidebar's MCP item shows whether AI agents can connect (a token is set, `getMcpTokenInfo() !== null`). The MCP actions revalidate, so the badge follows a change at once.
+- `NavPendingProvider` / `NavPendingContent`: while a sidebar link is loading, the content area shows the skeleton instead of the old page (see `NavPending.tsx`).
 
 ## `src/app/(panel)/logs/LogTailer.tsx`
 
