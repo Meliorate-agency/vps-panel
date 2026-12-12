@@ -2,6 +2,8 @@ import "server-only";
 import { agent, type CreateApp } from "@/lib/agent";
 import { applyAppRouting } from "@/lib/appRouting";
 import { recordAppDeploy, recordedApp, slotConflict } from "@/lib/appRows";
+import { writeAudit } from "@/lib/audit";
+import { checkAgentEnvKey, checkAgentEnvValue } from "@/lib/agentEnv";
 import {
   optionalBoolean,
   optionalNumber,
@@ -142,7 +144,7 @@ export const TOOLS: Tool[] = [
         },
         env: {
           type: "array",
-          description: "Environment variables for the systemd unit's EnvironmentFile; they are also exported to npm run build. Replaces the whole file. Omit to keep the current file on a re-deploy (use apps.patch_env to change single keys).",
+          description: "Environment variables for the systemd unit's EnvironmentFile; they are also exported to npm run build. Only for an app that does not exist yet: refused for an existing app, whose env file is never replaced over MCP (add new variables with apps.add_env). Omit on a re-deploy to keep the current file.",
           items: {
             type: "object",
             properties: {
@@ -175,6 +177,17 @@ export const TOOLS: Tool[] = [
       const name = requireString(args, "name");
       const image = optionalString(args, "image");
       const recorded = recordedApp(name);
+      if (args.env !== undefined && args.env !== null) {
+        const exists =
+          recorded !== null ||
+          (await agent.apps.getEnv(name)).env.length > 0 ||
+          (await agent.apps.list()).some((r) => r.name === name);
+        if (exists) {
+          throw new Error(
+            `app ${name} already exists: its env file is never replaced over MCP. Leave env out to keep it, and add new variables with apps.add_env.`,
+          );
+        }
+      }
       const repoUrl = optionalString(args, "repo_url");
       const buildArgs = Array.isArray(args.build_args)
         ? (args.build_args as { key: string; value: string }[]).filter(
@@ -317,82 +330,48 @@ export const TOOLS: Tool[] = [
   },
   {
     page: "Apps",
-    name: "apps.patch_env",
+    name: "apps.add_env",
     description:
-      "Add or change entries in the app's EnvironmentFile; keys not in the list keep their values. Restarts the app if it has a domain assigned (response.restarted). Keys must match `[A-Za-z_][A-Za-z0-9_]*`. Variables read at build time (NEXT_PUBLIC_*, next.config) only take effect after apps.update rebuilds the app.",
+      "Add ONE new environment variable to an existing app's EnvironmentFile. Append-only: the name must be new and start with BY_AGENT_ (then only A-Z, 0-9, _), e.g. BY_AGENT_STRIPE_KEY; a name that already exists is refused and never overwritten. There is no tool to read, list, change or delete env variables. The value may not contain line breaks or null bytes (max 8 KB) and is never returned. The app is NOT restarted: the variable takes effect at the next restart (apps.restart) or, for build-time variables, after apps.update. Returns { ok, key, restarted: false, backup } where backup is the path of the copy of the file taken before the change.",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string", description: "App name." },
-        env: {
-          type: "array",
-          description: "Key/value pairs to upsert into the env file.",
-          items: {
-            type: "object",
-            properties: {
-              key: { type: "string" },
-              value: { type: "string" },
-            },
-            required: ["key", "value"],
-          },
+        key: {
+          type: "string",
+          description: "Exact full variable name. Must match ^BY_AGENT_[A-Z0-9_]+$ and must not exist yet.",
+        },
+        value: {
+          type: "string",
+          description: "Variable value. Single line, no line breaks or null bytes, at most 8 KB.",
+          sensitive: true,
         },
       },
-      required: ["name", "env"],
+      required: ["name", "key", "value"],
       additionalProperties: false,
     },
     call: async (args) => {
       const name = requireString(args, "name");
-      const env = Array.isArray(args.env)
-        ? (args.env as { key: string; value: string }[]).filter(
-            (e) => typeof e?.key === "string" && typeof e?.value === "string",
-          )
-        : [];
-      return agent.apps.patchEnv(name, env);
+      const key = requireString(args, "key");
+      const value = args.value;
+      if (typeof value !== "string") throw new Error("missing required string argument: value");
+      checkAgentEnvKey(key);
+      checkAgentEnvValue(value);
+      try {
+        const r = await agent.apps.appendAgentEnv(name, key, value);
+        writeAudit({ actorId: null, action: "apps.add_env", target: `${name}:${key}`, result: "ok" });
+        return { ok: r.ok, key: r.key, restarted: false, backup: r.backup };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        writeAudit({
+          actorId: null,
+          action: "apps.add_env",
+          target: `${name}:${key}`,
+          result: "error",
+          message: value ? msg.split(value).join("[value]") : msg,
+        });
+        throw e;
+      }
     },
-  },
-  {
-    page: "Apps",
-    name: "apps.list_env_files",
-    description:
-      "List every file whose name starts with .env inside the app's source folder (/srv/apps/<name>), e.g. .env.local - the files the app's own framework loads at build/run time. Returns each file's relative path, absolute path, size, and content (content omitted for files over 256 KB). Distinct from apps.patch_env, which edits the systemd EnvironmentFile.",
-    inputSchema: {
-      type: "object",
-      properties: { name: { type: "string", description: "App name." } },
-      required: ["name"],
-      additionalProperties: false,
-    },
-    call: async (args) => agent.apps.listEnvFiles(requireString(args, "name")),
-  },
-  {
-    page: "Apps",
-    name: "apps.save_env_file",
-    description:
-      "Create or overwrite a .env* file inside the app's source folder, then optionally restart the app. `path` is relative to the source folder (default convention: .env at the root); the file name must start with .env and the path cannot escape the folder. Returns { ok, restarted } where restarted is the systemd unit that was restarted (null when restart was false or no unit exists yet).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string", description: "App name." },
-        path: {
-          type: "string",
-          description:
-            "Relative path under /srv/apps/<name>. The file name must start with .env (e.g. .env, .env.local, apps/web/.env).",
-        },
-        content: { type: "string", description: "Full file body to write." },
-        restart: {
-          type: "boolean",
-          description:
-            "Restart the app after writing so it picks up the new values. Default false.",
-          default: false,
-        },
-      },
-      required: ["name", "path", "content"],
-      additionalProperties: false,
-    },
-    call: async (args) =>
-      agent.apps.saveEnvFile(requireString(args, "name"), {
-        path: requireString(args, "path"),
-        content: requireString(args, "content"),
-        restart: optionalBoolean(args, "restart") ?? false,
-      }),
   },
 ];

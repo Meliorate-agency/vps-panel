@@ -59,8 +59,6 @@ const READ_ONLY_TOOLS = new Set([
 const DESTRUCTIVE_TOOLS = new Set([
   "apps.stop",
   "apps.update",
-  "apps.patch_env",
-  "apps.save_env_file",
   "apps.set_domain",
   "dns.update_record",
   "domains.set_ipv6",

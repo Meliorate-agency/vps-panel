@@ -1,6 +1,6 @@
 # Agent core and apps
 
-This is the per-file reference for the agent's core modules (`auth.rs`, `config.rs`, `error.rs`, `exec.rs`, `fs_atomic.rs`) and its app handlers (`handlers/app_git.rs`, `handlers/app_update_queue.rs`, `handlers/apps.rs`). It holds what the source comments of these files used to say, anchored to the symbol each fact belongs to. `docs/INTERNALS.md` is the overview; read it first for how the panel, the agent and the host fit together.
+This is the per-file reference for the agent's core modules (`auth.rs`, `config.rs`, `error.rs`, `exec.rs`, `fs_atomic.rs`) and its app handlers (`handlers/agent_env.rs`, `handlers/app_git.rs`, `handlers/app_update_queue.rs`, `handlers/apps.rs`). It holds what the source comments of these files used to say, anchored to the symbol each fact belongs to. `docs/INTERNALS.md` is the overview; read it first for how the panel, the agent and the host fit together.
 
 ## `agent/src/auth.rs`
 
@@ -210,6 +210,27 @@ Strategy: `reject_untrusted_symlinks(path)` first, then walk up to the first exi
 - `refuses_a_user_owned_symlink_in_the_parent_chain`: a write through `link/` is refused and creates nothing under the real directory; the real path works.
 - `write_replaces_a_symlink_target_instead_of_following_it`: the victim the link pointed to keeps its content, and the target becomes a regular file.
 - `chmod_refuses_symlinks_and_sets_modes`.
+
+## `agent/src/handlers/agent_env.rs`
+
+Append-only env variables for AI agents: the backend of the MCP tool `apps.add_env`, route `POST /apps/{name}/env/append` with `{ key, value }`.
+
+### Rules (`validate_agent_key`, `validate_agent_value`)
+
+- Name: `BY_AGENT_` (`AGENT_ENV_PREFIX`) then at least one of `A-Z`, `0-9`, `_`, at most `MAX_KEY_LEN` (128) characters. The prefix keeps an agent away from names that change how a program starts (`NODE_OPTIONS`, `LD_PRELOAD`, `PATH`, `BASH_ENV`, ...) and from every name the app already uses.
+- Value: at most `MAX_VALUE_LEN` (8192) bytes, no `\n`, `\r` or `\0`: a line break would let one value add a second variable.
+- Error messages never contain the value.
+
+### `append_at`
+
+The whole operation, with the env directory as a parameter so tests run in a temp dir; `append_env` (the handler) calls it with `/etc/vps-panel/apps`, the app's Docker-ness and `apps_gid`. Under a process-wide lock (`APPEND_LOCK`, so two appends cannot both pass the exists check):
+
+1. The app must already have `<name>.env` (any deployed app has one, `write_deploy_env`); otherwise refused and nothing is created.
+2. `key_exists`: refused with `Conflict` when the parsed file has the name, or when any raw line starts with it followed by `=` (after spaces), so a line the parser skips still counts. Existing variables are never changed.
+3. A copy of the file goes to `env-backups/<name>.env.<UTC stamp>` (dir `0700`, file `0600`), and `prune_backups` keeps the newest `KEEP_BACKUPS` (20) per app.
+4. One line is appended to the raw text (a missing final newline is added first), so comments and the other lines stay byte for byte. systemd apps get `systemd_env_quote`d values (from `apps.rs`), Docker apps the plain `KEY=value` docker reads. Written atomically `0640`, chowned `root:apps`.
+
+Nothing is restarted (`restarted: false`): the value takes effect at the next restart, or after an Update for build-time variables. The handler logs `agent env variable appended` with app and key only.
 
 ## `agent/src/handlers/app_git.rs`
 

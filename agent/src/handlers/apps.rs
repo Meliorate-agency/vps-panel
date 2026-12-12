@@ -2556,7 +2556,7 @@ fn unit_env_to_docker(body: &str) -> String {
     render_env_file(&parse_unit_env_file(body))
 }
 
-fn systemd_env_quote(value: &str) -> String {
+pub(crate) fn systemd_env_quote(value: &str) -> String {
     let plain = !value.contains(['\\', '\n'])
         && !value.starts_with(['\'', '"', ' ', '\t'])
         && !value.ends_with([' ', '\t']);
