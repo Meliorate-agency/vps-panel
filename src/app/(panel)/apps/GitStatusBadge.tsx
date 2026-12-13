@@ -7,6 +7,7 @@ import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import topbarStyles from "@/components/Topbar/Topbar.module.css";
 import pageStyles from "@/components/page.module.css";
 import type { GitStatusResp } from "@/lib/agent";
+import RecheckButton from "./RecheckButton";
 
 type UpdateResult =
   | { ok: true; taskId: string }
@@ -68,6 +69,7 @@ export default function GitStatusBadge({
   const [retrying, startRetry] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const [retryNote, setRetryNote] = useState<string | null>(null);
+  const [recheckError, setRecheckError] = useState<string | null>(null);
   const [retried, setRetried] = useState<{ base: GitStatusResp | undefined; status: GitStatusResp } | null>(null);
   const live = retried && retried.base === status ? retried.status : status;
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -178,6 +180,18 @@ export default function GitStatusBadge({
     });
   };
 
+  const recheck = () => {
+    setRecheckError(null);
+    startRetry(async () => {
+      const r = await refreshAction(appName);
+      if (!r.ok) {
+        setRecheckError(r.error);
+        return;
+      }
+      setRetried({ base: status, status: r.status });
+    });
+  };
+
   if (isExternal) {
     return <span className={pageStyles.muted}>—</span>;
   }
@@ -193,8 +207,16 @@ export default function GitStatusBadge({
   }
   if (!live.error && live.behind === 0 && live.ahead === 0) {
     return (
-      <span title={`up to date · ${live.current_sha ?? ""}`}>
-        <StatusBadge text="up to date" tone="ok" />
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
+        <span title={`up to date · ${live.current_sha ?? ""}`}>
+          <StatusBadge text="up to date" tone="ok" />
+        </span>
+        <RecheckButton
+          onClick={recheck}
+          pending={retrying}
+          error={recheckError}
+          label={`Check ${appName} for updates again`}
+        />
       </span>
     );
   }

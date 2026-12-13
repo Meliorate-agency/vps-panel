@@ -67,7 +67,14 @@ export default function CheckStatusCell({
     );
   }
   if (image) {
-    return <ImageStatusBadge appName={appName} status={image} updateAction={updateAction} />;
+    return (
+      <ImageStatusBadge
+        appName={appName}
+        status={image}
+        updateAction={updateAction}
+        refreshAction={refreshImageAction}
+      />
+    );
   }
 
   const run = () => {

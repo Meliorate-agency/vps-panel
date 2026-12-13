@@ -2,7 +2,7 @@ import { Suspense } from "react";
 import type { DockerImageStatus, GitStatusResp } from "@/lib/agent";
 import topbarStyles from "@/components/Topbar/Topbar.module.css";
 import styles from "@/components/page.module.css";
-import { updateAppAction, refreshGitStatusAction } from "@/server-actions/apps";
+import { updateAppAction, refreshGitStatusAction, refreshImageStatusAction } from "@/server-actions/apps";
 import GitStatusBadge from "./GitStatusBadge";
 import ImageStatusBadge from "./ImageStatusBadge";
 
@@ -66,7 +66,14 @@ async function ImageResolved({
   appName: string;
   status: Promise<DockerImageStatus | undefined>;
 }) {
-  return <ImageStatusBadge appName={appName} status={await status} updateAction={updateAppAction} />;
+  return (
+    <ImageStatusBadge
+      appName={appName}
+      status={await status}
+      updateAction={updateAppAction}
+      refreshAction={refreshImageStatusAction}
+    />
+  );
 }
 
 export function GitStatusSlot(props: {
