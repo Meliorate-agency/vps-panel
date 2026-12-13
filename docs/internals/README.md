@@ -107,6 +107,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/apps/ImageStatusBadge.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/MoveToFolderButton.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/NewFolderButton.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/apps/RecheckButton.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/UpdateAllButton.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/UpdateQueueStrip.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/UpdateStatusSlot.tsx` | [panel-pages-1.md](panel-pages-1.md) |

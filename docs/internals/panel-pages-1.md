@@ -186,7 +186,7 @@ True when there is nothing to act on (no repo, or no error and `behind === 0`): 
 
 ### State
 
-- `retried`: a retried status, kept only while the page still shows the status it replaced (`retried.base === status`); a page refresh brings a newer one from the server, which wins. `live` is the status actually rendered.
+- `retried`: a retried or rechecked status, kept only while the page still shows the status it replaced (`retried.base === status`); a page refresh brings a newer one from the server, which wins. `live` is the status actually rendered.
 - `pos`: viewport-anchored position computed from the trigger's bounding rect. The portaled popover uses `position: fixed`; that combined with body-level mounting escapes the `Table.wrap` stacking context (which `backdrop-filter` creates as a containing block, trapping anything positioned inside it even with a high z-index).
 - `isMobile`: phone versus desktop mode. On phone the anchored position is ignored and a fully centered modal with a backdrop is rendered, so the popup is reachable and fully visible: the trigger button is often at the bottom of the screen or inside a horizontally scrolled table, where anchoring would put the popup off screen.
 
@@ -201,7 +201,7 @@ True when there is nothing to act on (no repo, or no error and `behind === 0`): 
 ### Render branches
 
 - Inert states (no popover): external app or no status renders a muted dash; no repo renders a "no git" pill (title "source_dir is not a git checkout").
-- Up to date (no error, `behind === 0`, `ahead === 0`): a read-only green pill; no action needed.
+- Up to date (no error, `behind === 0`, `ahead === 0`): a green pill with a small `RecheckButton` beside it that runs `refreshAction` again for this app only; the new result replaces the badge in place (same `retried` state as Retry fetch), so a push made since the page loaded shows up as "N behind" without reloading the page. A failed recheck turns the icon red and puts the error in its tooltip.
 - Ahead only (local has unpushed commits, no upstream changes to pull): the update flow would do `git pull --ff-only`, which is a no-op here, so no button is offered; the badge only informs.
 - Everything else is actionable (clickable badge plus popover).
 - Mobile popover style: a centered modal. `width: calc(100vw - 24px)` gives a 12 px gutter each side; `maxWidth: 420` caps it on tablets where `(max-width: 768px)` still applies but the screen is wider than a phone. `maxHeight: calc(100dvh - 24px)` makes the popup fit inside iOS Safari's visible viewport (the vh-includes-address-bar issue).
@@ -214,6 +214,7 @@ True when there is nothing to act on (no repo, or no error and `behind === 0`): 
 The Updates cell of a Docker app on `/apps`: whether the registry has a newer build of its image tag. "Update" pulls it and moves the app onto it (rolled back if it does not come up), then opens the task log.
 
 - `status`: `undefined` when the check failed outright.
+- `refreshAction`: asks the registry again for this app only. Used by the `RecheckButton` next to "up to date"; the result replaces the badge in place while the page still shows the status it replaced (`rechecked.base === status`), the same rule as `GitStatusBadge`'s `retried`.
 
 ## `src/app/(panel)/apps/MoveToFolderButton.tsx`
 
@@ -233,6 +234,12 @@ Compact per-row "move to folder" picker. Renders as a tiny folder-icon button; c
 A "+ New folder" button that expands into an inline name field when clicked. It keeps the `/apps` top bar uncluttered when no operator is in the middle of creating a folder.
 
 - On success the form collapses and is cleared (`formRef.current?.reset()`, `setOpen(false)`) so a second folder add starts fresh.
+
+## `src/app/(panel)/apps/RecheckButton.tsx`
+
+### `RecheckButton`
+
+The small refresh icon shown next to an "up to date" badge on `/apps` (git and image apps). It only renders the button: the badge owns the action and state. The icon spins while `pending`, turns red with the error in its tooltip after a failed check, and has an `aria-label` naming the app. It is 24 px square with a negative vertical margin so it does not make the row taller.
 
 ## `src/app/(panel)/apps/UpdateAllButton.tsx`
 
