@@ -689,3 +689,27 @@ mod tests {
         assert!(!repo.join("config").exists());
     }
 }
+
+pub(crate) async fn forget_all(state: &AppState) -> AgentResult<usize> {
+    if state.tasks.any_live_with_prefix("backups.") {
+        return Err(AgentError::Conflict("a backup or restore is running".into()));
+    }
+    if !is_repo_initialized(state).await? {
+        return Ok(0);
+    }
+    remove_stale_locks(&state.config).await;
+    let out = exec::run_envs("restic", ["snapshots", "--json"], repo_env(state)).await?;
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&out.stdout).unwrap_or_default();
+    let ids: Vec<String> = parsed
+        .iter()
+        .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from))
+        .filter(|id| id.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut args: Vec<&str> = vec!["forget", "--prune"];
+    args.extend(ids.iter().map(|s| s.as_str()));
+    exec::run_envs("restic", args, repo_env(state)).await?;
+    Ok(ids.len())
+}

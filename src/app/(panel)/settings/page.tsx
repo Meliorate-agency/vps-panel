@@ -52,6 +52,11 @@ import { UPLOAD_LIMIT_MAX_MB, uploadLimitMb } from "@/lib/uploadLimit";
 import ThemeForm from "./ThemeForm";
 import TabTitleForm from "./TabTitleForm";
 import SwapForm from "./SwapForm";
+import ServerResetSection from "./ServerResetSection";
+import {
+  loadServerResetInventoryAction,
+  startServerResetAction,
+} from "@/server-actions/serverReset";
 import { setSwapAction } from "@/server-actions/swap";
 import HostnameForm from "./HostnameForm";
 import { setServerHostnameAction } from "@/server-actions/hostname";
@@ -215,7 +220,7 @@ export default async function SettingsPage() {
         {
           id: "server",
           label: "Server",
-          anchors: ["hostname", "ssh-server", "swap"],
+          anchors: ["hostname", "ssh-server", "swap", "server-reset"],
           content: (
             <>
             <div className={styles.section} id="hostname">
@@ -284,6 +289,15 @@ export default async function SettingsPage() {
                 <SwapForm status={swap} action={setSwapAction} />
               )}
             </div>
+            {session?.role === "admin" && (
+              <div className={styles.section} id="server-reset">
+                <h2 className={styles.sectionTitle}>Reset server</h2>
+                <ServerResetSection
+                  loadAction={loadServerResetInventoryAction}
+                  startAction={startServerResetAction}
+                />
+              </div>
+            )}
             </>
           ),
         },
