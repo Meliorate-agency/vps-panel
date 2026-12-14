@@ -22,20 +22,12 @@ import {
   setPanelHostAction,
   completePanelHostSetupAction,
 } from "@/server-actions/panelHost";
-import {
-  createMcpKeyAction,
-  regenerateMcpKeyAction,
-  updateMcpKeyAction,
-  deleteMcpKeyAction,
-} from "@/server-actions/mcpToken";
 import { getSetting } from "@/lib/settings";
 import {
   ACCENT_SETTING_KEY,
   THEME_SETTING_KEY,
   getThemeLibrary,
 } from "@/lib/accent";
-import { listMcpKeys, MAX_KEY_NAME } from "@/lib/mcpToken";
-import { listToolsByPage } from "@/lib/mcp/registry";
 import { agent } from "@/lib/agent";
 import { config } from "@/lib/config";
 import { ACCESS_TTL_SECONDS } from "@/lib/config";
@@ -59,7 +51,6 @@ import UploadLimitForm from "./UploadLimitForm";
 import { UPLOAD_LIMIT_MAX_MB, uploadLimitMb } from "@/lib/uploadLimit";
 import ThemeForm from "./ThemeForm";
 import TabTitleForm from "./TabTitleForm";
-import McpKeysForm from "./McpKeysForm";
 import SwapForm from "./SwapForm";
 import { setSwapAction } from "@/server-actions/swap";
 import HostnameForm from "./HostnameForm";
@@ -91,12 +82,6 @@ export default async function SettingsPage() {
     (await getSetting(ACCENT_SETTING_KEY, ""));
   const savedThemes = getThemeLibrary();
   const tabTitle = await getSetting(TAB_TITLE_KEY, "");
-  const mcpKeys = listMcpKeys();
-  const mcpToolGroups = listToolsByPage().map((g) => ({
-    page: g.page,
-    tools: g.tools.map((t) => ({ name: t.name, description: t.description, readOnly: t.readOnly === true })),
-  }));
-  const mcpEnvFallback = config.mcpToken !== null;
   const sshConfig = await agent.ssh
     .getConfig()
     .catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }));
@@ -392,7 +377,6 @@ export default async function SettingsPage() {
         {
           id: "security",
           label: "Security",
-          anchors: ["mcp-token"],
           content: (
             <>
             <div className={styles.section}>
@@ -417,32 +401,6 @@ export default async function SettingsPage() {
                     <IpAllowlistForm
                       value={ipAllowlist}
                       action={setSettingAction.bind(null, "panel.ip_allowlist")}
-                    />
-                  </div>
-
-            <div className={styles.section} id="mcp-token">
-                    <h2 className={styles.sectionTitle}>MCP keys</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
-                      Bearer tokens external AI clients (Claude Desktop, Cursor, custom
-                      GPTs) send to <span className={styles.code}>/api/mcp</span> as{" "}
-                      <span className={styles.code}>Authorization: Bearer &lt;token&gt;</span>. Make one
-                      key per client, name it, and turn off the tools it should not have: every tool is
-                      on for a new key. Only a hash is stored, so a token is shown once, when made. A
-                      read-only key can list and check status but change nothing. Calls are rate-limited
-                      and each one is in the Audit log with the key name and the caller&apos;s address.
-                      The old <span className={styles.code}>MCP_TOKEN</span> env var still works as a
-                      fallback while no key exists. Browse the tools under{" "}
-                      <span className={styles.code}>/ai-agent</span>.
-                    </p>
-                    <McpKeysForm
-                      keys={mcpKeys}
-                      groups={mcpToolGroups}
-                      envFallbackAvailable={mcpEnvFallback}
-                      maxNameLength={MAX_KEY_NAME}
-                      createAction={createMcpKeyAction}
-                      regenerateAction={regenerateMcpKeyAction}
-                      updateAction={updateMcpKeyAction}
-                      deleteAction={deleteMcpKeyAction}
                     />
                   </div>
             </>

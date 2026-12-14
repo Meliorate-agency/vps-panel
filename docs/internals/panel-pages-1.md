@@ -48,7 +48,7 @@ The two-factor page (verify a code, or enroll).
 
 ### `ConnectionInfo`
 
-Top card on `/ai-agent`. Shows whether MCP is enabled, the endpoint URL, the bearer token it is given (designed to show the active token when it is DB-managed; in practice the `<YOUR_MCP_TOKEN>` placeholder, see `token` below), and one-click copy buttons for the raw URL and a ready-to-paste Claude Desktop config snippet.
+The Connection tab on `/ai-agent`. Its key links are in-page `#mcp-keys` anchors that switch to the Keys tab. Shows whether MCP is enabled, the endpoint URL, the bearer token it is given (designed to show the active token when it is DB-managed; in practice the `<YOUR_MCP_TOKEN>` placeholder, see `token` below), and one-click copy buttons for the raw URL and a ready-to-paste Claude Desktop config snippet.
 
 ### `Props`
 
@@ -60,6 +60,33 @@ Top card on `/ai-agent`. Shows whether MCP is enabled, the endpoint URL, the bea
 ### `copy`
 
 - When `copyText` reports the text was not copied, nothing happens: the text is on screen for manual copy. On success the `copied` state shows for 1500 ms.
+
+## `src/app/(panel)/ai-agent/McpKeys.module.css`
+
+Styles for `McpKeysForm`: the key cards, the access-level segmented toggle, the per-page tool groups and the switch. The switch is a visually hidden `input[role=switch]` followed by a drawn track (`.switch`, `data-on`); keyboard focus on the input outlines the track. Tool rows are at least 44 px tall for touch, and a tool description is cut to one line with an ellipsis so narrow phones keep the switch in view.
+
+## `src/app/(panel)/ai-agent/McpKeysForm.tsx`
+
+The Keys tab of `/ai-agent` (the MCP page), anchor `#mcp-keys`; the older `#mcp-token` anchor opens it too. It used to live on Settings > Security.
+
+### Props
+
+- `keys`: every stored key's metadata (`listMcpKeys()`): name, scope, last four characters, turned-off tools, created and last-used times. Never a token.
+- `groups`: the tools grouped by page, from `listToolsByPage()`, reduced to name, description and `readOnly`.
+- `envFallbackAvailable`: whether `MCP_TOKEN` is set in `.env` (it is used only while no key exists).
+- `maxNameLength`: `MAX_KEY_NAME` from `lib/mcpToken.ts`.
+
+### `McpKeysForm`
+
+- The top row creates a key from a name and an access level (full access is preselected). The new token, and the one from "New token" on a card, is shown once with Copy and Done; only its hash is stored.
+- Each key is a card: name, access level, how many of the tools it can reach are on, the token's last four characters, creation date and when it was last used. "Edit" opens `KeyEditor`; one card is open at a time.
+- Delete warns when it removes the last key (MCP turns off, or `MCP_TOKEN` takes over).
+
+### `KeyEditor`
+
+- Name, access level and one switch per tool, grouped by page in collapsed `<details>`. Every tool is on for a new key; turning one off adds it to the key's `disabledTools`. "All on" / "All off" act on every tool or on one page's tools.
+- With read-only access, tools that change something are shown off and locked ("Needs full access"): the scope decides those, whatever the switches say. Their saved on/off state is kept, so switching back to full access restores it.
+- Save sends the whole turned-off list with any changed name or scope, and is disabled until something changed.
 
 ## `src/app/(panel)/ai-agent/ToolPreview.tsx`
 
@@ -88,6 +115,7 @@ The `/ai-agent` page (title "MCP").
 - `await requireSession()` is checked here, not only in the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - The token is stored only as a hash, so the config snippet carries a placeholder: `token` is `"<YOUR_MCP_TOKEN>"` when `getMcpTokenInfo()` resolves, else `null`.
 - The endpoint is `${scheme}://${host}/api/mcp`, with `host` = the server's domain, else its IP, else `<panel-host>`, and `scheme` `https` when `config.cookieSecure`.
+- Three tabs through `SettingsTabs`: Connection (`ConnectionInfo`), Keys (`McpKeysForm`, anchors `#mcp-keys` and the old `#mcp-token`) and Tools (`ToolPreview`). `keyGroups` is the tool list reduced to name, description and `readOnly` for `McpKeysForm`; `mcpKeys` is key metadata only (tokens are stored as hashes).
 
 ## `src/app/(panel)/apps/AppFolderSection.module.css`
 

@@ -653,33 +653,6 @@ Returns the settings, or why they could not be read: no made-up defaults, or the
 
 Settings > Mail: which IP protocol outgoing mail uses, server-wide and per domain.
 
-## `src/app/(panel)/settings/McpKeys.module.css`
-
-Styles for `McpKeysForm`: the key cards, the access-level segmented toggle, the per-page tool groups and the switch. The switch is a visually hidden `input[role=switch]` followed by a drawn track (`.switch`, `data-on`); keyboard focus on the input outlines the track. Tool rows are at least 44 px tall for touch, and a tool description is cut to one line with an ellipsis so narrow phones keep the switch in view.
-
-## `src/app/(panel)/settings/McpKeysForm.tsx`
-
-Settings > MCP keys (anchor `#mcp-token`, kept so old links still land here).
-
-### Props
-
-- `keys`: every stored key's metadata (`listMcpKeys()`): name, scope, last four characters, turned-off tools, created and last-used times. Never a token.
-- `groups`: the tools grouped by page, from `listToolsByPage()`, reduced to name, description and `readOnly`.
-- `envFallbackAvailable`: whether `MCP_TOKEN` is set in `.env` (it is used only while no key exists).
-- `maxNameLength`: `MAX_KEY_NAME` from `lib/mcpToken.ts`.
-
-### `McpKeysForm`
-
-- The top row creates a key from a name and an access level (full access is preselected). The new token, and the one from "New token" on a card, is shown once with Copy and Done; only its hash is stored.
-- Each key is a card: name, access level, how many of the tools it can reach are on, the token's last four characters, creation date and when it was last used. "Edit" opens `KeyEditor`; one card is open at a time.
-- Delete warns when it removes the last key (MCP turns off, or `MCP_TOKEN` takes over).
-
-### `KeyEditor`
-
-- Name, access level and one switch per tool, grouped by page in collapsed `<details>`. Every tool is on for a new key; turning one off adds it to the key's `disabledTools`. "All on" / "All off" act on every tool or on one page's tools.
-- With read-only access, tools that change something are shown off and locked ("Needs full access"): the scope decides those, whatever the switches say. Their saved on/off state is kept, so switching back to full access restores it.
-- Save sends the whole turned-off list with any changed name or scope, and is disabled until something changed.
-
 ## `src/app/(panel)/settings/NameserverPairForm.tsx`
 
 ### `NameserverPairForm`
@@ -803,7 +776,7 @@ The status could not be read: why, and a way to try again.
 
 ### `SettingsTabs`
 
-Groups the settings cards into tabs. Everything is rendered on the server; this only decides which group is on screen, and keeps the choice in the URL (`?tab=...`) so a reload stays put. Links that point at one setting (`/settings#ssh-server` from the Users page, `#mcp-token` from `/ai-agent`) open the tab holding it and scroll to it.
+Groups the settings cards into tabs; `/ai-agent` (MCP) uses it too, with `label` for the tab list's aria-label. Everything is rendered on the server; this only decides which group is on screen, and keeps the choice in the URL (`?tab=...`) so a reload stays put. Links that point at one setting (`/settings#ssh-server` from the Users page) open the tab holding it and scroll to it. A `hashchange` on the same page does the same, so in-page links like `#mcp-keys` on `/ai-agent` switch tabs.
 
 ## `src/app/(panel)/settings/SshServerForm.tsx`
 
@@ -980,7 +953,6 @@ The agent refused a change with 409 (IPv6 not ready, a port the server needs, no
 
 - Checks the session itself (see the note at the top).
 - `theme`: `ThemeForm` parses this itself and tolerates anything, including the bare hex the setting held before the dials and per-shade pins existed.
-- `mcpKeys`, `mcpToolGroups`: key metadata only (tokens are stored as hashes) and the tool list grouped by page, for `McpKeysForm`.
 - `sshConfig`: no made-up defaults on failure; a form showing guesses would save them.
 - `panelHostName`: offered as the server hostname in one click; not in IP-only mode (`isIP(config.panelHost)`).
 - `panelHostCertStatus`: cert status for the panel host so `PanelHostForm` can show "SSL · Nd" instead of just an "Issue cert" button when a cert already exists. The lookup is skipped in IP-only mode (no FQDN to query).

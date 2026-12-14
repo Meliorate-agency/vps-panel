@@ -95,7 +95,7 @@ function authorize(
     return {
       ok: false,
       status: 503,
-      body: "MCP disabled — create a key under Settings → MCP keys, or set MCP_TOKEN in /etc/vps-panel/.env.",
+      body: "MCP disabled — create a key on the MCP page (Keys tab), or set MCP_TOKEN in /etc/vps-panel/.env.",
     };
   }
   const header = req.headers.get("authorization") ?? "";
