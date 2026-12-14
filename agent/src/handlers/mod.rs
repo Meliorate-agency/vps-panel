@@ -29,6 +29,7 @@ pub mod privacy_subject;
 pub mod quick_install;
 pub mod redirects;
 pub mod sites;
+pub mod server_reset;
 pub mod server_snapshots;
 pub mod ssh;
 pub mod ssl;
@@ -246,6 +247,7 @@ pub fn router(state: AppState) -> Router {
             post(system::set_system_user_password),
         )
         .route("/system/apt-upgrade", post(system::apt_upgrade))
+        .route("/server-reset", post(server_reset::start))
         .route("/system/panel-host", post(system::set_panel_host))
         .route("/system/panel-access", put(panel_access::set))
         .route("/system/root-password", post(system::set_root_password))

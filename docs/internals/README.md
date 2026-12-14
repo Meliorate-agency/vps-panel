@@ -21,6 +21,7 @@ When you change a file, update its section in the same change. A new file gets a
 - [panel-pages-3-and-components.md](panel-pages-3-and-components.md): 60 files, from `src/app/(panel)/tasks/[id]/LiveTaskLog.tsx` to `src/components/StatusBadge/StatusBadge.module.css`
 - [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 42 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
 - [panel-lib-2.md](panel-lib-2.md): 36 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
+- [server-reset.md](server-reset.md): 6 files, the server reset feature (agent handler, uninstall and backup helpers, panel lib, action and section)
 - [panel-server-actions.md](panel-server-actions.md): 32 files, from `src/server-actions/apps.ts` to `src/server-actions/users.ts`
 
 ## Source file to doc
@@ -62,6 +63,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/handlers/privacy_subject.rs` | [agent-postgres-privacy.md](agent-postgres-privacy.md) |
 | `agent/src/handlers/quick_install.rs` | [agent-quick-install-sites.md](agent-quick-install-sites.md) |
 | `agent/src/handlers/redirects.rs` | [agent-quick-install-sites.md](agent-quick-install-sites.md) |
+| `agent/src/handlers/server_reset.rs` | [server-reset.md](server-reset.md) |
 | `agent/src/handlers/server_snapshots.rs` | [agent-quick-install-sites.md](agent-quick-install-sites.md) |
 | `agent/src/handlers/sites.rs` | [agent-quick-install-sites.md](agent-quick-install-sites.md) |
 | `agent/src/handlers/ssh.rs` | [agent-ssh-ssl-swap-system.md](agent-ssh-ssl-swap-system.md) |
@@ -230,6 +232,8 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/settings/PrivacyStatus.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/SettingsTabs.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/SshServerForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/ServerResetSection.tsx` | [server-reset.md](server-reset.md) |
+| `src/app/(panel)/settings/serverReset.module.css` | [server-reset.md](server-reset.md) |
 | `src/app/(panel)/settings/SwapForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/TabTitleForm.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/TabTitleForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
@@ -371,6 +375,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/redirects.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/panelAutoUpdate.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/serverAddress.ts` | [panel-lib-2.md](panel-lib-2.md) |
+| `src/lib/serverReset.ts` | [server-reset.md](server-reset.md) |
 | `src/lib/serverSnapshots/links.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/serverSnapshots/passphrase.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/serverSnapshots/relay.ts` | [panel-lib-2.md](panel-lib-2.md) |
@@ -408,6 +413,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/server-actions/privacy.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/quickInstall.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/redirects.ts` | [panel-server-actions.md](panel-server-actions.md) |
+| `src/server-actions/serverReset.ts` | [server-reset.md](server-reset.md) |
 | `src/server-actions/serverSnapshots.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/services.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/settings.ts` | [panel-server-actions.md](panel-server-actions.md) |

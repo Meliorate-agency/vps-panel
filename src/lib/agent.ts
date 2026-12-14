@@ -1,6 +1,7 @@
 import "server-only";
 import http from "node:http";
 import { config } from "./config";
+import type { ResetPlan } from "./serverReset";
 
 export class AgentError extends Error {
   constructor(public status: number, public body: string) {
@@ -967,6 +968,11 @@ export const agent = {
         path: "/quick-install/phpmyadmin/settings",
         body: req,
       }),
+  },
+
+  serverReset: {
+    start: (plan: ResetPlan) =>
+      agentRequest<TaskAccepted>({ method: "POST", path: "/server-reset", body: plan, timeoutMs: QUICK_MS }),
   },
 
   tailscale: {

@@ -2692,3 +2692,123 @@ mod tests {
         assert_eq!(parse_docker_bind("\n"), None);
     }
 }
+
+pub(crate) const UNINSTALL_REFUSED: &[(&str, &str)] = &[
+    ("mariadb", "the panel keeps its mail and DNS data in MariaDB"),
+    ("nginx", "the panel itself is served by nginx"),
+];
+
+pub(crate) fn uninstall_refusal(slug: &str) -> Option<String> {
+    if lookup(slug).is_none() {
+        return Some(format!("unknown package: {slug}"));
+    }
+    UNINSTALL_REFUSED
+        .iter()
+        .find(|(s, _)| *s == slug)
+        .map(|(s, why)| format!("{s} cannot be uninstalled: {why}"))
+}
+
+fn uninstall_containers(slug: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match slug {
+        "qdrant" => Some(("qdrant", &["qdrant_storage"])),
+        "pgadmin" => Some(("pgadmin", &["pgadmin_data"])),
+        "phpmyadmin" => Some(("phpmyadmin", &[])),
+        "roundcube" => Some(("roundcube", &["roundcube_db", "roundcube_config"])),
+        "n8n" => Some(("n8n", &["n8n_data"])),
+        _ => None,
+    }
+}
+
+async fn installed_packages(pattern: &str) -> Vec<String> {
+    let out = match exec::run("dpkg-query", ["-W", "-f", "${Package} ${Status}\\n", pattern]).await {
+        Ok(o) => o.stdout,
+        Err(_) => return Vec::new(),
+    };
+    out.lines()
+        .filter(|l| l.ends_with(" installed"))
+        .filter_map(|l| l.split_whitespace().next().map(String::from))
+        .collect()
+}
+
+async fn purge_packages(pkgs: &[String], log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+    if pkgs.is_empty() {
+        log("  no packages to remove".into());
+        return Ok(());
+    }
+    log(format!("  $ apt-get purge -y {}", pkgs.join(" ")));
+    let mut args: Vec<&str> = vec!["purge", "-y"];
+    args.extend(pkgs.iter().map(|s| s.as_str()));
+    exec::run_envs("apt-get", args, [("DEBIAN_FRONTEND", "noninteractive")])
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = exec::run_envs("apt-get", ["autoremove", "-y"], [("DEBIAN_FRONTEND", "noninteractive")]).await;
+    Ok(())
+}
+
+async fn containers_on_disk() -> usize {
+    let mut n = 0;
+    if let Ok(mut rd) = tokio::fs::read_dir("/var/lib/docker/containers").await {
+        while let Ok(Some(_)) = rd.next_entry().await {
+            n += 1;
+        }
+    }
+    n
+}
+
+pub(crate) async fn uninstall(slug: &str, log: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+    if let Some(why) = uninstall_refusal(slug) {
+        return Err(why);
+    }
+    if let Some((container, volumes)) = uninstall_containers(slug) {
+        log(format!("  $ docker rm -f {container}"));
+        let _ = exec::run("docker", ["rm", "-f", container]).await;
+        for v in volumes {
+            log(format!("  $ docker volume rm {v}"));
+            let _ = exec::run("docker", ["volume", "rm", v]).await;
+        }
+        return Ok(());
+    }
+    match slug {
+        "redis" => {
+            let _ = exec::run("systemctl", ["stop", "redis-server"]).await;
+            purge_packages(&installed_packages("redis*").await, log).await?;
+            let _ = tokio::fs::remove_dir_all("/var/lib/redis").await;
+            Ok(())
+        }
+        "pgvector" => purge_packages(&installed_packages("postgresql-*-pgvector").await, log).await,
+        "postgresql" => {
+            let _ = exec::run("systemctl", ["stop", "postgresql"]).await;
+            purge_packages(&installed_packages("postgresql*").await, log).await?;
+            let _ = tokio::fs::remove_dir_all("/var/lib/postgresql").await;
+            let _ = tokio::fs::remove_dir_all("/etc/postgresql").await;
+            Ok(())
+        }
+        "docker" => {
+            let count = match exec::run("docker", ["ps", "-aq"]).await {
+                Ok(o) => o.stdout.lines().filter(|l| !l.trim().is_empty()).count(),
+                Err(_) => containers_on_disk().await,
+            };
+            if count > 0 {
+                return Err(format!(
+                    "{count} container(s) still exist; remove the Docker apps and Docker one-click installs first"
+                ));
+            }
+            let _ = exec::run("systemctl", ["stop", "docker.socket", "docker", "containerd"]).await;
+            let mut pkgs = installed_packages("docker*").await;
+            pkgs.extend(installed_packages("containerd*").await);
+            purge_packages(&pkgs, log).await?;
+            let _ = tokio::fs::remove_dir_all("/var/lib/docker").await;
+            let _ = tokio::fs::remove_dir_all("/var/lib/containerd").await;
+            Ok(())
+        }
+        "tailscale" => {
+            log("  $ tailscale logout".into());
+            let _ = exec::run("tailscale", ["logout"]).await;
+            let _ = exec::run("systemctl", ["stop", "tailscaled"]).await;
+            purge_packages(&installed_packages("tailscale*").await, log).await?;
+            let _ = tokio::fs::remove_dir_all("/var/lib/tailscale").await;
+            Ok(())
+        }
+        other => Err(format!("{other} has no uninstall step")),
+    }
+}

@@ -957,6 +957,7 @@ The agent refused a change with 409 (IPv6 not ready, a port the server needs, no
 - `panelHostName`: offered as the server hostname in one click; not in IP-only mode (`isIP(config.panelHost)`).
 - `panelHostCertStatus`: cert status for the panel host so `PanelHostForm` can show "SSL · Nd" instead of just an "Issue cert" button when a cert already exists. The lookup is skipped in IP-only mode (no FQDN to query).
 - The Privacy tab passes `isAdmin={session?.role === "admin"}`: the personal data request is for admins and is not rendered for anyone else.
+- The Server tab ends with Reset server, rendered for admins only ([server-reset.md](server-reset.md)).
 
 ## `src/app/(panel)/settings/privacy.module.css`
 

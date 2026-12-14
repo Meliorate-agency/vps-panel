@@ -76,7 +76,7 @@ the doc that describes it. Read the matching doc before changing a file; this pa
 | `nginx_template.rs`, `systemd_template.rs` | Renderers for vhosts and units. |
 | `notify.rs` | Email and webhook notifications. |
 | `server_ip.rs` | The server's own addresses and private range checks. |
-| `handlers/*` | One module per feature (apps, app_git, docker_apps, app_update_queue, sites, redirects, ssl, dns, dns_check, mail, mail_aliases, mail_check, mail_ip, mail_log, databases, postgres, backups, files, firewall, ssh, terminal, cron, system, systemd, logs, diag, health, hostname, ipv6, nginx, nginx_custom, panel_access, privacy, privacy_subject, quick_install, server_snapshots, swap, tailscale, tasks). `mail_schema.sql` and `pdns_schema.sql` are the mail and PowerDNS schemas. |
+| `handlers/*` | One module per feature (apps, app_git, docker_apps, app_update_queue, sites, redirects, ssl, dns, dns_check, mail, mail_aliases, mail_check, mail_ip, mail_log, databases, postgres, backups, files, firewall, ssh, terminal, cron, system, systemd, logs, diag, health, hostname, ipv6, nginx, nginx_custom, panel_access, privacy, privacy_subject, quick_install, server_reset, server_snapshots, swap, tailscale, tasks). `mail_schema.sql` and `pdns_schema.sql` are the mail and PowerDNS schemas. |
 | `snapshot/*` | Whole-server snapshot export, import, merge and pull. |
 
 ## Panel request path
