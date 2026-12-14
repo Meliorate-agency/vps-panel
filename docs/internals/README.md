@@ -94,6 +94,8 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(auth)/login/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(auth)/totp/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/ConnectionInfo.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/ai-agent/McpKeys.module.css` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/ai-agent/McpKeysForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/ToolPreview.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/page.module.css` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
@@ -216,8 +218,6 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/settings/MailIpDefaultForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/MailIpDomains.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/MailIpSection.tsx` | [panel-pages-2.md](panel-pages-2.md) |
-| `src/app/(panel)/settings/McpKeys.module.css` | [panel-pages-2.md](panel-pages-2.md) |
-| `src/app/(panel)/settings/McpKeysForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/NameserverPairForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PanelAutoUpdateForm.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PanelAutoUpdateForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |

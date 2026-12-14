@@ -478,7 +478,7 @@ Live checks, slow because of DNS lookups: `mailIpCheckAction` checks both protoc
 
 ## `src/server-actions/mcpToken.ts`
 
-MCP keys on Settings. All admin-only; every change revalidates `/settings` and `/ai-agent` (`refresh`) and writes an audit row naming the key by id and name.
+MCP keys on the MCP page (`/ai-agent`, Keys tab). All admin-only; every change revalidates `/settings` and `/ai-agent` (`refresh`) and writes an audit row naming the key by id and name.
 
 - `createMcpKeyAction(name, scope)`: trims and collapses spaces in the name, which must be 1-60 characters and unique (case-insensitive); at most 50 keys. Returns the token this one time. Audit `mcp.key.create`.
 - `regenerateMcpKeyAction(id)`: new token for one key, returned once. Audit `mcp.key.rotate`.

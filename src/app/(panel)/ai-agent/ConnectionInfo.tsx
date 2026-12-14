@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useState } from "react";
 import { copyText } from "@/lib/clipboard";
 import pageStyles from "@/components/page.module.css";
@@ -57,26 +56,26 @@ export default function ConnectionInfo({ enabled, endpoint, token, tokenSource }
         {!enabled && (
           <span className={pageStyles.muted} style={{ fontSize: 12 }}>
             No key yet.{" "}
-            <Link href="/settings#mcp-token" className={pageStyles.code}>
-              Create a key in Settings →
-            </Link>
+            <a href="#mcp-keys" className={pageStyles.code}>
+              Create a key under Keys →
+            </a>
           </span>
         )}
         {enabled && tokenSource === "env" && (
           <span className={pageStyles.muted} style={{ fontSize: 12 }}>
             Token sourced from <span className={pageStyles.code}>MCP_TOKEN</span>{" "}
             env var (legacy).{" "}
-            <Link href="/settings#mcp-token" className={pageStyles.code}>
-              Migrate to Settings →
-            </Link>
+            <a href="#mcp-keys" className={pageStyles.code}>
+              Make a key under Keys →
+            </a>
           </span>
         )}
         {enabled && tokenSource === "db" && (
           <span className={pageStyles.muted} style={{ fontSize: 12 }}>
-            Token managed in{" "}
-            <Link href="/settings#mcp-token" className={pageStyles.code}>
-              Settings → MCP keys
-            </Link>
+            Tokens managed under{" "}
+            <a href="#mcp-keys" className={pageStyles.code}>
+              Keys
+            </a>
           </span>
         )}
       </div>
@@ -119,7 +118,7 @@ export default function ConnectionInfo({ enabled, endpoint, token, tokenSource }
         (Windows){tokenSource === "env"
           ? ", substitute the token,"
           : ""}{" "}
-        then restart Claude Desktop. The tools listed below will appear in
+        then restart Claude Desktop. The tools under Tools will appear in
         Claude&apos;s tool picker.
       </p>
     </div>

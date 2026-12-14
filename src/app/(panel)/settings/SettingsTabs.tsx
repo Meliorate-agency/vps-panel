@@ -10,7 +10,13 @@ export type SettingsTab = {
   content: React.ReactNode;
 };
 
-export default function SettingsTabs({ tabs }: { tabs: SettingsTab[] }) {
+export default function SettingsTabs({
+  tabs,
+  label = "Settings sections",
+}: {
+  tabs: SettingsTab[];
+  label?: string;
+}) {
   const [active, setActive] = useState(tabs[0]?.id ?? "");
   const fromUrl = useRef(false);
 
@@ -31,6 +37,20 @@ export default function SettingsTabs({ tabs }: { tabs: SettingsTab[] }) {
     }
   }, [tabs]);
 
+  useEffect(() => {
+    const onHash = () => {
+      const hash = window.location.hash.replace(/^#/, "");
+      const tab = hash ? tabs.find((t) => t.anchors?.includes(hash)) : undefined;
+      if (!tab) return;
+      setActive(tab.id);
+      requestAnimationFrame(() =>
+        document.getElementById(hash)?.scrollIntoView({ block: "start", behavior: "smooth" }),
+      );
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, [tabs]);
+
   const select = (id: string) => {
     setActive(id);
     const url = new URL(window.location.href);
@@ -44,7 +64,7 @@ export default function SettingsTabs({ tabs }: { tabs: SettingsTab[] }) {
 
   return (
     <>
-      <div className={styles.tabs} role="tablist" aria-label="Settings sections">
+      <div className={styles.tabs} role="tablist" aria-label={label}>
         {tabs.map((t) => (
           <button
             key={t.id}
