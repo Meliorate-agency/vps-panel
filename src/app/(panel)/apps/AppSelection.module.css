@@ -1,0 +1,46 @@
+.box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--accent-fg);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.1s, background 0.1s;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (hover: hover) {
+  .box:hover {
+    border-color: var(--accent);
+  }
+}
+
+.boxOn {
+  background: var(--gradient-accent);
+  border-color: var(--accent);
+}
+
+.list {
+  margin: 0 0 10px;
+  padding-left: 22px;
+}
+
+.list li {
+  margin: 2px 0;
+}
+
+@media (max-width: 768px) {
+  .box {
+    width: 28px;
+    height: 28px;
+    font-size: 13px;
+  }
+}

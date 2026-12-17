@@ -96,7 +96,7 @@ export default function UpdateQueueStrip({
         <div className={styles.text}>
           {running ? (
             <>
-              <strong>Update all:</strong> {queue.done.length} of {total} {total === 1 ? "app" : "apps"} done.
+              <strong>Update queue:</strong> {queue.done.length} of {total} {total === 1 ? "app" : "apps"} done.
               {queue.current && (
                 <>
                   {" "}
@@ -120,7 +120,7 @@ export default function UpdateQueueStrip({
             </>
           ) : (
             <>
-              <strong>Update all finished:</strong> {count("updated")} updated, {count("up_to_date")} up to date
+              <strong>Update queue finished:</strong> {count("updated")} updated, {count("up_to_date")} up to date
               {count("skipped") > 0 ? `, ${count("skipped")} skipped` : ""}
               {failed > 0 ? `, ${failed} failed` : ""}.
             </>

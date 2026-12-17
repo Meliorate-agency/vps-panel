@@ -107,6 +107,8 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/ai-agent/ToolPreview.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/page.module.css` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/apps/AppSelection.module.css` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/apps/AppSelection.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/AppFolderSection.module.css` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/AppFolderSection.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/AutoUpdateCheckToggle.tsx` | [panel-pages-1.md](panel-pages-1.md) |

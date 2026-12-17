@@ -269,6 +269,22 @@ A "+ New folder" button that expands into an inline name field when clicked. It 
 
 The small refresh icon shown next to an "up to date" badge on `/apps` (git and image apps). It only renders the button: the badge owns the action and state. The icon spins while `pending`, turns red with the error in its tooltip after a failed check, and has an `aria-label` naming the app. It is 24 px square with a negative vertical margin so it does not make the row taller.
 
+## `src/app/(panel)/apps/AppSelection.tsx`
+
+Selecting apps on `/apps` to update only those, in the order they were clicked. Admins only: `AppsPage` wraps the page in the provider and adds a narrow first column (`select`) only for them; external apps get no box.
+
+### `AppSelectionProvider`
+
+Holds `order`, the selected app names in click order. Clicking a selected app takes it out and the ones after it move up a number. The selection lives in the browser only and is cleared once a queue is started.
+
+### `SelectAppBox`
+
+A checkbox-like button in each panel app's row: empty when not selected, filled with the app's number in the update order when selected. Bigger on narrow screens for touch.
+
+### `UpdateSelectedButton`
+
+Shown in the header next to Update all once something is selected: "Update selected (N)" plus "Clear". It confirms with the numbered list, then calls `updateSelectedAppsAction` with the names in order; progress shows in `UpdateQueueStrip` like Update all. Names no longer in the list (`validNames`, the panel apps) are dropped.
+
 ## `src/app/(panel)/apps/UpdateAllButton.tsx`
 
 ### `UpdateAllButton`
@@ -279,7 +295,7 @@ The small refresh icon shown next to an "up to date" badge on `/apps` (git and i
 
 ### `UpdateQueueStrip`
 
-The Update all queue on `/apps`: which app is being checked or updated, which wait, and what happened to the ones done. It follows the agent every 2 s while the queue runs and refreshes the page when it ends, so the Updates column shows the new state. The last run's result stays until it is dismissed (remembered in `panel.db`) or the next run starts.
+The update queue on `/apps` (started by Update all or Update selected): which app is being checked or updated, which wait, and what happened to the ones done. It follows the agent every 2 s while the queue runs and refreshes the page when it ends, so the Updates column shows the new state. The last run's result stays until it is dismissed (remembered in `panel.db`) or the next run starts.
 
 - `seenInitial`: a page refresh (Update all started, or the run ended) hands a newer queue down; when `initial` changes the local `queue` is replaced by it.
 - `notable`: up-to-date apps are only counted; the rest (results other than `up_to_date`) get a line each.
@@ -541,6 +557,7 @@ Builds the row data for one app. Extracted so every bucket (named folders, ungro
 
 - `isImageApp`: a Docker app pulled from a registry (`runtime === "docker"` and no `docker_build`) has no checkout; its updates come from the registry. One built from Git is checked like a Node app.
 - `_key: a.name`: the row key for `AppFolderSection` (not a column). The Updates and Comment cells hold per-app state that must not slide to another app's row.
+- `select`: the `SelectAppBox` for Update selected (empty for external apps). The column (`SELECT_COLUMN`) is only added for admins, and only then is the page wrapped in `AppSelectionProvider`.
 
 ### `AppsPage`
 

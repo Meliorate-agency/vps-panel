@@ -449,6 +449,29 @@ export async function updateAllAppsAction(): Promise<
   }
 }
 
+export async function updateSelectedAppsAction(names: string[]): Promise<
+  { ok: true; taskId: string; added: string[] } | { ok: false; error: string }
+> {
+  const s = await requireAdmin();
+  const list = Array.isArray(names) ? names.filter((n) => typeof n === "string" && n.length > 0) : [];
+  if (list.length === 0) return { ok: false, error: "Select at least one app" };
+  try {
+    const res = await agent.apps.updateAll(list);
+    writeAudit({
+      actorId: s.userId,
+      action: "apps.update_selected",
+      result: "ok",
+      message: res.added.length ? `queued in order: ${res.added.join(", ")}` : "already in the queue",
+    });
+    revalidatePath("/apps");
+    return { ok: true, taskId: res.task_id, added: res.added };
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    writeAudit({ actorId: s.userId, action: "apps.update_selected", result: "error", message: msg });
+    return { ok: false, error: msg };
+  }
+}
+
 export async function appUpdateQueueAction(): Promise<
   { ok: true; queue: AppUpdateQueue } | { ok: false; error: string }
 > {
