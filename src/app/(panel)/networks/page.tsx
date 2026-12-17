@@ -33,7 +33,7 @@ const STATUS = {
   online: { text: "online", tone: "ok" },
   late: { text: "late", tone: "warn" },
   offline: { text: "offline", tone: "danger" },
-  waiting: { text: "waiting", tone: "muted" },
+  waiting: { text: "checking…", tone: "muted" },
   self: { text: "this server", tone: "info" },
 } as const;
 
@@ -158,6 +158,8 @@ function NetworkCard({
 }) {
   const others = net.members.filter((m) => !m.self);
   const online = others.filter((m) => m.status === "online").length;
+  const checking = others.filter((m) => m.status === "waiting").length;
+  const plural = others.length === 1 ? "" : "s";
   const self = net.members.find((m) => m.self);
   const invites = net.owned ? listOpenInvites(net.id) : [];
   return (
@@ -168,7 +170,9 @@ function NetworkCard({
           <div className={local.sub}>
             {others.length === 0
               ? "No other servers yet."
-              : `${online} of ${others.length} other server${others.length === 1 ? "" : "s"} online.`}{" "}
+              : checking === others.length
+                ? `Checking ${others.length} other server${plural}…`
+                : `${online} of ${others.length} other server${plural} online${checking ? `, ${checking} still being checked` : ""}.`}{" "}
             {net.owned
               ? "This server owns the network: it invites and removes servers."
               : `Owned by ${net.ownerName}, which invites and removes servers.`}

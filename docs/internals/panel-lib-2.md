@@ -183,7 +183,7 @@ Success is audited as `networks.readdress` ("this server's address <old> -> <new
 
 ### `checkAlerts`
 
-For every member other than this server, a member is down when `now - max(lastSeen, member joined_at, myJoin, startedAt) >= OFFLINE_MS` (60 s).
+For every member other than this server, a member is down when `now - max(lastSeen, member joined_at, myJoin, startedAt) >= OFFLINE_MS` (60 s). `startedAt` is `panelStartedAt()` from the store, stamped once per process on `globalThis`, so the page's status and the alerts share one start time.
 
 - `myJoin` is when this server joined: the roster gives each member the time IT joined, days ago for the old ones, so a server that had just joined used to report them offline before its first ping had a chance.
 - `startedAt` and `joined_at` are in the max because nobody had a chance to ping in the first minute after a restart or after joining.
@@ -339,7 +339,7 @@ What a server reports about itself with every heartbeat: `uptime` (seconds), `lo
 
 ### `peerStatus`
 
-`lastSeen` is the last ping either way that got through. Seen within `ONLINE_MS`: `online`; within `OFFLINE_MS`: `late`; older: `offline`. Never seen: `waiting` during the first `OFFLINE_MS` after joining, then `offline`.
+`lastSeen` is the last ping either way that got through. Seen within `ONLINE_MS`: `online`; within `OFFLINE_MS`: `late`. Otherwise `waiting` (shown as "checking…") while less than `OFFLINE_MS` has passed since `watchingSince`, then `offline`. `networksView` passes `max(member joined_at, myJoin, panelStartedAt())` as `watchingSince`, the same window `checkAlerts` uses: right after this server joins (the roster gives old members their own join time, days ago) or restarts (the stored `lastSeen` is stale), the page says checking instead of offline until the heartbeat had a minute to reach them.
 
 ## `src/lib/networks/stats.ts`
 
