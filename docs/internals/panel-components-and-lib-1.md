@@ -786,7 +786,7 @@ Looks up a tool by its dotted JSON-RPC name. Returns null when missing; the rout
 
 ## `src/lib/mcp/tools/apps.ts`
 
-The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.list_env_names`, `apps.add_env`, `apps.replace_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env values over MCP are write-only by design: nothing returns a value, nothing deletes a variable or `.env` file, and `apps.list_env_names` gives names only (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
+The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.update_queue`, `apps.update_queue_status`, `apps.update_queue_stop`, `apps.list_env_names`, `apps.add_env`, `apps.replace_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env values over MCP are write-only by design: nothing returns a value, nothing deletes a variable or `.env` file, and `apps.list_env_names` gives names only (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
 
 ### `APPS_BASE_DIR`
 
@@ -800,6 +800,10 @@ The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `app
 - `source_dir`: a build's checkout is where a Node app's is (`/srv/apps/<name>`); an image has none (`""`); a re-run on saved Docker settings keeps what `panel.db` recorded.
 - `exec_start` and `env`: omitted means keep what the app already has. A re-run used to reset a custom entrypoint and wipe the env file.
 - `env` is refused for an app that already exists (a `panel.db` row, a non-empty env file, or a row in `agent.apps.list()`, checked in that order so the cheap file read comes before the systemctl-backed list), so `apps.create` cannot be used to replace an env file. Only a brand-new app gets its first env this way.
+
+### `apps.update_queue`, `apps.update_queue_status`, `apps.update_queue_stop` `call`
+
+The ordered app update queue over MCP, the same queue as Update all and Update selected on `/apps`. `apps.update_queue` checks that `names` is an array of non-empty strings, trims them and drops repeats (first one wins, so the order is kept), then calls `agent.apps.updateAll(names)`; an empty or missing list means every panel app. The agent refuses a name it does not manage. Returns `{ task_id, added }`. In `DESTRUCTIVE_TOOLS` (apps restart on a new build) and `OPEN_WORLD_TOOLS` (git fetch, registry pulls). `apps.update_queue_status` returns `agent.apps.updateQueue()` and is in `READ_ONLY_TOOLS`. `apps.update_queue_stop` returns `agent.apps.stopUpdateQueue()` (the waiting apps are skipped, the one in progress finishes) and is in `IDEMPOTENT_TOOLS`. No extra audit row: the route's `mcp.call` row covers them.
 
 ### `apps.list_env_names` `call`
 
