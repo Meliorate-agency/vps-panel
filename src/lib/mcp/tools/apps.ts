@@ -330,6 +330,49 @@ export const TOOLS: Tool[] = [
   },
   {
     page: "Apps",
+    name: "apps.update_queue",
+    description:
+      "Queue apps for update in the exact order given, one at a time, never two builds at once (the same queue as Update all / Update selected on /apps). For each app the panel first checks for something new (new commits, or a newer image on its registry) and updates only the apps that have it; an app whose new version fails to build or does not come up is put back on its previous build and the queue goes on with the next. Omit names (or pass []) to queue every app the panel manages. If a queue is already running the apps join its end; an app already waiting or in progress is not queued twice. Returns { task_id, added } where task_id is the queue's task (follow it with apps.update_queue_status or tasks.get) and added lists the apps queued, in order.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        names: {
+          type: "array",
+          items: { type: "string" },
+          description: "App names in the order to update them, e.g. ['api', 'web']. Omit for every app.",
+        },
+      },
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const raw = args.names;
+      if (raw !== undefined && !Array.isArray(raw)) throw new Error("argument names must be an array of strings");
+      const names: string[] = [];
+      for (const n of (raw as unknown[] | undefined) ?? []) {
+        if (typeof n !== "string" || n.trim() === "") throw new Error("argument names must be an array of app names");
+        if (!names.includes(n.trim())) names.push(n.trim());
+      }
+      return agent.apps.updateAll(names);
+    },
+  },
+  {
+    page: "Apps",
+    name: "apps.update_queue_status",
+    description:
+      "The app update queue as it stands: { running, task_id, current: { name, step: 'checking' | 'updating', task_id } | null, waiting: [names in order], done: [{ name, result: 'updated' | 'up_to_date' | 'failed' | 'skipped', detail, task_id }] }. done holds the last run's results until a new run starts.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    call: async () => agent.apps.updateQueue(),
+  },
+  {
+    page: "Apps",
+    name: "apps.update_queue_stop",
+    description:
+      "Stop the app update queue after the app in progress: the apps still waiting are taken out (recorded as skipped); the one being checked or updated finishes. Returns the queue as apps.update_queue_status does.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    call: async () => agent.apps.stopUpdateQueue(),
+  },
+  {
+    page: "Apps",
     name: "apps.list_env_names",
     description:
       "List the NAMES of the variables in an app's EnvironmentFile, sorted, without values (values are never returned by any tool). Use it to find the exact name for apps.replace_env, or to check that a BY_AGENT_ name is free before apps.add_env.",

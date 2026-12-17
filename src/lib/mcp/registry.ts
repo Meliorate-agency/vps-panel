@@ -26,6 +26,7 @@ const READ_ONLY_TOOLS = new Set([
   "apps.git_status",
   "apps.source_state",
   "apps.list_env_names",
+  "apps.update_queue_status",
   "db.list_users",
   "db.list_databases",
   "dns.list_zones",
@@ -64,6 +65,7 @@ const READ_ONLY_TOOLS = new Set([
 const DESTRUCTIVE_TOOLS = new Set([
   "apps.stop",
   "apps.update",
+  "apps.update_queue",
   "apps.replace_env",
   "apps.set_domain",
   "dns.update_record",
@@ -80,6 +82,7 @@ const DESTRUCTIVE_TOOLS = new Set([
 const IDEMPOTENT_TOOLS = new Set([
   "apps.start",
   "apps.stop",
+  "apps.update_queue_stop",
   "apps.replace_env",
   "apps.set_domain",
   "dns.create_zone",
@@ -99,6 +102,7 @@ const OPEN_WORLD_TOOLS = new Set([
   "apps.create",
   "apps.git_status",
   "apps.update",
+  "apps.update_queue",
   "dns.public_check",
   "domains.ipv6",
   "mail.domain_dns_check",
