@@ -116,3 +116,14 @@
   margin-top: 6px;
   color: var(--danger);
 }
+
+.cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cell .spinner {
+  width: 11px;
+  height: 11px;
+}

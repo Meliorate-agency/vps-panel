@@ -49,6 +49,7 @@ import MoveToFolderButton from "./MoveToFolderButton";
 import NewFolderButton from "./NewFolderButton";
 import UpdateAllButton from "./UpdateAllButton";
 import UpdateQueueStrip from "./UpdateQueueStrip";
+import { QueueAwareUpdates, UpdateQueueProvider } from "./UpdateQueueContext";
 import { AppSelectionProvider, SelectAppBox, UpdateSelectedButton } from "./AppSelection";
 import { getSetting } from "@/lib/settings";
 
@@ -82,6 +83,27 @@ function buildAppRow(
   const isImageApp = isDocker && !a.docker_build;
   const hasUnit = !!a.active;
   const statusText = a.sub || a.active || (isExternal ? "no unit" : "unknown");
+  const updatesCell = autoCheck && isImageApp ? (
+    <ImageStatusSlot appName={a.name} status={imageStatuses.get(a.name) ?? Promise.resolve(undefined)} />
+  ) : autoCheck ? (
+    <GitStatusSlot
+      appName={a.name}
+      status={gitStatuses.get(a.name) ?? Promise.resolve(undefined)}
+      isExternal={isExternal}
+      docker={!!a.docker_build}
+    />
+  ) : isExternal ? (
+    <span className={styles.muted}>—</span>
+  ) : (
+    <CheckStatusCell
+      appName={a.name}
+      imageApp={isImageApp}
+      docker={a.docker_build}
+      updateAction={updateAppAction}
+      refreshGitAction={refreshGitStatusAction}
+      refreshImageAction={refreshImageStatusAction}
+    />
+  );
   return {
     _key: a.name,
     select: isExternal ? <span /> : <SelectAppBox appName={a.name} />,
@@ -115,26 +137,10 @@ function buildAppRow(
       </span>
     ),
     port: a.port || "-",
-    git: autoCheck && isImageApp ? (
-      <ImageStatusSlot appName={a.name} status={imageStatuses.get(a.name) ?? Promise.resolve(undefined)} />
-    ) : autoCheck ? (
-      <GitStatusSlot
-        appName={a.name}
-        status={gitStatuses.get(a.name) ?? Promise.resolve(undefined)}
-        isExternal={isExternal}
-        docker={!!a.docker_build}
-      />
-    ) : isExternal ? (
-      <span className={styles.muted}>—</span>
+    git: isExternal ? (
+      updatesCell
     ) : (
-      <CheckStatusCell
-        appName={a.name}
-        imageApp={isImageApp}
-        docker={a.docker_build}
-        updateAction={updateAppAction}
-        refreshGitAction={refreshGitStatusAction}
-        refreshImageAction={refreshImageStatusAction}
-      />
+      <QueueAwareUpdates appName={a.name}>{updatesCell}</QueueAwareUpdates>
     ),
     status: <StatusBadge text={statusText} />,
     actions: isExternal ? (
@@ -295,7 +301,6 @@ export default async function AppsPage() {
       </div>
 
       <UpdateQueueStrip
-        initial={updateQueue}
         dismissedTaskId={getSetting("apps.update_all_dismissed", "")}
         canManage={session?.role === "admin"}
       />
@@ -408,5 +413,9 @@ export default async function AppsPage() {
       </div>
     </div>
   );
-  return isAdmin ? <AppSelectionProvider>{content}</AppSelectionProvider> : content;
+  return (
+    <UpdateQueueProvider initial={updateQueue}>
+      {isAdmin ? <AppSelectionProvider>{content}</AppSelectionProvider> : content}
+    </UpdateQueueProvider>
+  );
 }

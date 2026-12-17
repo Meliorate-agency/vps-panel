@@ -1,17 +1,11 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
+import { useState, useTransition } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import type { AppUpdateOutcome, AppUpdateQueue } from "@/lib/agent";
-import {
-  appUpdateQueueAction,
-  dismissUpdateAllResultAction,
-  stopAppUpdateQueueAction,
-} from "@/server-actions/apps";
+import type { AppUpdateOutcome } from "@/lib/agent";
+import { dismissUpdateAllResultAction, stopAppUpdateQueueAction } from "@/server-actions/apps";
+import { useUpdateQueue } from "./UpdateQueueContext";
 import styles from "./UpdateQueueStrip.module.css";
-
-const POLL_MS = 2000;
 
 const RESULT_TEXT: Record<AppUpdateOutcome["result"], string> = {
   updated: "updated",
@@ -21,49 +15,17 @@ const RESULT_TEXT: Record<AppUpdateOutcome["result"], string> = {
 };
 
 export default function UpdateQueueStrip({
-  initial,
   dismissedTaskId,
   canManage,
 }: {
-  initial: AppUpdateQueue | null;
   dismissedTaskId: string;
   canManage: boolean;
 }) {
-  const router = useRouter();
-  const [queue, setQueue] = useState(initial);
-  const [seenInitial, setSeenInitial] = useState(initial);
+  const { queue, setQueue } = useUpdateQueue();
   const [dismissed, setDismissed] = useState(dismissedTaskId);
   const [error, setError] = useState<string | null>(null);
   const [stopping, startStop] = useTransition();
-
-  if (initial !== seenInitial) {
-    setSeenInitial(initial);
-    setQueue(initial);
-  }
-
   const running = queue?.running ?? false;
-  useEffect(() => {
-    if (!running) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = async () => {
-      const res = await appUpdateQueueAction().catch(() => null);
-      if (cancelled) return;
-      if (res?.ok) {
-        setQueue(res.queue);
-        if (!res.queue.running) {
-          router.refresh();
-          return;
-        }
-      }
-      timer = setTimeout(tick, POLL_MS);
-    };
-    timer = setTimeout(tick, POLL_MS);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [running, router]);
 
   if (!queue || !queue.task_id) return null;
   if (!running && (queue.done.length === 0 || dismissed === queue.task_id)) return null;
