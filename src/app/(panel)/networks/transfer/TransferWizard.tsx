@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import styles from "@/components/page.module.css";
 import rs from "../../settings/serverReset.module.css";
@@ -80,10 +80,11 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
 
+  const loaded = useRef(false);
   useEffect(() => {
-    let live = true;
+    if (loaded.current) return;
+    loaded.current = true;
     load(networkId, to).then((r) => {
-      if (!live) return;
       if (!r.ok) {
         setError(r.error);
         return;
@@ -91,11 +92,8 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
       setInv(r.inventory);
       setTarget(r.target);
       setTotpRequired(r.totpRequired);
-      setStage("choose");
+      setStage((s) => (s === "loading" ? "choose" : s));
     });
-    return () => {
-      live = false;
-    };
   }, [load, networkId, to]);
 
   const selection = useMemo(() => toSelection(keys, stop, keep), [keys, stop, keep]);

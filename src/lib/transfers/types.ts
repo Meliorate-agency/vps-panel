@@ -91,6 +91,7 @@ export type TransferManifest = {
   folders: string[];
   total_bytes: number;
   warnings: string[];
+  sync_since?: number | null;
 };
 
 export type ItemCheck = { kind: string; name: string; level: "ok" | "warn" | "block"; message: string; new_port: number | null };
@@ -295,4 +296,30 @@ export type TransferView = {
   notes: string[];
   taskId: string | null;
   warnings: string[];
+  cutover: CutoverView | null;
+};
+
+export type DnsChange = { id: number; zone: string; name: string; type: string; from: string; to: string };
+
+export type CutoverState = {
+  ipv4: string | null;
+  ipv6: string | null;
+  ns: string[];
+  dns: DnsChange[];
+  dnsAt: number | null;
+  dnsBackAt: number | null;
+  removeTaskId: string | null;
+  removeState: string | null;
+  removedAt: number | null;
+};
+
+export type SyncView = { id: string; state: string; stateText: string; error: string | null; createdAt: number; result: string | null };
+
+export type CutoverView = CutoverState & {
+  names: string[];
+  zonesMoved: string[];
+  mailDomains: string[];
+  syncs: SyncView[];
+  removable: ItemSummary[];
+  notInstalled: number;
 };

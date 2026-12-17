@@ -397,6 +397,9 @@ pub fn ssh_item_name(k: &SshKeyItem) -> String {
 }
 
 pub async fn check(State(state): State<AppState>, Json(m): Json<Manifest>) -> AgentResult<Json<CheckResult>> {
+    if m.sync_since.is_some() {
+        return Err(AgentError::Invalid("a mail sync is not a transfer".into()));
+    }
     Ok(Json(checks(&state, &m, false).await))
 }
 
@@ -500,7 +503,7 @@ pub struct ImportBody {
     pub passphrase: String,
 }
 
-fn open_error(e: sformat::OpenError) -> AgentError {
+pub(super) fn open_error(e: sformat::OpenError) -> AgentError {
     match e {
         sformat::OpenError::Io(e) => AgentError::Io(e),
         other => AgentError::Invalid(other.to_string()),
@@ -564,6 +567,9 @@ pub async fn import(State(state): State<AppState>, Json(req): Json<ImportBody>) 
         }
     }
     let m = read_manifest(&req.id, &req.passphrase).await?;
+    if m.sync_since.is_some() {
+        return Err(AgentError::Invalid("a mail sync is not installed as a transfer".into()));
+    }
     let c = checks(&state, &m, prior.is_some()).await;
     if let Some(b) = c.general.iter().find(|c| c.level == "block") {
         return Err(AgentError::Conflict(b.message.clone()));

@@ -132,7 +132,7 @@ async fn root_keypairs() -> Vec<String> {
     out
 }
 
-async fn mail_domains(state: &AppState) -> AgentResult<Vec<(i64, String, Vec<(String, i64)>, usize)>> {
+pub(super) async fn mail_domains(state: &AppState) -> AgentResult<Vec<(i64, String, Vec<(String, i64)>, usize)>> {
     let mut conn = crate::handlers::mail::mail_conn(state).await?;
     let domains: Vec<(i64, String)> = conn.query("SELECT id, name FROM virtual_domains ORDER BY name").await?;
     let mut out = Vec::new();
@@ -729,9 +729,9 @@ pub fn refuse_overlap(state: &AppState) -> AgentResult<()> {
     Ok(())
 }
 
-struct Staged {
-    archive_path: String,
-    path: PathBuf,
+pub(super) struct Staged {
+    pub archive_path: String,
+    pub path: PathBuf,
 }
 
 async fn unit_cmd(action: &str, app: &str) -> AgentResult<()> {
@@ -800,7 +800,7 @@ fn keep_role_lines(dump: &str, keep: &BTreeSet<String>) -> String {
     out
 }
 
-fn keep_grant(line: &str, dbs: &BTreeSet<String>) -> bool {
+pub(super) fn keep_grant(line: &str, dbs: &BTreeSet<String>) -> bool {
     let up = line.trim_start().to_ascii_uppercase();
     if up.starts_with("GRANT USAGE ON *.*") {
         return true;
@@ -1029,7 +1029,7 @@ async fn pack(state: &AppState, m: &Manifest, passphrase: &str, staging: &Path, 
     Ok(())
 }
 
-fn write_bundle(
+pub(super) fn write_bundle(
     part: &Path,
     m: &Manifest,
     passphrase: &str,

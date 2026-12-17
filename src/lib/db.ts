@@ -275,6 +275,9 @@ function applyMigrations(handle: Database.Database) {
       created_at      INTEGER NOT NULL,
       updated_at      INTEGER NOT NULL,
       expires_at      INTEGER,
+      kind            TEXT NOT NULL DEFAULT 'transfer',
+      parent_id       TEXT,
+      cutover_json    TEXT,
       PRIMARY KEY (id, direction)
     );
     CREATE TABLE IF NOT EXISTS mcp_keys (

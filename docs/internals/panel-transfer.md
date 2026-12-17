@@ -36,6 +36,9 @@ The sender is A, the receiver B. Every arrow between them is a signed peer POST 
 6. A (driver): polls `status` while `installing` and copies B's final state and results. Then it deletes its
    bundle and revokes the link.
 
+7. Switch-over (A, on the finished card): Point DNS, Sync mail again and Remove from old server; see
+   `cutover.ts` below.
+
 States. Out: `waiting`, `packing`, `installing`, `done`, `failed`, `declined`, `expired`. In: `pending`,
 `accepted`, `pulling`, `installing`, `done`, `failed`, `declined`, `expired`, `discarded`.
 
@@ -55,7 +58,9 @@ The `transfers` table (one row per transfer and direction, primary key `id, dire
 `INSERT OR IGNORE` so a repeated request with the same id is harmless. `updateTransfer(id, dir, patch, onlyFrom)`
 changes a row only while it is in one of the `onlyFrom` states and says whether it did; every state change goes
 through it, so two ticks or a click racing the driver cannot both win. `ACTIVE_OUT` / `ACTIVE_IN` are the
-unfinished states. `pendingIncomingCount` feeds the sidebar badge. `toView` builds what the list shows
+unfinished states. `pendingIncomingCount` feeds the sidebar badge. `kind` is `transfer` or `mailsync` (with `parent_id`); the
+lists show only transfers, with their syncs (`syncsOf`) inside. `cutover_json` holds the switch-over state
+(`parseCutover`: B's addresses and name servers, the DNS records changed, the removal task). `toView` builds what the list shows
 (`stateText` has the wording per direction and state).
 
 ## `src/lib/transfers/flow.ts`
@@ -67,6 +72,33 @@ so ticks never overlap). Also `retryIncoming` (runs the pull or the import again
 `discardIncoming` (the agent's discard, then `discarded`), and `incomingForMcp` (unfinished incoming requests
 with sender, items, sizes and B's check). Audit lines: `transfer.request`, `transfer.accept`, `transfer.decline`,
 `transfer.declined`, `transfer.send`, `transfer.receive`, `transfer.retry`, `transfer.discard`.
+
+Mail sync rows (`kind = 'mailsync'`, `parent_id` = the transfer) use the same table, links and driver. A's
+`syncMail` asks its agent to pack the mail that changed (`/transfers/mailsync/export`) and stores an `out` row
+`packing`; the driver then sends `start` with `kind: "mailsync"`, `parent` and the domains. B accepts it without a
+person only when the parent is a finished transfer from the same server and every domain came with it and was
+installed (`acceptSync`); it pulls, checks that the bundle is a sync holding only those domains, and runs
+`/transfers/mailsync/import`. B's `status` answer for a finished transfer also carries its addresses and name
+servers (from the agent's `ns-pair`); A keeps them in `cutover_json`.
+
+## `src/lib/transfers/cutover.ts`
+
+- `pointDns`: for the names that moved (`movedNames`: app domains, site domains and `mail.<domain>` of moved mail
+  domains, minus what B did not install), finds the zone each lives in here (`zoneFor`, the longest suffix), and
+  changes every enabled A record holding the source's IPv4 (and AAAA holding its IPv6) to B's address
+  (`planDns`). Records pointing anywhere else are left alone. The changes are kept in `cutover_json.dns`, so
+  `pointDnsBack` can set exactly those records back (only where they still hold B's address). Names with no
+  record here are reported. When a zone moved too, the card shows B's name servers to set at the registrar.
+- `removeFromOld`: sends `removalManifest` (the transferred items minus those B did not install; zones only when
+  ticked) to the agent's `/transfers/remove`. `tickCutover` (in the driver) records when it finished.
+- Audit lines: `transfer.point_dns`, `transfer.point_dns_back`, `transfer.mail_sync`, `transfer.remove_source`.
+
+## `src/app/(panel)/networks/CutoverPanel.tsx`
+
+The "Switch over to …" steps on a finished outgoing card: how to test on B before DNS changes (a `curl
+--resolve` line), Point DNS at new server / Point again / Point back here with the records that changed, Sync mail
+again with the last syncs, and Remove from old server: lists what goes, an optional tick for moved zones, password
+and 2FA code. Steps that make no sense after the removal are hidden.
 
 ## `src/app/api/peer/transfer/[action]/route.ts`
 
@@ -84,7 +116,8 @@ the agent's `/transfers/bundles/<name>` through the relay. `snapshot-pull` refus
 `loadTransferInventoryAction` (the agent's inventory, the target's name and URL, whether 2FA is needed),
 `checkTransferAction` (plan plus B's preflight check), `sendTransferAction` (password and 2FA with the same rate
 limit as Server reset, then `send`), `acceptTransferAction`, `declineTransferAction`, `retryTransferAction`,
-`discardTransferAction`. All need an admin.
+`discardTransferAction`, and for the switch-over `pointDnsAction`, `pointDnsBackAction`, `syncMailAction` and
+`removeFromOldAction` (password and 2FA, own rate limit bucket). All need an admin.
 
 ## `src/app/(panel)/networks/transfer/page.tsx` and `TransferWizard.tsx`
 
@@ -114,6 +147,9 @@ already refreshes itself every 10 s (`AutoRefresh`), so states move on without a
 ## `src/lib/mcp/tools/transfers.ts`
 
 `transfers.list_incoming` (read-only): unfinished incoming requests with their items and B's check.
+`transfers.inventory` (read-only): what this server can transfer. `transfers.list` (read-only): outgoing and
+incoming transfers with results and, for finished outgoing ones, the switch-over state. Starting a transfer,
+pointing DNS and removing stay with a person in the panel.
 `transfers.accept` and `transfers.decline` (full keys only) take the id; they do the same as the buttons, with
 "MCP" in the audit line.
 
@@ -132,10 +168,16 @@ already refreshes itself every 10 s (`AutoRefresh`), so states move on without a
 - `src/lib/notificationEvents.ts` and `agent/src/notify.rs`: event `network.transfer_request`.
 - `src/lib/serverSnapshots/links.ts`: `createLink` takes the route prefix; `listLinks` hides transfer links (the
   Server snapshots page shows only its own). `relay.ts`: optional `agentPath`.
-- `src/lib/mcp/registry.ts`: registers the three tools; `transfers.list_incoming` is read-only.
+- `src/lib/mcp/registry.ts`: registers the five tools; all but `transfers.accept` and `transfers.decline` are
+  read-only.
 
 Tested with two panels on one machine (each with its own database, identity and HTTPS name behind nginx), the
 receiver's agent calls passed through to the real agent: a transfer of an app with its PostgreSQL database, a site,
 a zone and a MariaDB database went from request to accept to pack, download and install, and both sides ended
 `done` with the link revoked and the bundles deleted. A second request was listed and declined with the MCP tools
 (accept afterwards was refused), and the sidebar count showed the waiting request. Screens checked at phone size.
+
+Switch-over, same setup: Point DNS moved the app's A record to the receiver's address and Point back restored it;
+Sync mail again added a message that arrived after the transfer and skipped the one already there; Remove from
+old server (password) deleted the app, the mailbox and the mail domain with its files. Found and fixed on the way:
+the wizard jumped back to its first step after sending, because the page re-rendered and loaded the inventory again.

@@ -1008,6 +1008,17 @@ export const agent = {
       agentRequest<Ok>({ method: "POST", path: "/transfers/discard", body: { id }, timeoutMs: READ_MS }),
     status: (id: string) =>
       agentRequest<TransferStatus>({ method: "GET", path: `/transfers/${encodeURIComponent(id)}/status`, timeoutMs: QUICK_MS }),
+    mailsyncExport: (id: string, passphrase: string, domains: string[], since: number) =>
+      agentRequest<TaskAccepted>({
+        method: "POST",
+        path: "/transfers/mailsync/export",
+        body: { id, passphrase, domains, since },
+        timeoutMs: READ_MS,
+      }),
+    mailsyncImport: (id: string, passphrase: string) =>
+      agentRequest<TaskAccepted>({ method: "POST", path: "/transfers/mailsync/import", body: { id, passphrase }, timeoutMs: READ_MS }),
+    remove: (manifest: TransferManifest) =>
+      agentRequest<TaskAccepted>({ method: "POST", path: "/transfers/remove", body: manifest, timeoutMs: READ_MS }),
   },
 
   serverReset: {

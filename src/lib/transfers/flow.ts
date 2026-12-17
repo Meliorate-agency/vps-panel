@@ -10,11 +10,15 @@ import { MAX_BODY, cleanName, randomToken } from "../networks/protocol";
 import { getMember, getNetwork, type MemberRow, type NetworkRow } from "../networks/store";
 import {
   ACTIVE_IN,
+  ACTIVE_OUT,
   getTransfer,
   insertTransfer,
   parseCheck,
+  parseCutover,
   parseManifest,
+  parseResults,
   rowsInState,
+  syncsOf,
   updateTransfer,
   type StoredResults,
   type TransferRow,
@@ -45,7 +49,7 @@ export function bundleName(id: string): string {
   return `xfer-${id}`;
 }
 
-function errText(e: unknown): string {
+export function errText(e: unknown): string {
   if (e instanceof PeerError) return e.message;
   return agentErrorMessage(e).replace(/^(conflict|invalid input|not found): /, "");
 }
@@ -61,7 +65,7 @@ export function peerOf(networkId: string, key: string): { net: NetworkRow; membe
   return { net, member };
 }
 
-async function call<T extends Record<string, unknown>>(member: MemberRow, path: string, body: Record<string, unknown>): Promise<T> {
+export async function call<T extends Record<string, unknown>>(member: MemberRow, path: string, body: Record<string, unknown>): Promise<T> {
   const { data } = await peerRequest<T>({ url: member.url, path, to: member.public_key, body, timeoutMs: PEER_TIMEOUT_MS });
   return data;
 }
@@ -307,9 +311,42 @@ export async function onAnswer(key: string, body: Record<string, unknown>): Prom
   return { ok: true };
 }
 
+function acceptSync(key: string, body: Record<string, unknown>, id: string): void {
+  if (!TRANSFER_ID.test(id) || getTransfer(id, "in")) return;
+  const parentId = typeof body.parent === "string" ? body.parent : "";
+  const parent = getTransfer(parentId, "in");
+  if (!parent || parent.peer_key !== key || parent.kind !== "transfer" || parent.state !== "done") {
+    throw new TransferError("a mail sync needs a finished transfer from the same server");
+  }
+  const domains = Array.isArray(body.domains) ? body.domains.filter((d): d is string => typeof d === "string") : [];
+  const accepted = new Set(parseManifest(parent).mail.map((d) => d.name));
+  const installed = parseResults(parent).skipped;
+  if (!domains.length || domains.some((d) => !accepted.has(d) || installed[`mail:${d}`] !== undefined)) {
+    throw new TransferError("the mail sync names a mail domain that did not come with that transfer");
+  }
+  const manifest = { kind: "vps-panel-transfer", id, mail: domains.map((name) => ({ name })), sync_since: 1 } as unknown as TransferManifest;
+  insertTransfer({
+    id,
+    direction: "in",
+    networkId: parent.network_id,
+    peerKey: key,
+    peerName: parent.peer_name,
+    peerUrl: parent.peer_url,
+    selection: null,
+    manifest,
+    check: null,
+    state: "accepted",
+    createdBy: null,
+    expiresAt: Date.now() + REQUEST_TTL_MS,
+    kind: "mailsync",
+    parentId,
+  });
+}
+
 export async function onStart(key: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   requireMember(body.network, key);
   const id = typeof body.id === "string" ? body.id : "";
+  if (body.kind === "mailsync" && typeof body.abort !== "string") acceptSync(key, body, id);
   const row = getTransfer(id, "in");
   if (!row || row.peer_key !== key) throw new TransferError("no such transfer");
   if (typeof body.abort === "string") {
@@ -332,12 +369,17 @@ export async function onStart(key: string, body: Record<string, unknown>): Promi
   return { ok: true };
 }
 
-export function onStatus(key: string, body: Record<string, unknown>): Record<string, unknown> {
+export async function onStatus(key: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   requireMember(body.network, key);
   const id = typeof body.id === "string" ? body.id : "";
   const row = getTransfer(id, "in");
   if (!row || row.peer_key !== key) throw new TransferError("no such transfer");
-  return { state: row.state, error: row.error, results: row.results_json ? JSON.parse(row.results_json) : null };
+  let addresses: Record<string, unknown> | null = null;
+  if (row.state === "done" && row.kind === "transfer") {
+    const ns = await agent.dns.nsPair().catch(() => null);
+    if (ns) addresses = { ipv4: ns.server_ipv4, ipv6: ns.server_ipv6, ns: [ns.ns1, ns.ns2].filter(Boolean) };
+  }
+  return { state: row.state, error: row.error, results: row.results_json ? JSON.parse(row.results_json) : null, addresses };
 }
 
 async function task(id: string | null): Promise<TaskState | null> {
@@ -359,7 +401,9 @@ async function sendStart(row: TransferRow): Promise<void> {
   const link = createLink(bundleName(row.id), LINK_HOURS, row.created_by, "/api/transfer-pull/");
   const [url, secret] = link.url.split("#");
   try {
-    await call(member, "/api/peer/transfer/start", { network: row.network_id, id: row.id, url, secret, passphrase: row.passphrase });
+    const extra =
+      row.kind === "mailsync" ? { kind: "mailsync", parent: row.parent_id, domains: parseManifest(row).mail.map((d) => d.name) } : {};
+    await call(member, "/api/peer/transfer/start", { network: row.network_id, id: row.id, url, secret, passphrase: row.passphrase, ...extra });
     updateTransfer(row.id, "out", { state: "installing", link_id: link.id, passphrase: null, error: null }, ["packing"]);
   } catch (e) {
     revokeLink(link.id);
@@ -397,7 +441,7 @@ async function tickOut(): Promise<void> {
   for (const row of rowsInState("out", ["installing"])) {
     const member = getMember(row.network_id, row.peer_key);
     if (!member) continue;
-    let data: { state?: string; error?: string | null; results?: StoredResults | null };
+    let data: { state?: string; error?: string | null; results?: StoredResults | null; addresses?: Record<string, unknown> | null };
     try {
       data = await call(member, "/api/peer/transfer/status", { network: row.network_id, id: row.id });
     } catch {
@@ -410,14 +454,46 @@ async function tickOut(): Promise<void> {
       patch.error = data.state === "discarded" ? "discarded on the other server" : (data.error ?? null);
       if (row.link_id) revokeLink(row.link_id);
       await agent.transfers.deleteBundle(bundleName(row.id)).catch(() => {});
+      if (data.state === "done" && data.addresses && row.kind === "transfer") {
+        const a = data.addresses;
+        const str = (v: unknown) => (typeof v === "string" && v.length < 64 ? v : null);
+        patch.cutover_json = JSON.stringify({
+          ...parseCutover(row),
+          ipv4: str(a.ipv4),
+          ipv6: str(a.ipv6),
+          ns: Array.isArray(a.ns) ? a.ns.map(str).filter((x): x is string => !!x).slice(0, 4) : [],
+        });
+      }
     }
     if (Object.keys(patch).length) updateTransfer(row.id, "out", patch);
+  }
+}
+
+async function startSyncImport(row: TransferRow): Promise<void> {
+  const parent = row.parent_id ? getTransfer(row.parent_id, "in") : undefined;
+  const allowed = new Set(parseManifest(row).mail.map((d) => d.name));
+  try {
+    const bundle = await agent.transfers.manifest(row.id, row.passphrase ?? "");
+    const other = manifestItems(bundle).filter((i) => i.kind !== "mail" || !allowed.has(i.name));
+    if (!parent || !bundle.sync_since || other.length) {
+      await agent.transfers.discard(row.id).catch(() => {});
+      updateTransfer(row.id, "in", { state: "failed", error: "the mail sync holds more than the mail it announced; nothing was added", passphrase: null });
+      return;
+    }
+    const { task_id } = await agent.transfers.mailsyncImport(row.id, row.passphrase ?? "");
+    updateTransfer(row.id, "in", { state: "installing", task_id, error: null });
+  } catch (e) {
+    updateTransfer(row.id, "in", { state: "failed", error: errText(e), passphrase: null });
   }
 }
 
 async function startImport(row: TransferRow): Promise<void> {
   if (!row.passphrase) {
     updateTransfer(row.id, "in", { state: "failed", error: "the passphrase is gone; ask the other server to send it again" });
+    return;
+  }
+  if (row.kind === "mailsync") {
+    await startSyncImport(row);
     return;
   }
   let bundle: TransferManifest;
@@ -447,6 +523,19 @@ async function startImport(row: TransferRow): Promise<void> {
 }
 
 async function finishImport(row: TransferRow, t: TaskState): Promise<void> {
+  if (row.kind === "mailsync") {
+    const ok = t.status === "succeeded";
+    const line = (t.log ?? []).findLast((l) => l.startsWith("mail sync")) ?? lastLine(t);
+    updateTransfer(row.id, "in", {
+      state: ok ? "done" : "failed",
+      error: ok ? null : line.slice(0, 400),
+      results_json: JSON.stringify({ results: {}, skipped: {}, notes: [line.slice(0, 400)] }),
+      passphrase: null,
+      pull_secret: null,
+    });
+    if (!ok) await agent.transfers.discard(row.id).catch(() => {});
+    return;
+  }
   const st = await agent.transfers.status(row.id).catch(() => null);
   const j = st?.journal;
   const results: StoredResults = { results: j?.results ?? {}, skipped: j?.skipped ?? {}, notes: j?.notes ?? [] };
@@ -490,7 +579,7 @@ async function tickIn(): Promise<void> {
 
 export async function retryIncoming(id: string, actorId: number | null): Promise<void> {
   const row = getTransfer(id, "in");
-  if (!row || row.state !== "failed") throw new TransferError("only a failed transfer can be tried again");
+  if (!row || row.kind !== "transfer" || row.state !== "failed") throw new TransferError("only a failed transfer can be tried again");
   const st = await agent.transfers.status(id).catch(() => null);
   if (st?.journal && !st.journal.finished && !st.journal.discarded && st.arrived) {
     if (!row.passphrase) throw new TransferError("the passphrase is gone; discard it and ask the other server to send it again");
@@ -524,7 +613,7 @@ export async function discardIncoming(id: string, actorId: number | null): Promi
 }
 
 export function incomingForMcp(): Record<string, unknown>[] {
-  return rowsInState("in", ACTIVE_IN).map((row) => {
+  return rowsInState("in", ACTIVE_IN).filter((row) => row.kind === "transfer").map((row) => {
     const check = parseCheck(row);
     const m = parseManifest(row);
     return {
@@ -555,11 +644,56 @@ export function startTransfers(): void {
   g.__vpsTransfers = setInterval(() => {
     if (busy) return;
     busy = true;
-    Promise.allSettled([tickOut(), tickIn()])
+    Promise.allSettled([tickOut(), tickIn(), import("./cutover").then((c) => c.tickCutover())])
       .then((r) => r.forEach((x) => x.status === "rejected" && console.error("[transfers] tick:", x.reason)))
       .finally(() => {
         busy = false;
       });
   }, 5_000);
   g.__vpsTransfers.unref();
+}
+
+export async function syncMail(parentId: string, actorId: number | null): Promise<string> {
+  const parent = getTransfer(parentId, "out");
+  if (!parent || parent.kind !== "transfer" || parent.state !== "done") throw new TransferError("only a finished transfer can sync mail");
+  const skipped = parseResults(parent).skipped;
+  const domains = parseManifest(parent)
+    .mail.map((d) => d.name)
+    .filter((d) => skipped[`mail:${d}`] === undefined);
+  if (!domains.length) throw new TransferError("no mail domain came with this transfer");
+  if (parseCutover(parent).removedAt) throw new TransferError("the items were removed from this server already");
+  const earlier = syncsOf(parentId, "out");
+  if (earlier.some((x) => ACTIVE_OUT.includes(x.state))) throw new TransferError("a mail sync is running already");
+  const from = earlier.find((x) => x.state === "done")?.created_at ?? parent.created_at;
+  const since = Math.floor(from / 1000) - 600;
+  const member = getMember(parent.network_id, parent.peer_key);
+  if (!member) throw new TransferError("the other server is no longer in the network");
+  const id = newTransferId();
+  const passphrase = randomToken(30);
+  let taskId: string;
+  try {
+    taskId = (await agent.transfers.mailsyncExport(id, passphrase, domains, since)).task_id;
+  } catch (e) {
+    throw new TransferError(errText(e));
+  }
+  const manifest = { kind: "vps-panel-transfer", id, mail: domains.map((name) => ({ name })), sync_since: since } as unknown as TransferManifest;
+  insertTransfer({
+    id,
+    direction: "out",
+    networkId: parent.network_id,
+    peerKey: parent.peer_key,
+    peerName: parent.peer_name,
+    peerUrl: parent.peer_url,
+    selection: null,
+    manifest,
+    check: null,
+    state: "packing",
+    createdBy: actorId,
+    expiresAt: null,
+    kind: "mailsync",
+    parentId,
+  });
+  updateTransfer(id, "out", { task_id: taskId, passphrase });
+  writeAudit({ actorId, action: "transfer.mail_sync", target: parent.peer_url, result: "ok", message: `transfer ${parentId}: mail of ${domains.join(", ")} again` });
+  return id;
 }

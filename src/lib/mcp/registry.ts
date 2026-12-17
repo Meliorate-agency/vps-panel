@@ -36,6 +36,8 @@ const READ_ONLY_TOOLS = new Set([
   "sites.get_nginx_custom",
   "networks.status",
   "transfers.list_incoming",
+  "transfers.inventory",
+  "transfers.list",
   "ssl.list",
   "mail.list_domains",
   "mail.list_mailboxes",

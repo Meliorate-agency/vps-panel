@@ -149,6 +149,38 @@ leaving nothing behind. Mail and keys: a mail domain with a mailbox, a forwarder
 keys of root and of a second user, and a root key pair went across with owners (`vmail`, `_rspamd`, the user) and
 modes intact, and a Discard took all of it back out.
 
+## `agent/src/transfer/cutover.rs`
+
+What happens after a transfer: bringing over mail that arrived late, and removing the items from the source.
+
+- `Manifest.sync_since` (unix seconds) marks a mail sync bundle. `check_manifest` refuses one that holds anything
+  but mail, and `/transfers/check` and `/transfers/import` refuse sync bundles, so a sync can never be installed as
+  a transfer (and the other way round: `/transfers/mailsync/import` refuses a bundle without `sync_since`).
+- `POST /transfers/mailsync/export` `{id, passphrase, domains, since}` (source, task `transfers.mailsync:<id>`):
+  each domain must be a mail domain here. Walks `/var/vmail/<domain>` and copies the message files (`cur/` and
+  `new/` of every folder, plus `maildirfolder` markers; never `tmp/`, Dovecot index files or dot files) whose
+  ctime or mtime is at or after `since` into a bundle `xfer-<id>` under `msync/<domain>/…`. Every file is in the
+  index with its checksum. The panel uses the time of the last finished sync (or of the transfer) minus 10 minutes.
+- `POST /transfers/mailsync/import` `{id, passphrase}` (target, task `transfers.mailsync-import:<id>`): every
+  domain must be a mail domain here. Unpacks only regular files under `msync/` into
+  `STAGE_DIR/<id>-msync`, checks every checksum, then places each file under `/var/vmail/<domain>/` unless the
+  same file or the same message (the file name before `:`, so a message whose flags changed counts as the same)
+  is in that folder's `cur/` or `new/` already. New folders are made `0700`, files `0600`, all owned by `vmail`.
+  Nothing is ever overwritten or deleted. The last log line says how many files were added and skipped.
+- `POST /transfers/remove` (source, body: the manifest of a finished transfer, task `transfers.remove:<id>`):
+  refused while a reset or another transfer step runs. `plan_for` turns the manifest into a Server reset plan
+  (apps with their data, sites, mailboxes and the domains' forwarders, zones, MariaDB and PostgreSQL databases,
+  login keys) and runs it with the reset's own handlers (`server_reset::run`). MariaDB accounts are removed only
+  when every grant they have is on a moved database (`keep_grant`); others are kept and logged. PostgreSQL roles
+  are dropped one by one and kept when PostgreSQL refuses (they still own or may use something here). Then the
+  mail domains (row only once no mailbox or forwarder is left; maildir, DKIM key, mail certificate and helper
+  vhost; SNI maps, Postfix, Dovecot and nginx reloaded) and the key pairs (kept while an app here still clones
+  with them; files and the `Host` block removed). The panel sends only the items the target installed, and the
+  zones only when asked.
+
+Tested with two panels on one machine: a mail sync added a message that arrived after the transfer and skipped
+the one already there; a removal took out the app, the mailbox and the mail domain with its files.
+
 ## Changes to shared code
 
 - `agent/src/snapshot/pull.rs`: `Dest` describes where a pull goes (link prefix, folder, wording, kind, name

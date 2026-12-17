@@ -1,10 +1,55 @@
 import "server-only";
+import { agent } from "@/lib/agent";
 import { accept, decline, incomingForMcp } from "@/lib/transfers/flow";
+import { listTransfers, toView } from "@/lib/transfers/store";
 import { requireString, type Tool } from "../types";
 
 const ID = { type: "string" as const, description: "The transfer id from transfers.list_incoming." };
 
 export const TOOLS: Tool[] = [
+  {
+    page: "My Networks",
+    name: "transfers.inventory",
+    description:
+      "What this server can transfer to another server in My Networks (My Networks > Transfer to…): apps (with runtime, domain, port and the databases they seem to use), sites, DNS zones, PostgreSQL and MariaDB databases, mail domains with their mailboxes, SSH login keys per user and root's key pairs. Items with a problem cannot be moved. Read-only: the transfer itself is started by a person in the panel, with their password.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    call: async () => agent.transfers.inventory(),
+  },
+  {
+    page: "My Networks",
+    name: "transfers.list",
+    description:
+      "Transfers this server sent (outgoing) and received (incoming) in the last 7 days, plus every unfinished or failed one: state, the other server, items and the result per item. For a finished outgoing transfer also the switch-over state: which names move, whether DNS was pointed at the new server (and which records changed), mail syncs, and whether the items were removed from this server.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    call: async () =>
+      listTransfers().map((row) => {
+        const v = toView(row);
+        return {
+          id: v.id,
+          direction: v.direction === "out" ? "outgoing" : "incoming",
+          state: v.state,
+          state_text: v.stateText,
+          other_server: { name: v.peerName, url: v.peerUrl },
+          network: v.networkName,
+          created_at: new Date(v.createdAt).toISOString(),
+          error: v.error,
+          items: v.items.map((i) => ({ kind: i.kind, name: i.name, bytes: i.bytes })),
+          installed: v.results.map((r) => r.key),
+          not_installed: v.skipped,
+          switch_over: v.cutover
+            ? {
+                names: v.cutover.names,
+                new_addresses: { ipv4: v.cutover.ipv4, ipv6: v.cutover.ipv6 },
+                dns_changes: v.cutover.dns,
+                zones_moved: v.cutover.zonesMoved,
+                name_servers_to_set: v.cutover.zonesMoved.length ? v.cutover.ns : [],
+                mail_syncs: v.cutover.syncs.map((s) => ({ state: s.state, at: new Date(s.createdAt).toISOString(), result: s.result, error: s.error })),
+                removal: v.cutover.removeState,
+              }
+            : null,
+        };
+      }),
+  },
   {
     page: "My Networks",
     name: "transfers.list_incoming",

@@ -22,8 +22,8 @@ When you change a file, update its section in the same change. A new file gets a
 - [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 42 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
 - [panel-lib-2.md](panel-lib-2.md): 36 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
 - [server-reset.md](server-reset.md): 6 files, the server reset feature (agent handler, uninstall and backup helpers, panel lib, action and section)
-- [server-transfer.md](server-transfer.md): 3 files, the server transfer engine in the agent (`agent/src/transfer/`)
-- [panel-transfer.md](panel-transfer.md): 11 files, the server transfer screens, peer routes, background driver and MCP tools
+- [server-transfer.md](server-transfer.md): 4 files, the server transfer engine in the agent (`agent/src/transfer/`)
+- [panel-transfer.md](panel-transfer.md): 13 files, the server transfer screens, peer routes, background driver and MCP tools
 - [panel-server-actions.md](panel-server-actions.md): 32 files, from `src/server-actions/apps.ts` to `src/server-actions/users.ts`
 
 ## Source file to doc
@@ -92,6 +92,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/snapshot/mod.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `agent/src/snapshot/plan.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `agent/src/snapshot/pull.rs` | [agent-snapshots.md](agent-snapshots.md) |
+| `agent/src/transfer/cutover.rs` | [server-transfer.md](server-transfer.md) |
 | `agent/src/transfer/mod.rs` | [server-transfer.md](server-transfer.md) |
 | `agent/src/transfer/source.rs` | [server-transfer.md](server-transfer.md) |
 | `agent/src/transfer/target.rs` | [server-transfer.md](server-transfer.md) |
@@ -202,6 +203,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/networks/JoinNetworkForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/networks/NetworkSetup.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/networks/NodeNameForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/networks/CutoverPanel.tsx` | [panel-transfer.md](panel-transfer.md) |
 | `src/app/(panel)/networks/TransferList.tsx` | [panel-transfer.md](panel-transfer.md) |
 | `src/app/(panel)/networks/networks.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/networks/page.tsx` | [panel-pages-2.md](panel-pages-2.md) |
@@ -401,6 +403,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/terminalHistory.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/theme.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/totp.ts` | [panel-lib-2.md](panel-lib-2.md) |
+| `src/lib/transfers/cutover.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/transfers/flow.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/transfers/store.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/transfers/types.ts` | [panel-transfer.md](panel-transfer.md) |

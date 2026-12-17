@@ -1,3 +1,4 @@
+pub mod cutover;
 pub mod source;
 pub mod target;
 
@@ -110,6 +111,7 @@ pub struct Manifest {
     pub folders: Vec<String>,
     pub total_bytes: u64,
     pub warnings: Vec<String>,
+    pub sync_since: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -306,6 +308,17 @@ pub fn check_manifest(m: &Manifest) -> Result<(), String> {
     }
     if !is_valid_id(&m.id) {
         return Err("the transfer id is not valid".into());
+    }
+    if m.sync_since.is_some()
+        && !(m.apps.is_empty()
+            && m.sites.is_empty()
+            && m.zones.is_empty()
+            && m.postgres.is_empty()
+            && m.mariadb.is_empty()
+            && m.keypairs.is_empty()
+            && m.ssh_keys.is_empty())
+    {
+        return Err("a mail sync may only hold mail".into());
     }
     let mut seen = BTreeSet::new();
     for a in &m.apps {

@@ -32,8 +32,13 @@ import {
   acceptTransferAction,
   declineTransferAction,
   discardTransferAction,
+  pointDnsAction,
+  pointDnsBackAction,
+  removeFromOldAction,
   retryTransferAction,
+  syncMailAction,
 } from "@/server-actions/transfers";
+import { db } from "@/lib/db";
 import TransferList from "./TransferList";
 import tl from "./transfers.module.css";
 
@@ -261,7 +266,8 @@ function NetworkCard({
 }
 
 export default async function NetworksPage() {
-  await requireSession();
+  const session = await requireSession();
+  const totpRequired = !!(db().prepare(`SELECT totp_enabled FROM users WHERE id = ?`).get(session.userId) as { totp_enabled: number } | undefined)?.totp_enabled;
   const id = nodeIdentity();
   const own = ownUrl();
   const now = Date.now();
@@ -302,9 +308,16 @@ export default async function NetworksPage() {
       />
       <TransferList
         title="Outgoing transfers"
-        intro="Copies from this server to another one. Everything keeps running here; nothing is removed from this server."
+        intro="Copies from this server to another one. Everything keeps running here until you remove it, after the switch-over steps on a finished transfer."
         transfers={outgoing}
         now={now}
+        cutover={{
+          totpRequired,
+          pointDns: pointDnsAction,
+          pointDnsBack: pointDnsBackAction,
+          syncMail: syncMailAction,
+          remove: removeFromOldAction,
+        }}
       />
 
       <div className={styles.section}>

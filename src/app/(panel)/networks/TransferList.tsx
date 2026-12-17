@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import styles from "@/components/page.module.css";
 import { KIND_LABEL, humanBytes, type ItemCheck, type TransferView } from "@/lib/transfers/types";
+import CutoverPanel, { type CutoverActions } from "./CutoverPanel";
 import local from "./transfers.module.css";
 
 type Act = (id: string) => Promise<{ ok: true } | { ok: false; error: string }>;
@@ -19,6 +20,7 @@ type Props = {
   decline?: Act;
   retry?: Act;
   discard?: Act;
+  cutover?: CutoverActions;
 };
 
 const TONE: Record<string, "ok" | "warn" | "danger" | "muted" | "info"> = {
@@ -54,7 +56,7 @@ function checkFor(checks: ItemCheck[], kind: string, name: string): ItemCheck | 
   return checks.find((c) => c.kind === kind && c.name === name);
 }
 
-export default function TransferList({ title, intro, transfers, now, accept, decline, retry, discard }: Props) {
+export default function TransferList({ title, intro, transfers, now, accept, decline, retry, discard, cutover }: Props) {
   if (transfers.length === 0) return null;
   return (
     <div className={styles.section}>
@@ -62,14 +64,30 @@ export default function TransferList({ title, intro, transfers, now, accept, dec
       <div className={local.intro}>{intro}</div>
       <div className={local.list}>
         {transfers.map((t) => (
-          <TransferCard key={`${t.direction}:${t.id}`} t={t} now={now} accept={accept} decline={decline} retry={retry} discard={discard} />
+          <TransferCard key={`${t.direction}:${t.id}`} t={t} now={now} accept={accept} decline={decline} retry={retry} discard={discard} cutover={cutover} />
         ))}
       </div>
     </div>
   );
 }
 
-function TransferCard({ t, now, accept, decline, retry, discard }: { t: TransferView; now: number; accept?: Act; decline?: Act; retry?: Act; discard?: Act }) {
+function TransferCard({
+  t,
+  now,
+  accept,
+  decline,
+  retry,
+  discard,
+  cutover,
+}: {
+  t: TransferView;
+  now: number;
+  accept?: Act;
+  decline?: Act;
+  retry?: Act;
+  discard?: Act;
+  cutover?: CutoverActions;
+}) {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -164,6 +182,8 @@ function TransferCard({ t, now, accept, decline, retry, discard }: { t: Transfer
           ))}
         </ul>
       )}
+
+      {t.cutover && cutover && <CutoverPanel id={t.id} peer={t.peerName} c={t.cutover} act={cutover} />}
 
       {error && (
         <div role="alert" className={styles.error}>
