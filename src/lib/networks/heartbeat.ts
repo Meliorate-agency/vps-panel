@@ -11,6 +11,7 @@ import {
   lastSeen,
   listMembers,
   listNetworks,
+  panelStartedAt,
   publishRoster,
   recordOutbound,
   setAlerted,
@@ -23,7 +24,7 @@ import { membersExcept, pushRoster, takeDissolved, takeRoster } from "./sync";
 export function startHeartbeat(): void {
   const g = globalThis as { __vpsnetHeartbeat?: ReturnType<typeof setInterval> };
   if (g.__vpsnetHeartbeat) return;
-  const startedAt = Date.now();
+  const startedAt = panelStartedAt();
   let busy = false;
   let beats = 0;
   g.__vpsnetHeartbeat = setInterval(() => {

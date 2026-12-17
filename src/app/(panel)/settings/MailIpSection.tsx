@@ -10,6 +10,7 @@ import local from "./mailIp.module.css";
 import MailIpDefaultForm from "./MailIpDefaultForm";
 import MailIpCheckPanel from "./MailIpCheckPanel";
 import MailIpDomains from "./MailIpDomains";
+import SectionTitle from "@/components/SectionTitle/SectionTitle";
 
 export async function loadMailIpSettings(): Promise<MailIpSettings | { error: string }> {
   try {
@@ -25,12 +26,11 @@ export async function loadMailIpSettings(): Promise<MailIpSettings | { error: st
 export default function MailIpSection({ settings }: { settings: MailIpSettings | { error: string } }) {
   return (
     <div className={styles.section} id="mail-ip">
-      <h2 className={styles.sectionTitle}>Outgoing mail: IPv4 or IPv6</h2>
-      <p className={styles.muted} style={{ marginBottom: 10 }}>
+      <SectionTitle title="Outgoing mail: IPv4 or IPv6">
         The protocol this server tries first when it sends mail to other mail servers. When a
         receiving server can&apos;t be reached over it, the other one is used. Receiving mail is
         not affected: the server accepts mail over both.
-      </p>
+      </SectionTitle>
       {"error" in settings ? (
         <div className={styles.error}>
           Could not read the outgoing mail settings, so they can&apos;t be changed here:{" "}

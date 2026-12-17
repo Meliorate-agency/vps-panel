@@ -60,4 +60,4 @@ Admin-only section, loaded on demand so the Settings page does not read the whol
 box per category with "All n" and a "Pick items" list, "Select everything", Apps' "also delete data" switch,
 storage flags) -> review (step 1: summary and acknowledgement) -> confirm (step 2: phrase, password, 2FA) ->
 the task log through `TaskProgress`. Styles in `serverReset.module.css`; the footer stays stuck to the bottom of
-the screen while choosing, for phones.
+the screen while choosing, for phones. Its description lives on the section's info icon in `settings/page.tsx` (`SectionTitle`), not in this component.

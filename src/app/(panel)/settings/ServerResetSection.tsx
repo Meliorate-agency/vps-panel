@@ -91,11 +91,6 @@ export default function ServerResetSection({ loadAction, startAction }: Props) {
   if (stage === "closed") {
     return (
       <>
-        <p className={styles.muted} style={{ marginBottom: 10 }}>
-          Wipe this server back towards a clean state: choose exactly which apps, domains, mail, databases, SSH
-          keys, users, one-click installs, backups and files to delete. Nothing is removed until you review the
-          list, confirm it twice and enter your password.
-        </p>
         {error && <div className={styles.error}>{error}</div>}
         <button type="button" className={styles.btnDanger} onClick={load} disabled={pending} aria-busy={pending}>
           {pending ? "Reading the server..." : "Choose what to wipe..."}

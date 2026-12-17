@@ -569,6 +569,24 @@ A live line for one number, sampled every `intervalMs` (default `2000`). The top
 
 Inline info icon (the circled "i") with a hover/focus tooltip. The bubble is portaled to `<body>` at fixed coordinates, so a table card that scrolls sideways (and clips whatever sticks out of it) cannot cut it off. It closes on any scroll, since fixed coordinates would no longer match the icon.
 
+## `src/components/SectionTitle/SectionTitle.module.css`
+
+- `.icon::before`: an invisible 12px ring around the 16px icon, so it is easy to tap on a phone.
+- Hover colour only applies under `(hover: hover)`, so the icon does not stay highlighted after a tap on iOS; `.iconOpen` marks it while the details are shown.
+
+## `src/components/SectionTitle/SectionTitle.tsx`
+
+### `Props`
+
+- `title`: the heading text.
+- `children`: the section's description. When given, an "i" button sits next to the title and toggles it open in a box under the heading; any JSX works (code spans, links). Without it only the heading renders.
+- `as`: `h2` (default) or `h3`.
+- `style`: passed to the heading.
+
+### `SectionTitle`
+
+Section card heading used across Settings. The gray description used to sit under every title; it now stays hidden until the "i" is clicked or tapped, and a second click hides it. Click, not hover, so it works the same on touch screens, and inline rather than a floating bubble, because the descriptions are long.
+
 ## `src/components/QuickInstallStrip/N8nSettings.tsx`
 
 ### `Props`

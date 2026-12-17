@@ -5,6 +5,7 @@ import { saveIpv6SettingsAction } from "@/server-actions/ipv6";
 import mail from "./mailIp.module.css";
 import local from "./ipv6.module.css";
 import Ipv6Form from "./Ipv6Form";
+import SectionTitle from "@/components/SectionTitle/SectionTitle";
 
 export async function loadIpv6Status(): Promise<Ipv6Status | { error: string }> {
   try {
@@ -20,13 +21,12 @@ export async function loadIpv6Status(): Promise<Ipv6Status | { error: string }> 
 export default function Ipv6Section({ status }: { status: Ipv6Status | { error: string } }) {
   return (
     <div className={styles.section} id="ipv6">
-      <h2 className={styles.sectionTitle}>IPv6</h2>
-      <p className={styles.muted} style={{ marginBottom: 10 }}>
+      <SectionTitle title="IPv6">
         The IPv6 address of this server that domains with IPv6 on publish in DNS: AAAA records for the
         domain, <span className={styles.code}>www</span>, <span className={styles.code}>mail</span> and its
         sites, and the address in the domain&apos;s SPF record. IPv6 is switched on or off for each domain on
         its page under <Link href="/domains">Domains</Link>; a domain with it off has no IPv6 records.
-      </p>
+      </SectionTitle>
       {"error" in status ? (
         <div className={styles.error}>
           Could not read the IPv6 settings, so they can&apos;t be changed here: {status.error}

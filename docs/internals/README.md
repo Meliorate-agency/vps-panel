@@ -312,6 +312,8 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/components/QuickInstallStrip/TailscaleManager.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/QuickInstallStrip/TailscaleManager.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/RefreshKeepAlive/RefreshKeepAlive.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
+| `src/components/SectionTitle/SectionTitle.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
+| `src/components/SectionTitle/SectionTitle.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/ServiceIcon/ServiceIcon.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/Sidebar/NavIcon.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/Sidebar/Sidebar.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |

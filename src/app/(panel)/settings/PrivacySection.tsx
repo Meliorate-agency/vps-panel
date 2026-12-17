@@ -14,6 +14,7 @@ import PrivacyRequest from "./PrivacyRequest";
 import PrivacyRetentionForm from "./PrivacyRetentionForm";
 import { PrivacyStatusProvider, type StatusOrError } from "./PrivacyStatus";
 import local from "./privacy.module.css";
+import SectionTitle from "@/components/SectionTitle/SectionTitle";
 
 const PRIVACY_DOC = "https://github.com/Meliorate-agency/vps-panel/blob/main/docs/PRIVACY.md";
 
@@ -40,35 +41,32 @@ export default function PrivacySection({ data, isAdmin }: { data: PrivacyData; i
       </p>
 
       <div className={styles.section} id="privacy-logs">
-        <h2 className={styles.sectionTitle}>Website logs</h2>
-        <p className={styles.muted} style={{ marginBottom: 10 }}>
+        <SectionTitle title="Website logs">
           The web server writes a line to its access log for every request to a site on this server: the
           visitor&apos;s IP address, the address requested and the page the visitor came from. Choose how much
           of that is kept. It applies to lines written from now on.
-        </p>
+        </SectionTitle>
         <PrivacyLogsForm logIp={settings.log_ip} logQuery={settings.log_query} action={savePrivacyLogsAction} />
       </div>
 
       <div className={styles.section} id="privacy-retention">
-        <h2 className={styles.sectionTitle}>Log retention</h2>
-        <p className={styles.muted} style={{ marginBottom: 10 }}>
+        <SectionTitle title="Log retention">
           How long logs that hold personal data are kept before they are deleted: the web server&apos;s logs,
           the system journal with the mail and SSH logs, the other system logs in /var/log (mail, sign-in,
           firewall and ban logs), the panel&apos;s audit log, its sign-in records and the task history. Sign-in records and task history never stay longer than 30 days, whatever is chosen
           here.
-        </p>
+        </SectionTitle>
         <PrivacyRetentionForm days={settings.retention_days} action={savePrivacyRetentionAction} />
       </div>
 
       <div className={styles.section} id="privacy-lookups">
-        <h2 className={styles.sectionTitle}>Outside lookups</h2>
-        <p className={styles.muted} style={{ marginBottom: 10 }}>
+        <SectionTitle title="Outside lookups">
           My Networks shows where each server of a network is. To find that out, the panel sends the public IP
           address of every server in your networks, this one included, to{" "}
           <span className={styles.code}>ipinfo.io</span>, and to <span className={styles.code}>get.geojs.io</span>{" "}
           when ipinfo.io does not answer. It does so when My Networks is opened and keeps the answer for a day.
           Addresses of visitors and users are never sent.
-        </p>
+        </SectionTitle>
         <PrivacyLookupsForm serverGeo={settings.server_geo} action={savePrivacyLookupsAction} />
         <p className={styles.muted} style={{ marginTop: 10, fontSize: 12 }}>
           Not part of this switch: when the panel hostname does not lead to a public address, the panel asks{" "}
@@ -79,14 +77,13 @@ export default function PrivacySection({ data, isAdmin }: { data: PrivacyData; i
 
       {isAdmin && (
         <div className={styles.section} id="privacy-request">
-          <h2 className={styles.sectionTitle}>Personal data request</h2>
-          <p className={styles.muted} style={{ marginBottom: 10 }}>
+          <SectionTitle title="Personal data request">
             For when someone asks what this server holds about them, or asks for it to be erased. Search by
             their email address or IP address: the web server&apos;s logs, the system journal and the other
             logs in /var/log, fail2ban&apos;s bans, mailboxes, forwarders, stored mail and the mail queue, the
             task logs, and the panel&apos;s own accounts, sign-in records and audit log. Not searched: what
             your apps keep in their own files and databases, and backups.
-          </p>
+          </SectionTitle>
           <PrivacyRequest searchAction={subjectSearchAction} eraseAction={subjectEraseAction} />
         </div>
       )}
