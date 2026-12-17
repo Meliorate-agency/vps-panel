@@ -41,13 +41,107 @@ pub struct InvDb {
 }
 
 #[derive(Serialize, Default)]
+pub struct InvMail {
+    pub name: String,
+    pub mailboxes: Vec<String>,
+    pub forwarders: usize,
+}
+
+#[derive(Serialize, Default)]
+pub struct InvKey {
+    pub fingerprint: String,
+    pub key_type: String,
+    pub comment: String,
+}
+
+#[derive(Serialize, Default)]
+pub struct InvSshUser {
+    pub user: String,
+    pub keys: Vec<InvKey>,
+}
+
+#[derive(Serialize, Default)]
 pub struct Inventory {
     pub apps: Vec<InvApp>,
     pub sites: Vec<InvSite>,
     pub zones: Vec<String>,
     pub postgres: Vec<InvDb>,
     pub mariadb: Vec<InvDb>,
+    pub mail: Vec<InvMail>,
+    pub ssh_users: Vec<InvSshUser>,
+    pub keypairs: Vec<String>,
     pub errors: Vec<String>,
+}
+
+pub(crate) async fn login_users() -> Vec<String> {
+    let passwd = tokio::fs::read_to_string("/etc/passwd").await.unwrap_or_default();
+    let mut out = vec!["root".to_string()];
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() < 7 {
+            continue;
+        }
+        let uid: u32 = f[2].parse().unwrap_or(0);
+        let shell = f[6];
+        if (1000..65534).contains(&uid) && !shell.ends_with("nologin") && !shell.ends_with("false") && linux_user_ok(f[0]) {
+            out.push(f[0].to_string());
+        }
+    }
+    out
+}
+
+async fn authorized_keys_of(user: &str) -> Vec<(String, String)> {
+    let Ok(path) = crate::handlers::ssh::authorized_keys_path(user) else { return Vec::new() };
+    let body = crate::handlers::ssh::read_user_file(&path).await.unwrap_or_default();
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || !ssh_line_ok(t) {
+            continue;
+        }
+        if let Ok(fp) = crate::handlers::ssh::fingerprint(t).await {
+            if !fp.is_empty() {
+                out.push((fp, t.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn key_parts(line: &str) -> (String, String) {
+    let opts_free = line.find("ssh-").or_else(|| line.find("ecdsa-")).or_else(|| line.find("sk-")).map(|i| &line[i..]).unwrap_or(line);
+    let mut parts = opts_free.splitn(3, ' ');
+    let kt = parts.next().unwrap_or("").to_string();
+    let _ = parts.next();
+    (kt, parts.next().unwrap_or("").trim().to_string())
+}
+
+async fn root_keypairs() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(ROOT_SSH).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if let Some(base) = n.strip_suffix(".pub") {
+                if keypair_name_ok(base) && Path::new(&format!("{ROOT_SSH}/{base}")).is_file() {
+                    out.push(base.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+async fn mail_domains(state: &AppState) -> AgentResult<Vec<(i64, String, Vec<(String, i64)>, usize)>> {
+    let mut conn = crate::handlers::mail::mail_conn(state).await?;
+    let domains: Vec<(i64, String)> = conn.query("SELECT id, name FROM virtual_domains ORDER BY name").await?;
+    let mut out = Vec::new();
+    for (id, name) in domains {
+        let boxes: Vec<(String, i64)> = conn.exec("SELECT email, quota_mb FROM virtual_users WHERE domain_id = ? ORDER BY email", (id,)).await?;
+        let fwd: Option<i64> = conn.exec_first("SELECT COUNT(*) FROM virtual_aliases WHERE domain_id = ?", (id,)).await?;
+        out.push((id, name, boxes, fwd.unwrap_or(0) as usize));
+    }
+    Ok(out)
 }
 
 async fn postgres_running() -> bool {
@@ -129,6 +223,32 @@ pub async fn inventory(State(state): State<AppState>) -> AgentResult<Json<Invent
     }
     inv.postgres = pg;
     inv.mariadb = maria;
+    match mail_domains(&state).await {
+        Ok(rows) => {
+            inv.mail = rows
+                .into_iter()
+                .map(|(_, name, boxes, forwarders)| InvMail { name, mailboxes: boxes.into_iter().map(|b| b.0).collect(), forwarders })
+                .collect()
+        }
+        Err(e) => inv.errors.push(format!("Mail: {e}")),
+    }
+    for user in login_users().await {
+        let keys = authorized_keys_of(&user).await;
+        if keys.is_empty() {
+            continue;
+        }
+        inv.ssh_users.push(InvSshUser {
+            user,
+            keys: keys
+                .into_iter()
+                .map(|(fingerprint, line)| {
+                    let (key_type, comment) = key_parts(&line);
+                    InvKey { fingerprint, key_type, comment }
+                })
+                .collect(),
+        });
+    }
+    inv.keypairs = root_keypairs().await;
     Ok(Json(inv))
 }
 
@@ -174,6 +294,23 @@ async fn du(paths: &[PathBuf]) -> u64 {
 async fn vhost_is_apps(name: &str, sub: &str) -> bool {
     let Ok(body) = tokio::fs::read_to_string(format!("{SITES_AVAILABLE}/{sub}")).await else { return false };
     body.lines().next().map(str::trim) == Some(format!("# vps-app:{name}").as_str())
+}
+
+fn keypair_item(ssh_config: &str, name: &str) -> Option<KeypairItem> {
+    if !keypair_name_ok(name) || !Path::new(&format!("{ROOT_SSH}/{name}")).is_file() {
+        return None;
+    }
+    let public_key = std::fs::read_to_string(format!("{ROOT_SSH}/{name}.pub")).ok()?.trim().to_string();
+    if public_key.is_empty() {
+        return None;
+    }
+    Some(KeypairItem {
+        name: name.to_string(),
+        public_key,
+        host_block: host_block(ssh_config, name).unwrap_or_default(),
+        needed_by: Vec::new(),
+        picked: false,
+    })
 }
 
 fn host_block(config: &str, alias: &str) -> Option<String> {
@@ -319,20 +456,10 @@ pub async fn build_manifest(state: &AppState, sel: &Selection) -> AgentResult<Ma
         }
         let repo_url = crate::handlers::apps::stored_repo_url(state, name).unwrap_or_default();
         let keypair = repo_host(&repo_url).filter(|h| keypair_name_ok(h)).and_then(|h| {
-            let block = host_block(&ssh_config, &h)?;
-            Path::new(&format!("{ROOT_SSH}/{h}")).is_file().then(|| {
-                keypairs
-                    .entry(h.clone())
-                    .or_insert_with(|| KeypairItem {
-                        name: h.clone(),
-                        public_key: std::fs::read_to_string(format!("{ROOT_SSH}/{h}.pub")).unwrap_or_default().trim().to_string(),
-                        host_block: block,
-                        needed_by: Vec::new(),
-                    })
-                    .needed_by
-                    .push(name.clone());
-                h
-            })
+            host_block(&ssh_config, &h)?;
+            let item = keypair_item(&ssh_config, &h)?;
+            keypairs.entry(h.clone()).or_insert(item).needed_by.push(name.clone());
+            Some(h)
         });
         let mut docker_volumes = Vec::new();
         if let Some(spec) = &docker {
@@ -476,12 +603,66 @@ pub async fn build_manifest(state: &AppState, sel: &Selection) -> AgentResult<Ma
         });
     }
 
+    for k in &sel.keypairs {
+        let Some(item) = keypair_item(&ssh_config, k) else {
+            return Err(AgentError::Invalid(format!("there is no key pair {k:?} for root")));
+        };
+        keypairs.entry(k.clone()).or_insert(item).picked = true;
+    }
+
+    if !sel.mail.is_empty() {
+        let all = mail_domains(state).await?;
+        let mut seen = BTreeSet::new();
+        for d in &sel.mail {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            if !seen.insert(d.clone()) {
+                continue;
+            }
+            let Some((_, name, boxes, forwarders)) = all.iter().find(|(_, n, _, _)| *n == d) else {
+                return Err(AgentError::Invalid(format!("there is no mail domain {d}")));
+            };
+            let key = PathBuf::from(format!("{DKIM_DIR}/{name}.default.key"));
+            let dkim_public = if key.is_file() { crate::handlers::mail::ensure_dkim_key(name).await.unwrap_or_default() } else { String::new() };
+            let mut item = MailItem {
+                name: name.clone(),
+                mailboxes: boxes.iter().map(|(email, quota_mb)| MailboxInfo { email: email.clone(), quota_mb: *quota_mb }).collect(),
+                forwarders: *forwarders,
+                dkim: !dkim_public.is_empty(),
+                dkim_public,
+                cert: Path::new(&format!("{CERTS}/mail.{name}")).is_dir(),
+                ..Default::default()
+            };
+            if let Some(bad) = item.mailboxes.iter().find(|b| !b.email.rsplit_once('@').is_some_and(|(l, _)| mail_local_ok(l))) {
+                return Err(AgentError::Invalid(format!("mailbox {} has a name a transfer cannot carry", bad.email)));
+            }
+            item.bytes = du(&mail_paths(&item)).await;
+            m.mail.push(item);
+        }
+    }
+
+    let mut key_seen = BTreeSet::new();
+    for pick in &sel.ssh_keys {
+        if !linux_user_ok(&pick.user) {
+            return Err(AgentError::Invalid(format!("user name {:?} is not valid", pick.user)));
+        }
+        if !key_seen.insert((pick.user.clone(), pick.fingerprint.clone())) {
+            continue;
+        }
+        let keys = authorized_keys_of(&pick.user).await;
+        let Some((fingerprint, line)) = keys.into_iter().find(|(fp, _)| *fp == pick.fingerprint) else {
+            return Err(AgentError::Invalid(format!("{} has no login key {}", pick.user, pick.fingerprint)));
+        };
+        let (key_type, comment) = key_parts(&line);
+        m.ssh_keys.push(SshKeyItem { user: pick.user.clone(), fingerprint, line, key_type, comment });
+    }
+
     m.keypairs = keypairs.into_values().collect();
     m.folders = folders.into_iter().collect();
     m.total_bytes = m.apps.iter().map(|a| a.bytes).sum::<u64>()
         + m.sites.iter().map(|s| s.bytes).sum::<u64>()
         + m.postgres.iter().map(|p| p.bytes).sum::<u64>()
-        + m.mariadb.iter().map(|d| d.bytes).sum::<u64>();
+        + m.mariadb.iter().map(|d| d.bytes).sum::<u64>()
+        + m.mail.iter().map(|d| d.bytes).sum::<u64>();
     for a in &m.apps {
         if a.runtime == "docker" && !a.docker_volumes.is_empty() && !a.stop_during_copy {
             m.warnings.push(format!(
@@ -560,12 +741,15 @@ async fn unit_cmd(action: &str, app: &str) -> AgentResult<()> {
 async fn run_export(state: &AppState, m: &Manifest, passphrase: &str, staging: &Path, task: &TaskHandle) -> AgentResult<()> {
     crate::snapshot::export::ensure_private_dir(staging).await?;
     task.log(format!(
-        "packing {} app(s), {} site(s), {} DNS zone(s), {} PostgreSQL and {} MariaDB database(s): about {}",
+        "packing {} app(s), {} site(s), {} DNS zone(s), {} PostgreSQL and {} MariaDB database(s), {} mail domain(s), {} login key(s), {} key pair(s): about {}",
         m.apps.len(),
         m.sites.len(),
         m.zones.len(),
         m.postgres.len(),
         m.mariadb.len(),
+        m.mail.len(),
+        m.ssh_keys.len(),
+        m.keypairs.len(),
         crate::snapshot::export::human(m.total_bytes)
     ));
     let free = crate::handlers::files::available_bytes(Path::new(OUT_DIR)).unwrap_or(u64::MAX);
@@ -745,6 +929,51 @@ async fn save_zones(state: &AppState, m: &Manifest, staging: &Path) -> AgentResu
     Ok(staged)
 }
 
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SavedMail {
+    pub name: String,
+    pub ip_preference: String,
+    pub users: Vec<SavedMailbox>,
+    pub aliases: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SavedMailbox {
+    pub email: String,
+    pub password: String,
+    pub quota_mb: i64,
+}
+
+async fn save_mail(state: &AppState, m: &Manifest, staging: &Path) -> AgentResult<Vec<Staged>> {
+    let mut staged = Vec::new();
+    if m.mail.is_empty() {
+        return Ok(staged);
+    }
+    let mut conn = crate::handlers::mail::mail_conn(state).await?;
+    for d in &m.mail {
+        let row: Option<(i64, String)> = conn.exec_first("SELECT id, ip_preference FROM virtual_domains WHERE name = ?", (&d.name,)).await?;
+        let Some((id, ip_preference)) = row else {
+            return Err(AgentError::Conflict(format!("mail domain {} is gone", d.name)));
+        };
+        let users: Vec<(String, String, i64)> =
+            conn.exec("SELECT email, password, quota_mb FROM virtual_users WHERE domain_id = ? ORDER BY email", (id,)).await?;
+        let aliases: Vec<(String, String)> =
+            conn.exec("SELECT source, destination FROM virtual_aliases WHERE domain_id = ? ORDER BY id", (id,)).await?;
+        let saved = SavedMail {
+            name: d.name.clone(),
+            ip_preference,
+            users: users.into_iter().map(|(email, password, quota_mb)| SavedMailbox { email, password, quota_mb }).collect(),
+            aliases,
+        };
+        let p = staging.join(format!("mail-{}.json", d.name));
+        crate::fs_atomic::write(&p, &serde_json::to_vec_pretty(&saved).unwrap_or_default(), 0o600).await?;
+        staged.push(Staged { archive_path: format!("mail/{}.json", d.name), path: p });
+    }
+    Ok(staged)
+}
+
 async fn save_images(m: &Manifest, staging: &Path, task: &TaskHandle) -> AgentResult<Vec<Staged>> {
     let mut staged = Vec::new();
     for a in m.apps.iter().filter(|a| a.docker_image) {
@@ -760,6 +989,7 @@ async fn save_images(m: &Manifest, staging: &Path, task: &TaskHandle) -> AgentRe
 async fn pack(state: &AppState, m: &Manifest, passphrase: &str, staging: &Path, task: &TaskHandle) -> AgentResult<()> {
     let mut staged = dump_databases(state, m, staging, task).await?;
     staged.extend(save_zones(state, m, staging).await?);
+    staged.extend(save_mail(state, m, staging).await?);
     staged.extend(save_images(m, staging, task).await?);
     let name = bundle_name(&m.id);
     let final_path = Path::new(OUT_DIR).join(bundle_file(&name));

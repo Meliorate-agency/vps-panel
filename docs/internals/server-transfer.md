@@ -1,7 +1,8 @@
 # Server transfer (agent side)
 
 My Networks > Transfer: copy chosen items (apps with their env and systemd unit, folder sites, DNS zones,
-PostgreSQL and MariaDB databases, the deploy keys the apps clone with) from one server to another. This doc covers the agent part (`agent/src/transfer/`).
+PostgreSQL and MariaDB databases, mail domains with their mailboxes and mail, SSH login keys, root's key pairs and
+the deploy keys the apps clone with) from one server to another. This doc covers the agent part (`agent/src/transfer/`).
 The panel screens, the signed peer routes, incoming requests and the MCP tools come in a later change.
 
 Decisions that shape the code:
@@ -25,17 +26,27 @@ Shared types, names and checks.
   under it), unpacked and journalled in `STAGE_DIR` (`/var/lib/vps-panel-transfer`).
 - Ids: a transfer id is 20 lowercase letters or digits (`is_valid_id`). The bundle is `xfer-<id>` with extension
   `.vpsxfer.tar.zst.age`, and the sidecar `xfer-<id>.json` sits beside it.
-- `Selection`: what the person ticked: `apps`, `sites`, `zones`, `postgres`, `mariadb`, plus `stop_apps` (stopped
+- `Selection`: what the person ticked: `apps`, `sites`, `zones`, `postgres`, `mariadb`, `mail` (domain names),
+  `ssh_keys` (`{user, fingerprint}` of an authorized login key), `keypairs` (root's key pairs), plus `stop_apps` (stopped
   while their files are copied, for a consistent copy of SQLite files) and `keep_stopped` (left stopped after, so a
   cutover does not write to both servers). Unknown fields are refused.
-- `Manifest` and items (`AppItem`, `SiteItem`, `ZoneItem`, `PgItem`, `MariaItem`, `KeypairItem`): what the bundle
+- `Manifest` and items (`AppItem`, `SiteItem`, `ZoneItem`, `PgItem`, `MariaItem`, `KeypairItem`, `MailItem`,
+  `SshKeyItem`): what the bundle
   holds, with the flags that say which extra files belong to an item (own vhost, certificate, redirects, git
   mirror, unit drop-in, Docker volumes and image) and the panel rows (`row` maps of the source's columns).
 - `check_manifest`: run on every manifest the target reads. Names are checked by the same rules the agent uses
   when creating them; `source_dir_ok` allows only `/srv/apps/<x>`, `/var/www/<x>`, `/srv/www/<x>` and
   `/home/<user>/<x>` (one level, no dots); folder sites only under `/var/www` and `/srv/www`; deploy keys must be
-  plain names. Docker volumes must be named `<app>_...`. An item whose names fail is a refusal of the whole bundle.
-- `app_paths`, `site_paths`, `keypair_paths`, `owned_paths`: the only paths an item may bring. `entry_allowed`
+  plain names. Docker volumes must be named `vps-app-<app>-...`. Mailboxes must be `<local>@<their domain>` with a
+  plain local part (`mail_local_ok`), login keys need a valid Linux user name (`linux_user_ok`) and a single key line
+  that starts with the key type (`ssh_line_ok`: no options such as `command=`, no control characters). An item whose
+  names fail is a refusal of the whole bundle. The manifest holds no secrets: mailbox password hashes travel in
+  `mail/<domain>.json` inside the encrypted bundle, so the manifest can be shown to the receiving side and to MCP.
+- `KeypairItem.picked`: the key pair was ticked itself (installed even when no app of the transfer needs it).
+  `MailItem.dkim_public`: the DKIM public key, so the receiver can tell an identical key from a different one.
+- `app_paths`, `site_paths`, `keypair_paths`, `mail_paths`, `owned_paths`: the only paths an item may bring. A mail
+  domain owns `/var/vmail/<domain>`, its DKIM key `/var/lib/rspamd/dkim/<domain>.default.key` and, when there is one,
+  the standalone certificate `/etc/vps-panel/certs/mail.<domain>`. `entry_allowed`
   accepts an archive entry under `fs/` only when it is one of them, below one, or a parent directory of one;
   `..` and `.` components are refused.
 - `repo_host`: the ssh alias of a `git@alias:owner/repo` URL; that alias is the deploy key the app needs.
@@ -45,7 +56,7 @@ Shared types, names and checks.
 - `db_hints`: databases an app's env mentions (`DATABASE_URL`-style URLs and `*_DATABASE`, `DB_NAME`,
   `PGDATABASE`), shown on the pick screen as suggestions. Only names are read from env values, never sent on.
 - Tests: ids and names, source folder rules, unsafe manifests refused, entry allow-list (including `..` and
-  parents), exact port rewrite, DB hints, repo hosts.
+  parents), exact port rewrite, DB hints, repo hosts, mailbox and login key checks, mail files owned by their domain.
 
 ## `agent/src/transfer/source.rs`
 
@@ -53,18 +64,22 @@ The sending side.
 
 - `GET /transfers/inventory`: what can be picked: panel apps (with database hints, and a `problem` when the app's
   folder is outside the allowed folders), sites (with the app they route to), DNS zones, PostgreSQL and MariaDB
-  databases with sizes. A part that fails (for example PostgreSQL is not installed) is listed in `errors`, the rest
+  databases with sizes, mail domains with their mailboxes and forwarder count, the login keys of root and of every
+  user with a login shell (uid 1000 and up), and root's key pairs. Keys with options (`command=`, `from=`) are not
+  listed: copying them without their options would widen what they allow. A part that fails (for example PostgreSQL is not installed) is listed in `errors`, the rest
   still shows.
 - `build_manifest`: expands the selection with what an item cannot work without. An app routed by a site brings
   the site; an app whose repo is `git@<alias>:` brings the `/root/.ssh/<alias>` key pair when it and its `Host`
   block exist; an app's folder, comment, Docker volumes, vhost, certificate, redirects and git mirror come with
   it. A PostgreSQL database brings its owner, the roles in its ACL and the owners of its tables, and whether it
-  uses `vector`. A MariaDB database brings the accounts with grants on it. Sizes are summed into `total_bytes`.
+  uses `vector`. A MariaDB database brings the accounts with grants on it. A mail domain brings all its mailboxes
+  and forwarders, its DKIM key and its standalone mail certificate. Sizes are summed into `total_bytes`.
 - `POST /transfers/plan`: the manifest for a selection without making anything (id `preview`).
 - `POST /transfers/export` `{id, passphrase, selection}`: task `transfers.export:<id>`. Refused while a server
   snapshot, a backup or another transfer runs (`refuse_overlap`). Stops `stop_apps`, dumps the databases
   (PostgreSQL: only role lines of the chosen roles; MariaDB: only grants on the chosen databases), saves the zones
-  as `dns/<zone>.json`, saves Docker images as `img/<app>.tar.zst`, then packs the owned paths. The apps are started
+  as `dns/<zone>.json`, mail rows as `mail/<domain>.json` (`SavedMail`: the domain's IP preference, mailboxes with
+  their password hashes and quotas, forwarders), saves Docker images as `img/<app>.tar.zst`, then packs the owned paths. The apps are started
   again unless `keep_stopped`, also after a failure.
 - `write_bundle`: logs through the task tracker (`log_live`) because it runs on a blocking thread.
 - `GET /transfers/bundles/{name}/file`: the bundle with Range support, ETag is its sha256 (used by the pull
@@ -85,7 +100,7 @@ The receiving side.
 - `POST /transfers/pull` `{id, url, secret}`: pulls the bundle into `IN_DIR` with the snapshot puller
   (`PULL_DEST`), task `transfers.pull:<id>`.
 - `POST /transfers/import` `{id, passphrase}`: task `transfers.import:<id>`. Runs the checks again (blocked items
-  are skipped and listed), then the steps `unpack`, `packages`, `files`, `panel`, `mariadb`, `postgres`, `dns`,
+  are skipped and listed), then the steps `unpack`, `packages`, `files`, `panel`, `mariadb`, `postgres`, `dns`, `mail`, `ssh`,
   `docker`, `start`. Each finished step is recorded in the journal (`STAGE_DIR/<id>.journal.json`, mode `0600`),
   and so is every object the moment it is created (placed paths, panel rows, databases, roles, accounts, zone ids,
   units, images, volumes, ports), so running the import again continues after the last finished step and Discard
@@ -94,6 +109,16 @@ The receiving side.
 - `unpack_blocking`: entries go into `STAGE_DIR/<id>/`. Under `fs/` only `entry_allowed` paths, and every ancestor
   of an owned path must be a directory in the archive (no symlink parents); outside `fs/` only `db/`, `dns/` and
   `img/` files. Every file is checked against the index checksums. A bundle with anything else is refused whole.
+- Mail (`mail` step, after `dns`): the check blocks when the mail server is not set up here (no mail database,
+  no `/etc/postfix` or no `dovecot`), when the domain or one of its mailboxes exists, when `/var/vmail/<domain>` is
+  not empty, or when a different DKIM key of that name is here (an identical one is kept). A mail certificate
+  already here is kept. The rows go in one transaction; mailboxes and forwarders from `mail/<domain>.json` are
+  checked to belong to the domain. Then the ACME helper vhost (`ensure_mail_http_vhost`), the outgoing-IP rules
+  (`mail_ip::domain_added`) and the mail SNI maps are refreshed and Postfix and Dovecot reloaded. DNS records are
+  not touched unless the zone came in the same transfer: mail keeps going to the old server until MX points here,
+  and the import says so.
+- Login keys (`ssh` step): the user must exist here (else blocked). A key already authorized is left alone. The
+  line is checked against its fingerprint again, appended, and the file set `0600` and owned by the user.
 - `place`: moves a staged path into place; an existing path is refused (an empty directory is replaced). Owners
   are mapped by user and group name; names unknown here go to root and are noted.
 - Deploy keys: placed only when no key of that name is here, the private key is set `0600` and the public one
@@ -109,14 +134,17 @@ The receiving side.
 - `start`: daemon-reload, enable and start the units, `nginx -t` and reload; results per item are logged.
 - `GET /transfers/{id}/status`: whether the bundle arrived, and the journal.
 - `POST /transfers/discard` `{id}`: refused while the import runs and after it finished (remove items one by one
-  then). Otherwise undoes what the journal records: units, containers and images, volumes, placed paths, the added
+  then). Otherwise undoes what the journal records: units, containers and images, volumes, mail domains (with their
+  mailboxes and forwarders) and the helper vhosts made for them, added login keys, placed paths, the added
   `Host` blocks, zones, PostgreSQL databases and roles, MariaDB databases and accounts, panel rows; then deletes the
   staging folder and the bundle. What could not be removed stays in the journal and is reported.
 
 Tested in a container with nginx, MariaDB, PostgreSQL and a live Node app: a full round trip (app answered on the
 new server on a reassigned port, env and DB contents intact, zone records, panel rows, folder and comment), name
 clashes blocked, an import stopped halfway by a failing DNS step resumed, and a half-installed transfer discarded
-leaving nothing behind.
+leaving nothing behind. Mail and keys: a mail domain with a mailbox, a forwarder, its maildir and DKIM key, login
+keys of root and of a second user, and a root key pair went across with owners (`vmail`, `_rspamd`, the user) and
+modes intact, and a Discard took all of it back out.
 
 ## Changes to shared code
 
@@ -126,4 +154,6 @@ leaving nothing behind.
 - Helpers made `pub(crate)` for reuse, behaviour unchanged: `snapshot/import.rs` (zone rows, `move_path`,
   `move_children`, user and group lookups, `host_blocks`, `install`), `snapshot/inventory.rs` (`source`),
   `snapshot/dumps.rs` (`role_of`, `dump_to_zst`), `handlers/apps.rs` (`write_unit_port`, `rewrite_env_file_port`,
-  `unit_port`), `handlers/postgres.rs` (`psql_query`, `psql_query_on_db`, `psql_exec`).
+  `unit_port`), `handlers/postgres.rs` (`psql_query`, `psql_query_on_db`, `psql_exec`), `handlers/ssh.rs`
+  (`authorized_keys_path`, `read_user_file`, `fingerprint`, `has_key_with_fingerprint`, `drop_authorized_line`,
+  `chown_for_user`), `handlers/mail.rs` (`ensure_dkim_key`).

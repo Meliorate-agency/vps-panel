@@ -24,6 +24,8 @@ pub const REDIRECTS: &str = "/etc/nginx/vps-redirects";
 pub const MIRRORS: &str = "/var/lib/vps-panel-git";
 pub const VOLUMES: &str = "/var/lib/docker/volumes";
 pub const ROOT_SSH: &str = "/root/.ssh";
+pub const VMAIL: &str = "/var/vmail";
+pub const DKIM_DIR: &str = "/var/lib/rspamd/dkim";
 
 pub fn is_valid_id(id: &str) -> bool {
     id.len() == 20 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
@@ -49,6 +51,9 @@ pub struct Selection {
     pub zones: Vec<String>,
     pub postgres: Vec<String>,
     pub mariadb: Vec<String>,
+    pub mail: Vec<String>,
+    pub ssh_keys: Vec<SshKeyPick>,
+    pub keypairs: Vec<String>,
     pub stop_apps: Vec<String>,
     pub keep_stopped: Vec<String>,
 }
@@ -60,11 +65,28 @@ impl Selection {
             && self.zones.is_empty()
             && self.postgres.is_empty()
             && self.mariadb.is_empty()
+            && self.mail.is_empty()
+            && self.ssh_keys.is_empty()
+            && self.keypairs.is_empty()
     }
 
     pub fn count(&self) -> usize {
-        self.apps.len() + self.sites.len() + self.zones.len() + self.postgres.len() + self.mariadb.len()
+        self.apps.len()
+            + self.sites.len()
+            + self.zones.len()
+            + self.postgres.len()
+            + self.mariadb.len()
+            + self.mail.len()
+            + self.ssh_keys.len()
+            + self.keypairs.len()
     }
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SshKeyPick {
+    pub user: String,
+    pub fingerprint: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -83,6 +105,8 @@ pub struct Manifest {
     pub postgres: Vec<PgItem>,
     pub mariadb: Vec<MariaItem>,
     pub keypairs: Vec<KeypairItem>,
+    pub mail: Vec<MailItem>,
+    pub ssh_keys: Vec<SshKeyItem>,
     pub folders: Vec<String>,
     pub total_bytes: u64,
     pub warnings: Vec<String>,
@@ -167,6 +191,64 @@ pub struct KeypairItem {
     pub public_key: String,
     pub host_block: String,
     pub needed_by: Vec<String>,
+    pub picked: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct MailboxInfo {
+    pub email: String,
+    pub quota_mb: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct MailItem {
+    pub name: String,
+    pub mailboxes: Vec<MailboxInfo>,
+    pub forwarders: usize,
+    pub dkim: bool,
+    pub dkim_public: String,
+    pub cert: bool,
+    pub bytes: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct SshKeyItem {
+    pub user: String,
+    pub fingerprint: String,
+    pub line: String,
+    pub key_type: String,
+    pub comment: String,
+}
+
+pub fn mail_local_ok(local: &str) -> bool {
+    let b = local.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0] != b'.'
+        && b[b.len() - 1] != b'.'
+        && !local.contains("..")
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-' | b'+'))
+}
+
+pub fn linux_user_ok(user: &str) -> bool {
+    let b = user.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+pub fn ssh_line_ok(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || t.len() > 16 * 1024 || t.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let first = t.split_whitespace().next().unwrap_or("");
+    first.starts_with("ssh-") || first.starts_with("ecdsa-") || first.starts_with("sk-")
 }
 
 pub fn keypair_name_ok(name: &str) -> bool {
@@ -296,6 +378,34 @@ pub fn check_manifest(m: &Manifest) -> Result<(), String> {
         if !keypair_name_ok(&k.name) {
             return Err(format!("key name {:?} is not valid", k.name));
         }
+        if !seen.insert(format!("keypair:{}", k.name)) {
+            return Err(format!("key {} is listed twice", k.name));
+        }
+    }
+    for d in &m.mail {
+        if !crate::validate::is_safe_subdomain(&d.name) {
+            return Err(format!("mail domain {:?} is not valid", d.name));
+        }
+        if !seen.insert(format!("mail:{}", d.name)) {
+            return Err(format!("mail domain {} is listed twice", d.name));
+        }
+        for b in &d.mailboxes {
+            let ok = b.email.rsplit_once('@').is_some_and(|(local, dom)| dom == d.name && mail_local_ok(local));
+            if !ok {
+                return Err(format!("mailbox {:?} does not belong to {}", b.email, d.name));
+            }
+        }
+    }
+    for k in &m.ssh_keys {
+        if !linux_user_ok(&k.user) {
+            return Err(format!("user name {:?} is not valid", k.user));
+        }
+        if !ssh_line_ok(&k.line) || k.fingerprint.is_empty() {
+            return Err(format!("the key for {} is not a valid SSH public key", k.user));
+        }
+        if !seen.insert(format!("ssh:{}:{}", k.user, k.fingerprint)) {
+            return Err(format!("a key for {} is listed twice", k.user));
+        }
     }
     Ok(())
 }
@@ -362,8 +472,22 @@ pub fn keypair_paths(k: &KeypairItem) -> Vec<PathBuf> {
     vec![PathBuf::from(format!("{ROOT_SSH}/{}", k.name)), PathBuf::from(format!("{ROOT_SSH}/{}.pub", k.name))]
 }
 
+pub fn mail_paths(d: &MailItem) -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from(format!("{VMAIL}/{}", d.name))];
+    if d.dkim {
+        out.push(PathBuf::from(format!("{DKIM_DIR}/{}.default.key", d.name)));
+    }
+    if d.cert {
+        out.push(PathBuf::from(format!("{CERTS}/mail.{}", d.name)));
+    }
+    out
+}
+
 pub fn owned_paths(m: &Manifest) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    for d in &m.mail {
+        out.extend(mail_paths(d));
+    }
     for a in &m.apps {
         out.extend(app_paths(a));
     }
@@ -551,6 +675,56 @@ mod tests {
         let mut m = manifest();
         m.sites.push(SiteItem { domain: "a.example.com".into(), mode: "folder".into(), folder_path: Some("/etc".into()), ..Default::default() });
         assert!(check_manifest(&m).is_err());
+    }
+
+    fn mail(name: &str, boxes: &[&str]) -> MailItem {
+        MailItem {
+            name: name.into(),
+            mailboxes: boxes.iter().map(|b| MailboxInfo { email: b.to_string(), quota_mb: 1024 }).collect(),
+            dkim: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mail_and_login_keys_are_checked() {
+        let mut m = manifest();
+        m.mail.push(mail("example.org", &["jane@example.org", "a.b+c@example.org"]));
+        assert!(check_manifest(&m).is_ok());
+        let mut m = manifest();
+        m.mail.push(mail("example.org", &["jane@other.org"]));
+        assert!(check_manifest(&m).is_err());
+        let mut m = manifest();
+        m.mail.push(mail("example.org", &["../x@example.org"]));
+        assert!(check_manifest(&m).is_err());
+        let mut m = manifest();
+        m.mail.push(mail("../etc", &[]));
+        assert!(check_manifest(&m).is_err());
+        let key = |user: &str, line: &str| SshKeyItem { user: user.into(), fingerprint: "SHA256:x".into(), line: line.into(), ..Default::default() };
+        let mut m = manifest();
+        m.ssh_keys.push(key("dev", "ssh-ed25519 AAAA laptop"));
+        assert!(check_manifest(&m).is_ok());
+        let mut m = manifest();
+        m.ssh_keys.push(key("../root", "ssh-ed25519 AAAA laptop"));
+        assert!(check_manifest(&m).is_err());
+        let mut m = manifest();
+        m.ssh_keys.push(key("dev", "ssh-ed25519 AAAA a\nssh-rsa BBBB b"));
+        assert!(check_manifest(&m).is_err());
+        let mut m = manifest();
+        m.ssh_keys.push(key("dev", "command=\"sh\" ssh-ed25519 AAAA"));
+        assert!(check_manifest(&m).is_err());
+    }
+
+    #[test]
+    fn mail_files_are_owned_by_their_domain() {
+        let mut m = manifest();
+        m.mail.push(mail("example.org", &["jane@example.org"]));
+        let owned = owned_paths(&m);
+        assert!(entry_allowed(Path::new("fs/var/vmail/example.org/jane/cur/1.M1:2,S"), &owned));
+        assert!(entry_allowed(Path::new("fs/var/lib/rspamd/dkim/example.org.default.key"), &owned));
+        assert!(!entry_allowed(Path::new("fs/var/vmail/other.org/jane/cur/1"), &owned));
+        assert!(!entry_allowed(Path::new("fs/var/lib/rspamd/dkim/other.org.default.key"), &owned));
+        assert!(!entry_allowed(Path::new("fs/etc/vps-panel/certs/mail.example.org/privkey.pem"), &owned));
     }
 
     #[test]

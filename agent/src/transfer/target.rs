@@ -319,8 +319,81 @@ pub async fn checks(state: &AppState, m: &Manifest, resuming: bool) -> CheckResu
         }
     }
 
+    for k in m.keypairs.iter().filter(|k| k.picked) {
+        let here = tokio::fs::read_to_string(format!("{ROOT_SSH}/{}.pub", k.name)).await.ok();
+        let c = match here {
+            Some(h) if h.trim() == k.public_key.trim() => ck("keypair", &k.name, "ok", "the same key pair is here already"),
+            Some(_) => ck("keypair", &k.name, "block", format!("a different key pair named {} is here already", k.name)),
+            None if exists(format!("{ROOT_SSH}/{}", k.name)).await => {
+                ck("keypair", &k.name, "block", format!("a file {ROOT_SSH}/{} is here already", k.name))
+            }
+            None => ck("keypair", &k.name, "ok", "can be installed"),
+        };
+        r.items.push(c);
+    }
+
+    if !m.mail.is_empty() {
+        let here: Option<(Vec<String>, Vec<String>)> = match crate::handlers::mail::mail_conn(state).await {
+            Ok(mut conn) => {
+                let d: Vec<String> = conn.query("SELECT name FROM virtual_domains").await.unwrap_or_default();
+                let u: Vec<String> = conn.query("SELECT email FROM virtual_users").await.unwrap_or_default();
+                Some((d, u))
+            }
+            Err(_) => None,
+        };
+        let mail_ready = here.is_some() && Path::new("/etc/postfix").is_dir() && crate::snapshot::import::has_cmd("dovecot").await;
+        for d in &m.mail {
+            let c = if !mail_ready {
+                ck("mail", &d.name, "block", "the mail server is not set up here: set up mail on this server first")
+            } else if let Some((domains, users)) = &here {
+                let dkim_here = format!("{DKIM_DIR}/{}.default.key", d.name);
+                if domains.iter().any(|x| x.eq_ignore_ascii_case(&d.name)) {
+                    ck("mail", &d.name, "block", format!("{} is a mail domain here already", d.name))
+                } else if let Some(b) = d.mailboxes.iter().find(|b| users.iter().any(|u| u.eq_ignore_ascii_case(&b.email))) {
+                    ck("mail", &d.name, "block", format!("the mailbox {} is here already", b.email))
+                } else if non_empty_dir(Path::new(&format!("{VMAIL}/{}", d.name))).await {
+                    ck("mail", &d.name, "block", format!("{VMAIL}/{} is here already and not empty", d.name))
+                } else if d.dkim && exists(&dkim_here).await {
+                    let pubkey = crate::handlers::mail::ensure_dkim_key(&d.name).await.unwrap_or_default();
+                    if pubkey == d.dkim_public {
+                        ck("mail", &d.name, "ok", format!("{} mailbox(es); the same DKIM key is here already", d.mailboxes.len()))
+                    } else {
+                        ck("mail", &d.name, "block", format!("a different DKIM key for {} is here already", d.name))
+                    }
+                } else if d.cert && exists(format!("{CERTS}/mail.{}", d.name)).await {
+                    ck("mail", &d.name, "warn", format!("{} mailbox(es); the mail certificate here is kept", d.mailboxes.len()))
+                } else {
+                    ck("mail", &d.name, "ok", format!("{} mailbox(es), {} forwarder(s)", d.mailboxes.len(), d.forwarders))
+                }
+            } else {
+                ck("mail", &d.name, "block", "the mail server is not set up here")
+            };
+            r.items.push(c);
+        }
+    }
+
+    for k in &m.ssh_keys {
+        let name = ssh_item_name(k);
+        let c = match crate::handlers::ssh::authorized_keys_path(&k.user) {
+            Err(_) => ck("ssh", &name, "block", format!("there is no user {} here", k.user)),
+            Ok(path) => {
+                let body = crate::handlers::ssh::read_user_file(&path).await.unwrap_or_default();
+                if crate::handlers::ssh::has_key_with_fingerprint(&body, &k.fingerprint).await {
+                    ck("ssh", &name, "ok", format!("this key can log in as {} here already", k.user))
+                } else {
+                    ck("ssh", &name, "ok", format!("can log in as {} after the transfer", k.user))
+                }
+            }
+        };
+        r.items.push(c);
+    }
+
     r.can_accept = !r.general.iter().any(|c| c.level == "block") && r.items.iter().any(|c| c.level != "block");
     r
+}
+
+pub fn ssh_item_name(k: &SshKeyItem) -> String {
+    format!("{} {}", k.user, k.fingerprint)
 }
 
 pub async fn check(State(state): State<AppState>, Json(m): Json<Manifest>) -> AgentResult<Json<CheckResult>> {
@@ -392,6 +465,9 @@ pub struct Journal {
     pub images: Vec<String>,
     pub volumes: Vec<String>,
     pub units: Vec<String>,
+    pub mail_domains: Vec<String>,
+    pub mail_vhosts: Vec<String>,
+    pub ssh_added: Vec<(String, String)>,
     pub results: BTreeMap<String, String>,
     pub notes: Vec<String>,
 }
@@ -542,7 +618,7 @@ pub async fn import(State(state): State<AppState>, Json(req): Json<ImportBody>) 
     Ok(Json(TaskAccepted { task_id }))
 }
 
-const STEPS: [&str; 9] = ["unpack", "packages", "files", "panel", "mariadb", "postgres", "dns", "docker", "start"];
+const STEPS: [&str; 11] = ["unpack", "packages", "files", "panel", "mariadb", "postgres", "dns", "mail", "ssh", "docker", "start"];
 
 async fn run_import(state: &AppState, m: &Manifest, passphrase: &str, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     for step in STEPS {
@@ -559,6 +635,8 @@ async fn run_import(state: &AppState, m: &Manifest, passphrase: &str, j: &mut Jo
             "mariadb" => Box::pin(step_mariadb(state, m, j, task)).await?,
             "postgres" => Box::pin(step_postgres(m, j, task)).await?,
             "dns" => Box::pin(step_dns(state, m, j, task)).await?,
+            "mail" => Box::pin(step_mail(state, m, j, task)).await?,
+            "ssh" => Box::pin(step_ssh(m, j, task)).await?,
             "docker" => Box::pin(step_docker(m, j, task)).await?,
             "start" => Box::pin(step_start(state, m, j, task)).await?,
             _ => {}
@@ -606,7 +684,7 @@ fn unpack_blocking(file: &Path, passphrase: &str, dir: &Path, owned: &[PathBuf])
                 && (entry.header().entry_type().is_dir() || owned_or_below(&path, owned))
         } else {
             let top = name.split('/').next().unwrap_or("");
-            matches!(top, "db" | "dns" | "img") && !name.contains("..")
+            matches!(top, "db" | "dns" | "img" | "mail") && !name.contains("..")
         };
         if !allowed {
             return Err(AgentError::Invalid(format!("the transfer holds a path none of its items own: {name}")));
@@ -789,7 +867,7 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
     }
     for k in &m.keypairs {
         let users: Vec<&AppItem> = m.apps.iter().filter(|a| a.keypair.as_deref() == Some(&k.name) && !skipped(j, "app", &a.name)).collect();
-        if users.is_empty() {
+        if users.is_empty() && !(k.picked && !skipped(j, "keypair", &k.name)) {
             continue;
         }
         let pub_here = tokio::fs::read_to_string(format!("{ROOT_SSH}/{}.pub", k.name)).await.ok();
@@ -841,6 +919,32 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
             save_journal(j).await?;
         }
     }
+    for d in &m.mail {
+        if skipped(j, "mail", &d.name) {
+            continue;
+        }
+        let mut failed = None;
+        for p in mail_paths(d) {
+            if p.starts_with(CERTS) && exists(&p).await {
+                j.notes.push(format!("mail {}: the certificate here at {} is kept", d.name, p.display()));
+                continue;
+            }
+            if p.starts_with(DKIM_DIR) && exists(&p).await {
+                continue;
+            }
+            if p.starts_with(DKIM_DIR) {
+                crate::fs_atomic::ensure_dir(Path::new(DKIM_DIR), 0o750).await?;
+            }
+            if let Err(e) = place(&p, j).await {
+                failed = Some(e.to_string());
+                break;
+            }
+        }
+        if let Some(e) = failed {
+            task.log(format!("mail {}: {e}", d.name));
+            j.skipped.insert(key("mail", &d.name), e);
+        }
+    }
     for a in &m.apps {
         if skipped(j, "app", &a.name) {
             continue;
@@ -873,6 +977,134 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         }
     }
     save_journal(j).await?;
+    Ok(())
+}
+
+async fn step_mail(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    let todo: Vec<&MailItem> = m.mail.iter().filter(|d| !skipped(j, "mail", &d.name)).collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let mut conn = crate::handlers::mail::mail_conn(state).await?;
+    for d in todo {
+        if j.mail_domains.contains(&d.name) {
+            continue;
+        }
+        let path = stage(&j.id).join(format!("mail/{}.json", d.name));
+        let saved: super::source::SavedMail = match tokio::fs::read(&path).await {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| AgentError::Invalid(format!("mail/{}.json: {e}", d.name)))?,
+            Err(e) => return Err(AgentError::Invalid(format!("mail/{}.json is missing: {e}", d.name))),
+        };
+        if saved.name != d.name {
+            return Err(AgentError::Invalid(format!("mail/{}.json is for another domain", d.name)));
+        }
+        let suffix = format!("@{}", d.name);
+        if let Some(u) = saved.users.iter().find(|u| !u.email.strip_suffix(&suffix).is_some_and(mail_local_ok)) {
+            return Err(AgentError::Invalid(format!("mailbox {} does not belong to {}", u.email, d.name)));
+        }
+        if let Some((src, _)) = saved.aliases.iter().find(|(src, _)| !(src.ends_with(&suffix) || *src == suffix)) {
+            return Err(AgentError::Invalid(format!("forwarder {src} does not belong to {}", d.name)));
+        }
+        let pref = match saved.ip_preference.as_str() {
+            "ipv4" | "ipv6" | "default" => saved.ip_preference.clone(),
+            _ => "default".to_string(),
+        };
+        let mut tx = conn.start_transaction(mysql_async::TxOpts::default()).await?;
+        let here: Option<i64> = tx.exec_first("SELECT id FROM virtual_domains WHERE name = ?", (&d.name,)).await?;
+        if here.is_some() {
+            drop(tx);
+            j.skipped.insert(key("mail", &d.name), format!("{} is a mail domain here already", d.name));
+            continue;
+        }
+        tx.exec_drop("INSERT INTO virtual_domains (name, ip_preference) VALUES (?, ?)", (&d.name, &pref)).await?;
+        let id = tx.last_insert_id().unwrap_or(0) as i64;
+        for u in &saved.users {
+            tx.exec_drop(
+                "INSERT INTO virtual_users (domain_id, email, password, quota_mb) VALUES (?, ?, ?, ?)",
+                (id, &u.email, &u.password, u.quota_mb),
+            )
+            .await?;
+        }
+        for (src, dst) in &saved.aliases {
+            tx.exec_drop("INSERT INTO virtual_aliases (domain_id, source, destination) VALUES (?, ?, ?)", (id, src, dst)).await?;
+        }
+        tx.commit().await?;
+        j.mail_domains.push(d.name.clone());
+        save_journal(j).await?;
+        task.log(format!("mail {}: {} mailbox(es), {} forwarder(s)", d.name, saved.users.len(), saved.aliases.len()));
+
+        let dkim = PathBuf::from(format!("{DKIM_DIR}/{}.default.key", d.name));
+        if exists(&dkim).await {
+            let _ = crate::fs_atomic::chmod(&dkim, 0o640).await;
+        }
+        let vhost = format!("{SITES_AVAILABLE}/mail.{}", d.name);
+        let had_vhost = exists(&vhost).await;
+        match crate::handlers::mail::ensure_mail_http_vhost(&d.name).await {
+            Ok(()) if !had_vhost && exists(&vhost).await => {
+                j.mail_vhosts.push(d.name.clone());
+                save_journal(j).await?;
+            }
+            Ok(()) => {}
+            Err(e) => j.notes.push(format!("mail {}: the helper site for its certificate was not set up: {e}", d.name)),
+        }
+        if let Some(n) = crate::handlers::mail_ip::domain_added(state, &d.name).await {
+            j.notes.push(n);
+        }
+        if !m.zones.iter().any(|z| z.name.eq_ignore_ascii_case(&d.name)) {
+            j.notes.push(format!(
+                "mail {}: its DNS records were not changed; mail keeps arriving at the old server until its MX record points here",
+                d.name
+            ));
+        }
+        j.results.insert(key("mail", &d.name), format!("installed: {} mailbox(es)", saved.users.len()));
+    }
+    if let Err(e) = crate::handlers::ssl::regenerate_mail_sni(state).await {
+        j.notes.push(format!("mail certificates: {e}"));
+    }
+    let _ = exec::run("systemctl", ["reload", "postfix"]).await;
+    let _ = exec::run("systemctl", ["reload", "dovecot"]).await;
+    Ok(())
+}
+
+async fn step_ssh(m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    for k in &m.ssh_keys {
+        let name = ssh_item_name(k);
+        if skipped(j, "ssh", &name) || j.ssh_added.iter().any(|(u, f)| *u == k.user && *f == k.fingerprint) {
+            continue;
+        }
+        let path = match crate::handlers::ssh::authorized_keys_path(&k.user) {
+            Ok(p) => p,
+            Err(e) => {
+                j.skipped.insert(key("ssh", &name), e.to_string());
+                continue;
+            }
+        };
+        let line = k.line.trim().to_string();
+        let fp = crate::handlers::ssh::fingerprint(&line).await.unwrap_or_default();
+        if fp != k.fingerprint {
+            j.skipped.insert(key("ssh", &name), "the key does not match its fingerprint".into());
+            continue;
+        }
+        let mut body = crate::handlers::ssh::read_user_file(&path).await?;
+        if crate::handlers::ssh::has_key_with_fingerprint(&body, &fp).await {
+            j.results.insert(key("ssh", &name), "was here already".into());
+            continue;
+        }
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&line);
+        body.push('\n');
+        if let Some(parent) = path.parent() {
+            crate::fs_atomic::ensure_dir(parent, 0o700).await?;
+        }
+        j.ssh_added.push((k.user.clone(), fp.clone()));
+        save_journal(j).await?;
+        crate::fs_atomic::write(&path, body.as_bytes(), 0o600).await?;
+        crate::handlers::ssh::chown_for_user(&k.user, &path)?;
+        task.log(format!("login key {} {} added for {}", k.key_type, k.comment, k.user));
+        j.results.insert(key("ssh", &name), "installed".into());
+    }
     Ok(())
 }
 
@@ -1486,6 +1718,47 @@ async fn undo(state: &AppState, j: &mut Journal) -> Vec<String> {
             j.domain_rows.clear();
         }
         Err(e) => errors.push(format!("panel records: {e}")),
+    }
+    let had_mail = !j.mail_domains.is_empty();
+    if had_mail {
+        match crate::handlers::mail::mail_conn(state).await {
+            Ok(mut conn) => {
+                for d in j.mail_domains.clone() {
+                    let id: Option<i64> = conn.exec_first("SELECT id FROM virtual_domains WHERE name = ?", (&d,)).await.ok().flatten();
+                    let mut ok = true;
+                    if let Some(id) = id {
+                        for t in ["virtual_aliases", "virtual_users"] {
+                            ok &= conn.exec_drop(format!("DELETE FROM {t} WHERE domain_id = ?"), (id,)).await.is_ok();
+                        }
+                        ok &= conn.exec_drop("DELETE FROM virtual_domains WHERE id = ?", (id,)).await.is_ok();
+                    }
+                    if ok {
+                        j.mail_domains.retain(|x| x != &d);
+                    } else {
+                        errors.push(format!("mail domain {d}"));
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("mail: {e}")),
+        }
+    }
+    if had_mail {
+        let _ = crate::handlers::ssl::regenerate_mail_sni(state).await;
+    }
+    for d in j.mail_vhosts.clone() {
+        let _ = tokio::fs::remove_file(format!("{SITES_ENABLED}/mail.{d}")).await;
+        let _ = tokio::fs::remove_file(format!("{SITES_AVAILABLE}/mail.{d}")).await;
+        j.mail_vhosts.retain(|x| x != &d);
+    }
+    for (user, fp) in j.ssh_added.clone() {
+        let r = match crate::handlers::ssh::authorized_keys_path(&user) {
+            Ok(path) => crate::handlers::ssh::drop_authorized_line(&path, &fp).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(()) => j.ssh_added.retain(|(u, f)| !(*u == user && *f == fp)),
+            Err(e) => errors.push(format!("login key of {user}: {e}")),
+        }
     }
     for p in j.placed.clone().into_iter().rev() {
         let path = PathBuf::from(&p);

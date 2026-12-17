@@ -1068,7 +1068,7 @@ pub async fn add(Json(req): Json<AddKey>) -> AgentResult<Json<OkResponse>> {
     Ok(Json(OkResponse::default()))
 }
 
-async fn has_key_with_fingerprint(body: &str, fp: &str) -> bool {
+pub(crate) async fn has_key_with_fingerprint(body: &str, fp: &str) -> bool {
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1325,7 +1325,7 @@ pub async fn remove(
     Ok(Json(OkResponse::default()))
 }
 
-async fn drop_authorized_line(path: &std::path::Path, fp: &str) -> AgentResult<bool> {
+pub(crate) async fn drop_authorized_line(path: &std::path::Path, fp: &str) -> AgentResult<bool> {
     let body = read_user_file(path).await?;
     let (new_body, removed) = without_line(&body, fp).await;
     if removed {
@@ -1360,7 +1360,7 @@ async fn without_line(body: &str, fp: &str) -> (String, bool) {
     (new_body, removed)
 }
 
-fn authorized_keys_path(user: &str) -> AgentResult<PathBuf> {
+pub(crate) fn authorized_keys_path(user: &str) -> AgentResult<PathBuf> {
     Ok(ssh_home_dir_lookup(user)?.join("authorized_keys"))
 }
 
@@ -1386,7 +1386,7 @@ fn ssh_home_dir_lookup(user: &str) -> AgentResult<PathBuf> {
     }
 }
 
-async fn read_user_file(path: &std::path::Path) -> AgentResult<String> {
+pub(crate) async fn read_user_file(path: &std::path::Path) -> AgentResult<String> {
     fs_atomic::reject_untrusted_symlinks(path).await?;
     match fs::read_to_string(path).await {
         Ok(body) => Ok(body),
@@ -1412,7 +1412,7 @@ fn is_safe_user(user: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn chown_for_user(user: &str, path: &std::path::Path) -> AgentResult<()> {
+pub(crate) fn chown_for_user(user: &str, path: &std::path::Path) -> AgentResult<()> {
     use nix::unistd::User;
     let u = User::from_name(user)
         .map_err(|e| AgentError::Other(anyhow::anyhow!("getpwnam: {e}")))?
@@ -1423,11 +1423,11 @@ fn chown_for_user(user: &str, path: &std::path::Path) -> AgentResult<()> {
 }
 
 #[cfg(not(unix))]
-fn chown_for_user(_user: &str, _path: &std::path::Path) -> AgentResult<()> {
+pub(crate) fn chown_for_user(_user: &str, _path: &std::path::Path) -> AgentResult<()> {
     Ok(())
 }
 
-async fn fingerprint(key_line: &str) -> AgentResult<String> {
+pub(crate) async fn fingerprint(key_line: &str) -> AgentResult<String> {
     let out = exec::run_with_input("ssh-keygen", ["-lf", "/dev/stdin"], key_line).await?;
     let parts: Vec<&str> = out.stdout.split_whitespace().collect();
     let fp = parts.get(1).copied().unwrap_or("").to_string();
