@@ -291,13 +291,24 @@ Shown in the header next to Update all once something is selected: "Update selec
 
 "Update all" in the `/apps` header: the agent checks the apps one at a time and updates each one that has something new, never two at once. The queue's progress is shown by `UpdateQueueStrip`, below the header; the page refresh after starting hands it the running queue.
 
+## `src/app/(panel)/apps/UpdateQueueContext.tsx`
+
+The live update queue shared by the `/apps` page. `AppsPage` wraps everything in it, with the queue it read from the agent.
+
+### `UpdateQueueProvider`
+
+Holds the queue and follows the agent every 2 s while it runs (`appUpdateQueueAction`); when it ends it refreshes the page so the Updates column shows the new state. A page refresh that hands down a newer queue (Update all or Update selected started) replaces the local one (`seenInitial`).
+
+### `QueueAwareUpdates`
+
+Wraps a panel app's Updates cell. While a queue runs, the app's queue state replaces the cell (commits behind or the update check): `checking` or `updating` with a spinner for the app in progress, `queued #N` (its place among the apps still waiting) for one that waits, and its result (`updated`, `up to date`, `update failed`, `skipped`) once done, until the page refresh at the end. With no queue running, or an app not in it, the normal cell shows.
+
 ## `src/app/(panel)/apps/UpdateQueueStrip.tsx`
 
 ### `UpdateQueueStrip`
 
-The update queue on `/apps` (started by Update all or Update selected): which app is being checked or updated, which wait, and what happened to the ones done. It follows the agent every 2 s while the queue runs and refreshes the page when it ends, so the Updates column shows the new state. The last run's result stays until it is dismissed (remembered in `panel.db`) or the next run starts.
+The update queue on `/apps` (started by Update all or Update selected): which app is being checked or updated, which wait, and what happened to the ones done. It reads the queue from `UpdateQueueProvider`, which follows the agent while the queue runs. The last run's result stays until it is dismissed (remembered in `panel.db`) or the next run starts.
 
-- `seenInitial`: a page refresh (Update all started, or the run ended) hands a newer queue down; when `initial` changes the local `queue` is replaced by it.
 - `notable`: up-to-date apps are only counted; the rest (results other than `up_to_date`) get a line each.
 
 ## `src/app/(panel)/apps/UpdateStatusSlot.tsx`
@@ -556,6 +567,7 @@ The `/apps` list page (`AppsPage`).
 Builds the row data for one app. Extracted so every bucket (named folders, ungrouped, external) renders rows with the same cell layout. `folderMeta` is `null` for external apps (they cannot be foldered) and carries the folder picker context for panel-managed apps.
 
 - `isImageApp`: a Docker app pulled from a registry (`runtime === "docker"` and no `docker_build`) has no checkout; its updates come from the registry. One built from Git is checked like a Node app.
+- `updatesCell`: the Updates cell as before; for a panel app it goes inside `QueueAwareUpdates`, so a queued app shows its queue state instead.
 - `_key: a.name`: the row key for `AppFolderSection` (not a column). The Updates and Comment cells hold per-app state that must not slide to another app's row.
 - `select`: the `SelectAppBox` for Update selected (empty for external apps). The column (`SELECT_COLUMN`) is only added for admins, and only then is the page wrapped in `AppSelectionProvider`.
 
