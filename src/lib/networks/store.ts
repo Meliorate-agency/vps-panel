@@ -86,6 +86,12 @@ export function memberStats(m: MemberRow): PeerStats | null {
   }
 }
 
+export function panelStartedAt(): number {
+  const g = globalThis as { __vpsnetStartedAt?: number };
+  g.__vpsnetStartedAt ??= Date.now();
+  return g.__vpsnetStartedAt;
+}
+
 export function lastSeen(m: MemberRow): number | null {
   return Math.max(m.last_in_at ?? 0, m.last_out_ok_at ?? 0) || null;
 }
@@ -384,8 +390,11 @@ export type NetworkView = {
 
 export function networksView(now = Date.now()): NetworkView[] {
   const me = nodeIdentity().publicKey;
+  const started = panelStartedAt();
   return listNetworks().map((net) => {
-    const members = listMembers(net.id).map((m): MemberView => {
+    const rows = listMembers(net.id);
+    const myJoin = rows.find((x) => x.public_key === me)?.joined_at ?? 0;
+    const members = rows.map((m): MemberView => {
       const self = m.public_key === me;
       const seen = lastSeen(m);
       return {
@@ -395,7 +404,7 @@ export function networksView(now = Date.now()): NetworkView[] {
         url: m.url,
         self,
         owner: m.public_key === net.owner_key,
-        status: self ? "self" : peerStatus(seen, m.joined_at, now),
+        status: self ? "self" : peerStatus(seen, Math.max(m.joined_at, myJoin, started), now),
         lastSeen: seen,
         rttMs: m.last_rtt_ms,
         error: self ? null : m.out_error,

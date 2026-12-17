@@ -459,6 +459,10 @@ The name the other servers see. It saves by itself a moment after typing stops, 
 
 The latency cell shows the location under the latency, from the IP the server's address resolves to.
 
+### `NetworkCard`
+
+The line under the name counts the other servers. While every one is still `waiting` it says "Checking N other servers…" rather than "0 of N online"; once some are known it says "X of N other servers online, Y still being checked." The `waiting` badge reads "checking…".
+
 ### `NetworksPage`
 
 Checks the session itself (see the note at the top).
