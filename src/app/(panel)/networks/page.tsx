@@ -26,6 +26,16 @@ import NetworkSetup from "./NetworkSetup";
 import NodeNameForm from "./NodeNameForm";
 import local from "./networks.module.css";
 import { requireSession } from "@/lib/auth";
+import Link from "next/link";
+import { listTransfers, toView } from "@/lib/transfers/store";
+import {
+  acceptTransferAction,
+  declineTransferAction,
+  discardTransferAction,
+  retryTransferAction,
+} from "@/server-actions/transfers";
+import TransferList from "./TransferList";
+import tl from "./transfers.module.css";
 
 export const dynamic = "force-dynamic";
 
@@ -128,16 +138,26 @@ function memberRow(
     mem: stats ? `${stats.mem}%` : "-",
     disk: stats ? `${stats.disk}%` : "-",
     uptime: <span className={local.nowrap}>{stats ? uptime(stats.uptime) : "-"}</span>,
-    actions:
-      net.owned && !m.self ? (
-        <ActionButton
-          label="Remove"
-          title={`Remove ${m.name}?`}
-          body={`${m.name} leaves "${net.name}" and stops pinging the other servers. It needs a new join code to come back.`}
-          confirmLabel="Remove server"
-          action={removeMemberAction.bind(null, net.id, m.key)}
-        />
-      ) : null,
+    actions: m.self ? null : (
+      <div className={local.rowActions}>
+        <Link
+          className={`${styles.btnGhost} ${tl.transferLink}`}
+          href={`/networks/transfer?network=${encodeURIComponent(net.id)}&to=${encodeURIComponent(m.key)}`}
+          title={`Copy apps, sites, domains, mail, databases or SSH keys from this server to ${m.name}`}
+        >
+          Transfer to…
+        </Link>
+        {net.owned && (
+          <ActionButton
+            label="Remove"
+            title={`Remove ${m.name}?`}
+            body={`${m.name} leaves "${net.name}" and stops pinging the other servers. It needs a new join code to come back.`}
+            confirmLabel="Remove server"
+            action={removeMemberAction.bind(null, net.id, m.key)}
+          />
+        )}
+      </div>
+    ),
   };
 }
 
@@ -217,7 +237,7 @@ function NetworkCard({
           { key: "mem", label: "Memory", width: "90px" },
           { key: "disk", label: "Disk", width: "80px" },
           { key: "uptime", label: "Uptime", width: "100px" },
-          { key: "actions", label: "", width: "110px" },
+          { key: "actions", label: "", width: "210px" },
         ]}
         rows={net.members.map((m) => memberRow(net, m, now, mine, myMcp, locations.get(m.url) ?? null))}
         rowKey={(_, i) => net.members[i].key}
@@ -249,6 +269,9 @@ export default async function NetworksPage() {
   const mine = networks.length > 0 ? await ownStats() : null;
   const myMcp = ownMcp();
   const locations = serverLocations(networks.flatMap((n) => n.members.map((m) => m.url)));
+  const transfers = listTransfers().map(toView);
+  const incoming = transfers.filter((t) => t.direction === "in");
+  const outgoing = transfers.filter((t) => t.direction === "out");
 
   return (
     <ActionDialogs>
@@ -266,6 +289,23 @@ export default async function NetworksPage() {
       </div>
 
       {!own.url && <div className={styles.error}>{own.problem}</div>}
+
+      <TransferList
+        title="Incoming transfers"
+        intro="Another server in your networks asks to copy items here. Nothing is installed until you accept. Each item is checked against this server first; a blocked item is left out and the rest still go ahead."
+        transfers={incoming}
+        now={now}
+        accept={acceptTransferAction}
+        decline={declineTransferAction}
+        retry={retryTransferAction}
+        discard={discardTransferAction}
+      />
+      <TransferList
+        title="Outgoing transfers"
+        intro="Copies from this server to another one. Everything keeps running here; nothing is removed from this server."
+        transfers={outgoing}
+        now={now}
+      />
 
       <div className={styles.section}>
         <h2 className={styles.sectionTitle}>This server</h2>

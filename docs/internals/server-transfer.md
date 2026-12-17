@@ -3,7 +3,8 @@
 My Networks > Transfer: copy chosen items (apps with their env and systemd unit, folder sites, DNS zones,
 PostgreSQL and MariaDB databases, mail domains with their mailboxes and mail, SSH login keys, root's key pairs and
 the deploy keys the apps clone with) from one server to another. This doc covers the agent part (`agent/src/transfer/`).
-The panel screens, the signed peer routes, incoming requests and the MCP tools come in a later change.
+The panel screens, the signed peer routes, incoming requests and the MCP tools are in
+[panel-transfer.md](panel-transfer.md).
 
 Decisions that shape the code:
 
@@ -132,6 +133,8 @@ The receiving side.
 - DNS: each zone is inserted in one MariaDB transaction (`insert_zone`, refused if the name exists), then records
   pointing at the source's IPv4/IPv6 are moved to this server's addresses.
 - `start`: daemon-reload, enable and start the units, `nginx -t` and reload; results per item are logged.
+- `POST /transfers/manifest` `{id, passphrase}`: opens a pulled bundle and returns its manifest (checked with
+  `check_manifest`), so the panel can compare it with the request that was accepted before it imports.
 - `GET /transfers/{id}/status`: whether the bundle arrived, and the journal.
 - `POST /transfers/discard` `{id}`: refused while the import runs and after it finished (remove items one by one
   then). Otherwise undoes what the journal records: units, containers and images, volumes, mail domains (with their

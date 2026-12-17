@@ -39,7 +39,7 @@ async function authorize(req: NextRequest, id: string): Promise<Authorized | Res
   const auth = req.headers.get("authorization") ?? "";
   const secret = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   const row = getLink(id);
-  if (!row || !secret || !secretMatches(row, secret)) {
+  if (!row || row.snapshot.startsWith("xfer-") || !secret || !secretMatches(row, secret)) {
     noteFailure(ip);
     if (row && secret) {
       const revoked = noteWrongSecret(id);

@@ -580,6 +580,8 @@ Templates `app_vhost.conf`, `panel_vhost.conf`, `site_vhost.conf`, rendered with
 
 ## `agent/src/notify.rs`
 
+`network.transfer_request` is in `EVENTS` and `PANEL_EVENTS` ([panel-transfer.md](panel-transfer.md)).
+
 Operator notifications configured on `/notifications` (panel.db table `notifications`): email through the local Postfix, JSON webhooks (with `text` / `content` fields, so Slack and Discord webhooks work as is) and Telegram messages from the operator's own bot.
 
 What is reported: failed tasks (`event_for_task`), tasks an agent restart cut short, and what `monitor_loop` finds every 5 minutes (failed units, required services stopped or disabled, full disks and inodes, mail stuck in the queue, the kernel's OOM killer), plus the background jobs that call in here (certificates close to expiry, the privacy settings, a panel update, outgoing mail settings). The panel raises the My Networks events through `/notifications/send`.

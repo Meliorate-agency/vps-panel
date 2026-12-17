@@ -552,6 +552,8 @@ The `LOG` fixture covers an inbound delivery through a forwarder via Dovecot LMT
 
 ## `agent/src/handlers/mod.rs`
 
+`POST /transfers/manifest` reads a pulled bundle's manifest ([server-transfer.md](server-transfer.md)).
+
 Declares every handler module and builds the agent's axum `Router` (`router`). The route groups, in order, with what each group's comment said:
 
 - `/health`, `/sysinfo`, `/sysinfo/folders`.

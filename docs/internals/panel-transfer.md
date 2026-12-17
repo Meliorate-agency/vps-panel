@@ -1,0 +1,141 @@
+# Server transfer (panel side)
+
+My Networks > Transfer to…: the screens, the signed messages between the two panels, the background driver and
+the MCP tools. The agent part (inventory, bundle, check, import, discard) is in
+[server-transfer.md](server-transfer.md).
+
+Decisions that shape the code (Adrian, 2026-12-17):
+
+- Copy only. Nothing is removed from the sending server.
+- Every incoming transfer is a request on the receiving server that someone there has to accept (in its panel or
+  with the MCP tool `transfers.accept`). There is no switch to turn this off. A request expires after 24 hours.
+- A new request is announced with the notification event `network.transfer_request`.
+
+## How a transfer runs
+
+The sender is A, the receiver B. Every arrow between them is a signed peer POST (`peerRequest` /
+`readSignedRequest`, 64 KiB cap) to `/api/peer/transfer/<step>`; the bundle itself goes by a one-time pull link.
+
+1. A: the person ticks items. `preflight` sends the manifest (from the agent's `/transfers/plan`) to B, which runs
+   its agent's `/transfers/check` and answers. Nothing is stored on either side yet.
+2. A: password (and 2FA when on) confirms; `send` stores an `out` row `waiting` and sends `request`. B stores an
+   `in` row `pending` with the manifest and its own check, writes the audit line `transfer.request` and sends the
+   notification. B checks again itself: what A says about B's check is never used.
+3. B: Accept runs the check again (refused when nothing can be installed or the request expired), sets `accepted`
+   and sends `answer` (`accepted` / `declined`). A then starts its agent's export with a fresh random passphrase
+   (`packing`). Decline sets `declined` on both sides.
+4. A (driver): when packing is done it makes a pull link (`createLink(bundle, 24 h, …, "/api/transfer-pull/")`)
+   and sends `start` with the link, its secret and the passphrase, then keeps only the link (`installing`, the
+   passphrase is cleared). If B cannot be reached it retries for an hour, then fails. A failed packing sends
+   `start` with `abort`, which fails B's row.
+5. B (driver): `start` begins the agent's pull (`pulling`). When the download is done it reads the bundle's
+   manifest with the agent's `/transfers/manifest` and refuses it unless every item in it was in the request that
+   was accepted (A cannot slip in more than B agreed to). Then the import (`installing`), and at the end `done` or
+   `failed` with the per-item results. The passphrase is cleared after a successful import; it is kept after a
+   failure so Try again can resume.
+6. A (driver): polls `status` while `installing` and copies B's final state and results. Then it deletes its
+   bundle and revokes the link.
+
+States. Out: `waiting`, `packing`, `installing`, `done`, `failed`, `declined`, `expired`. In: `pending`,
+`accepted`, `pulling`, `installing`, `done`, `failed`, `declined`, `expired`, `discarded`.
+
+## `src/lib/transfers/types.ts`
+
+Client-safe types and helpers shared by the screens and the server code: `TransferSelection` (mirrors the agent's
+`Selection`), `TransferInventory`, `TransferManifest`, `TransferCheck` / `ItemCheck`, `TransferView`. `TRANSFER_ID`
+is the id pattern (20 lowercase letters or digits), `REQUEST_TTL_MS` 24 hours. `manifestItems` flattens a manifest
+into `{kind, name, detail, bytes}` rows (SSH keys use `sshItemName`: `user fingerprint`, as the agent's check
+names them). `groupByDomain` puts zones, the sites and apps under them and their mail domain together; what has no
+zone here comes back in `otherSites`, `otherApps`, `otherMail`. `selectionCount`, `cleanSelection` (drops
+unknown keys and duplicates), `humanBytes`.
+
+## `src/lib/transfers/store.ts`
+
+The `transfers` table (one row per transfer and direction, primary key `id, direction`). `insertTransfer` is
+`INSERT OR IGNORE` so a repeated request with the same id is harmless. `updateTransfer(id, dir, patch, onlyFrom)`
+changes a row only while it is in one of the `onlyFrom` states and says whether it did; every state change goes
+through it, so two ticks or a click racing the driver cannot both win. `ACTIVE_OUT` / `ACTIVE_IN` are the
+unfinished states. `pendingIncomingCount` feeds the sidebar badge. `toView` builds what the list shows
+(`stateText` has the wording per direction and state).
+
+## `src/lib/transfers/flow.ts`
+
+Everything in "How a transfer runs". `TransferError` carries a message meant for the person (the peer route answers
+it with 409; anything else is a 500 with a generic text). `peerOf` / `requireMember` refuse a server that is not
+(or no longer) in that network. `startTransfers` starts the driver (every 5 s; `tickOut` and `tickIn`, each guarded
+so ticks never overlap). Also `retryIncoming` (runs the pull or the import again, depending on how far it got),
+`discardIncoming` (the agent's discard, then `discarded`), and `incomingForMcp` (unfinished incoming requests
+with sender, items, sizes and B's check). Audit lines: `transfer.request`, `transfer.accept`, `transfer.decline`,
+`transfer.declined`, `transfer.send`, `transfer.receive`, `transfer.retry`, `transfer.discard`.
+
+## `src/app/api/peer/transfer/[action]/route.ts`
+
+One signed route for the five steps, with a per-step rate limit per IP: `preflight` 20/min, `request` 10/min,
+`answer` 30/min, `start` 30/min, `status` 120/min.
+
+## `src/app/api/transfer-pull/[id]/route.ts`
+
+The download for B's agent. Same as `snapshot-pull` (one-time link, the secret only in the fragment, bound to the
+first client, resumable with Range, failures counted), but only for links whose bundle is `xfer-…`, served from
+the agent's `/transfers/bundles/<name>` through the relay. `snapshot-pull` refuses `xfer-` links in turn.
+
+## `src/server-actions/transfers.ts`
+
+`loadTransferInventoryAction` (the agent's inventory, the target's name and URL, whether 2FA is needed),
+`checkTransferAction` (plan plus B's preflight check), `sendTransferAction` (password and 2FA with the same rate
+limit as Server reset, then `send`), `acceptTransferAction`, `declineTransferAction`, `retryTransferAction`,
+`discardTransferAction`. All need an admin.
+
+## `src/app/(panel)/networks/transfer/page.tsx` and `TransferWizard.tsx`
+
+`/networks/transfer?network=<id>&to=<member key>`. Three steps like Server reset (and its styles,
+`serverReset.module.css`):
+
+- Choose: one box per domain (its zone, sites, apps and mail domain), then sites, apps and mail without a zone
+  here, PostgreSQL and MariaDB databases one by one, SSH login keys per user, root's key pairs. Each box has an
+  "All" tick when it has more than one item. Ticking an app also ticks the databases it seems to use
+  (`postgres_hints` / `mariadb_hints`), and says so; they can be unticked. Items the agent cannot move (`problem`)
+  are shown but cannot be ticked.
+- Check: every item of the manifest with B's verdict and reason. Items the person did not tick but that came along
+  (an app's deploy key, a site's app) are marked "included". Per app: stop it during the copy, and leave it stopped
+  afterwards (the second implies the first). Continue is off when B can accept nothing.
+- Confirm: password and 2FA code, then "Request sent" with what happens next.
+
+The footer stays at the bottom of the screen on phones (`sticky`).
+
+## `src/app/(panel)/networks/TransferList.tsx` and `transfers.module.css`
+
+The Incoming and Outgoing lists on My Networks (unfinished and failed ones, and the rest for 7 days; at most 100). Each card shows the
+sender or receiver, network, size, state, the items with B's verdict (and the result per item once installed),
+notes and errors. Incoming: Accept ("Accept the N that fit" when some are blocked) and Decline while pending; Try
+again and Discard after a failure (Discard asks first). A link to the task log when there is one. The page
+already refreshes itself every 10 s (`AutoRefresh`), so states move on without a reload.
+
+## `src/lib/mcp/tools/transfers.ts`
+
+`transfers.list_incoming` (read-only): unfinished incoming requests with their items and B's check.
+`transfers.accept` and `transfers.decline` (full keys only) take the id; they do the same as the buttons, with
+"MCP" in the audit line.
+
+## Changes to shared code
+
+- `src/app/(panel)/networks/page.tsx`: Incoming and Outgoing sections (shown when there are any), and a
+  "Transfer to…" link on every other member's row; the actions column is wider (`.rowActions` in
+  `networks.module.css`).
+- `src/app/(panel)/layout.tsx` / `src/components/Sidebar/Sidebar.tsx`: a red count on My Networks while requests
+  wait for an answer (`countBadge`). The layout reads it on each full render, so it updates on navigation and
+  refresh.
+- `src/lib/agent.ts`: `agent.transfers.*` (inventory, plan, export, bundle, deleteBundle, check, pull, manifest,
+  import, discard, status).
+- `src/lib/db.ts`: the `transfers` table.
+- `src/instrumentation.ts`: starts the driver next to the heartbeat.
+- `src/lib/notificationEvents.ts` and `agent/src/notify.rs`: event `network.transfer_request`.
+- `src/lib/serverSnapshots/links.ts`: `createLink` takes the route prefix; `listLinks` hides transfer links (the
+  Server snapshots page shows only its own). `relay.ts`: optional `agentPath`.
+- `src/lib/mcp/registry.ts`: registers the three tools; `transfers.list_incoming` is read-only.
+
+Tested with two panels on one machine (each with its own database, identity and HTTPS name behind nginx), the
+receiver's agent calls passed through to the real agent: a transfer of an app with its PostgreSQL database, a site,
+a zone and a MariaDB database went from request to accept to pack, download and install, and both sides ended
+`done` with the link revoked and the bundles deleted. A second request was listed and declined with the MCP tools
+(accept afterwards was refused), and the sidebar count showed the waiting request. Screens checked at phone size.

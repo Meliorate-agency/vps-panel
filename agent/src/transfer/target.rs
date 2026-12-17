@@ -542,6 +542,13 @@ pub async fn read_manifest(id: &str, passphrase: &str) -> AgentResult<Manifest> 
     Ok(m)
 }
 
+pub async fn manifest(Json(req): Json<ImportBody>) -> AgentResult<Json<Manifest>> {
+    if !is_valid_id(&req.id) {
+        return Err(AgentError::Invalid("not a transfer id".into()));
+    }
+    Ok(Json(read_manifest(&req.id, &req.passphrase).await?))
+}
+
 pub async fn import(State(state): State<AppState>, Json(req): Json<ImportBody>) -> AgentResult<Json<TaskAccepted>> {
     if !is_valid_id(&req.id) {
         return Err(AgentError::Invalid("not a transfer id".into()));

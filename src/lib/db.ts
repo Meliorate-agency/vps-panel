@@ -253,6 +253,30 @@ function applyMigrations(handle: Database.Database) {
       completed_at    INTEGER,
       revoked_at      INTEGER
     );
+    CREATE TABLE IF NOT EXISTS transfers (
+      id              TEXT NOT NULL,
+      direction       TEXT NOT NULL,
+      network_id      TEXT NOT NULL,
+      peer_key        TEXT NOT NULL,
+      peer_name       TEXT NOT NULL,
+      peer_url        TEXT NOT NULL,
+      selection_json  TEXT,
+      manifest_json   TEXT NOT NULL,
+      check_json      TEXT,
+      state           TEXT NOT NULL,
+      error           TEXT,
+      task_id         TEXT,
+      results_json    TEXT,
+      passphrase      TEXT,
+      link_id         TEXT,
+      pull_url        TEXT,
+      pull_secret     TEXT,
+      created_by      INTEGER,
+      created_at      INTEGER NOT NULL,
+      updated_at      INTEGER NOT NULL,
+      expires_at      INTEGER,
+      PRIMARY KEY (id, direction)
+    );
     CREATE TABLE IF NOT EXISTS mcp_keys (
       id              INTEGER PRIMARY KEY AUTOINCREMENT,
       name            TEXT NOT NULL,

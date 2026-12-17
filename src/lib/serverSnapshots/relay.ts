@@ -17,6 +17,7 @@ const PASS_HEADERS = [
 
 export function relaySnapshotFile(opts: {
   name: string;
+  agentPath?: string;
   method: "GET" | "HEAD";
   range: string | null;
   ifRange: string | null;
@@ -31,7 +32,7 @@ export function relaySnapshotFile(opts: {
       {
         socketPath: config.agentSocket,
         method: opts.method,
-        path: `/server-snapshots/${encodeURIComponent(opts.name)}/file`,
+        path: opts.agentPath ?? `/server-snapshots/${encodeURIComponent(opts.name)}/file`,
         headers,
       },
       (res) => {

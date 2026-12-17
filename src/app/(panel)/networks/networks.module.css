@@ -221,3 +221,11 @@
 .invites form {
   display: inline;
 }
+
+.rowActions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}

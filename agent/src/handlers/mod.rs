@@ -259,6 +259,7 @@ pub fn router(state: AppState) -> Router {
         .route("/transfers/check", post(crate::transfer::target::check))
         .route("/transfers/pull", post(crate::transfer::target::pull))
         .route("/transfers/import", post(crate::transfer::target::import))
+        .route("/transfers/manifest", post(crate::transfer::target::manifest))
         .route("/transfers/discard", post(crate::transfer::target::discard))
         .route("/transfers/{id}/status", get(crate::transfer::target::status))
         .route("/system/panel-host", post(system::set_panel_host))
