@@ -152,7 +152,7 @@ pub async fn update_mirror(
             t.log(format!("mirroring {url}"));
         }
         let made = async {
-            root_git(&["clone", "--bare", "--config", "core.sharedRepository=0640", url, &tmp], task)
+            root_git(&["clone", "--bare", "--config", "core.sharedRepository=0640", "--", url, &tmp], task)
                 .await?;
             exec::run(
                 "git",

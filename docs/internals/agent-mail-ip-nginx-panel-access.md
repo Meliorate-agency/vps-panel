@@ -735,6 +735,12 @@ On an SSL site the port 80 block also gets them; its `location /` only redirects
 
 CRLF and CR become LF, leading blank lines and trailing whitespace are trimmed. Refused: more than `MAX_BYTES`, a NUL byte, an unclosed quote, and braces that do not balance outside quotes and comments. A `}` that would close more than the text opened is refused with its line number: it would end the site's server block and let the rest of the text sit at http level, where `nginx -t` could accept it (for example a whole extra `server {}`).
 
+### `check_directives`, `statements`, `REFUSED`
+
+`normalise` also runs `check_directives`, before anything is written or `nginx -t` runs: `nginx -t` itself opens every log file the config names, as root, so a refused config could still have created a file. `statements` splits the text the way nginx's own tokenizer does (a quote starts a quoted word only at the start of a word, so `a"b` is one plain word; `\` escapes the next character; `${` stays inside a variable name; a closing quote must be followed by a space, `;`, `{` or `)`), unescapes each word as nginx does, and refuses a `}` that would close the server block. A naive reading that treats every quote as an opening one can be fooled: `add_header X a"b; access_log /etc/x; add_header Y c"d;` is valid nginx with an `access_log` in the middle.
+
+Refused directive names (case-insensitive, quoted or not): `include`, `load_module`, `pid`, `user`, `env`, `lock_file`, `working_directory`, every `*_temp_path` and `*_cache_path`, the `ssl_*` / `proxy_ssl_*` / `grpc_ssl_*` / `uwsgi_ssl_*` directives that name a certificate, key, CRL, password or ticket file, `ssl_engine`, `perl*`, `js_*`, `lua_*` and `*_by_lua*`. `access_log` and `error_log` are allowed only as `off`, `stderr`, `syslog:...` or a path under `/var/log/nginx/` with no `.` or `..` segment. Why: nginx's master process runs as root and opens log files and temp directories as root, so `access_log /etc/ld.so.preload;` appended request lines (with the request path an attacker chooses) to a root-owned file, enough to get root from a full-access MCP key or a prompt-injected agent. The refusal names the directive.
+
 ### `clean_nginx_error`, `nginx_rejection`
 
 A refused `nginx -t` becomes an invalid-input error, "nginx -t refused the custom directives, so nothing was changed: <reason>", where the reason is nginx's stderr without the timestamp, level and pid prefix and without the "configuration file ... test failed" summary line. The reason names the file and line nginx stopped at (the custom file, or the vhost line it collides with).
@@ -747,7 +753,7 @@ The saved text without the header, `""` when there is no file. Works for any saf
 
 Replaces the text. The panel host is refused (its vhost has no such include). Empty text removes the file (and the folder when nothing else is in it), tests and reloads; the file is put back if nginx refuses. Otherwise `redirects::find_vhost` must find a panel-owned site or app vhost, the include is injected with `redirects::with_include` when an older vhost lacks it, the file is written, and `nginx -t` runs. When it fails, the previous file (or none, and the folder when this call created it) and the previous vhost are put back and nginx is not reloaded. On success `systemctl reload nginx`. Answers with the saved text, as `get`.
 
-Tests: braces inside quotes, comments and `$`-regex counts pass while closing the server block, an unclosed block and an unclosed quote are refused; header round trip and line-ending normalisation; size and NUL limits; nginx error cleanup; the file sits in the folder the vhosts include.
+Tests: `directives_that_reach_files_as_root_are_refused` (log paths outside `/var/log/nginx/`, `..` escapes, quoted names, temp paths, ssl key files, modules, Lua, and the mid-word-quote and server-block-escape tricks) and `ordinary_directives_and_nginx_logs_pass`. Braces inside quotes, comments and `$`-regex counts pass while closing the server block, an unclosed block and an unclosed quote are refused; header round trip and line-ending normalisation; size and NUL limits; nginx error cleanup; the file sits in the folder the vhosts include.
 
 ## `agent/src/handlers/panel_access.rs`
 

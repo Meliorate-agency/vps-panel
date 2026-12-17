@@ -280,7 +280,7 @@ Fetches `url` into the app's mirror as root, creating it on first use, readable 
 
 - `MIRROR_ROOT` is ensured with mode `0o711`: traversable, not listable; an owner reaches its own mirror by name.
 - `remove_leftovers` runs first.
-- No mirror yet (no `HEAD`): any partial directory is removed, then `git clone --bare --config core.sharedRepository=0640 <url> <mirror>.tmp-<uuid>`. `core.sharedRepository=0640` gives 0640 files and group-readable directories (git adds g+s), so the owner's group can read what root fetches later too. Then `remote.origin.fetch` is set to `+refs/heads/*:refs/heads/*`, the tree is shared with `group` (`share_with_group`), or with no group chmod'd `0o2750`, and renamed into place. On failure the temp dir is removed and the error goes through `access_hint`.
+- No mirror yet (no `HEAD`): any partial directory is removed, then `git clone --bare --config core.sharedRepository=0640 -- <url> <mirror>.tmp-<uuid>`. `core.sharedRepository=0640` gives 0640 files and group-readable directories (git adds g+s), so the owner's group can read what root fetches later too. Then `remote.origin.fetch` is set to `+refs/heads/*:refs/heads/*`, the tree is shared with `group` (`share_with_group`), or with no group chmod'd `0o2750`, and renamed into place. On failure the temp dir is removed and the error goes through `access_hint`.
 - Mirror exists: if the origin URL differs from `url` (the Repository URL may have changed on the app page) it is `set-url`; then `fetch --prune origin` (errors through `access_hint`). Mirrors made before `share_with_group` covered every directory are repaired here, the first time they are used: when `shared_with` says no, the task logs `making <mirror> readable for the checkout's owner again` and `share_with_group` runs.
 
 ### `access_hint`
@@ -624,7 +624,7 @@ Detects a URL of the form `<word>@<host>:<path>` where `<host>` is a well-known 
 
 ### `is_safe_git_url`
 
-Refuses anything that does not look like a normal git remote URL. Allowed: `https://`, `http://` (lab use only), and the `git@host:path` SSH shorthand (anything with `@` and `:` not starting with `/`, which also admits `ssh://user@host:port/...`). Refused: empty or longer than 1024 characters, `file://`, raw paths, and any of space `;` `|` `&` `$` backtick or newline, so the URL cannot escape the argv.
+Refuses anything that does not look like a normal git remote URL. Allowed: `https://`, `http://` (lab use only), `ssh://`, and the `user@host:path` SSH shorthand, where user and host are letters, digits, `.`, `_` and `-` (not starting with `-`) and the path is not empty and starts with neither `-` nor `:`. Refused: empty or longer than 1024 characters, anything starting with `-` (git would read it as an option such as `--upload-pack=`), `file://`, transport prefixes such as `ext::` and `fd::`, raw paths, any whitespace or control character, and `;` `|` `&` `$` backtick or backslash. The shorthand used to be "has `@` and `:`", which also let `file:///root/x@y:`, `ext::...@y:` and `--upload-pack=...@y:` through to root's `git clone`. The mirror clone also passes `--` before the URL.
 
 ### `NPM_STEP_LIMIT`
 

@@ -2,7 +2,7 @@
 
 This is the per-file reference for the panel's server actions, the 32 `"use server"` modules under `src/server-actions/`. It holds what the source comments of these files used to say before comments were removed from source, anchored to file and symbol. `docs/INTERNALS.md` is the overview; read it first for how the panel, the agent and the database fit together.
 
-General conventions that apply to almost every file below: an exported action starts with `requireSession()` (reads) or `requireAdmin()` (writes), because Server Functions POST to the page they sit on (exceptions are named in their file's section: `auth.ts` sign-in, `setup.ts` `getSetupState` and `getFail2banPolicy`, and `tailscale.ts` / `users.ts`, which check the role after `requireSession()`; `appComments.ts` and `appFolders.ts`, documented in `panel-lib-2.md`, let any session make their display-only writes); actions that the UI shows an error for return a discriminated `{ ok: true } | { ok: false, error }` result instead of throwing, because Next replaces a thrown server-action error message in a production build; every export of a `"use server"` module must be `async`, even when the work is a synchronous SQLite read (Next.js Turbopack rejects sync exports at build time).
+General conventions that apply to almost every file below: an exported action starts with `requireSession()` (reads) or `requireAdmin()` (writes), because Server Functions POST to the page they sit on (exceptions are named in their file's section: `auth.ts` sign-in, and `tailscale.ts` / `users.ts`, which check the role after `requireSession()`; `appComments.ts` and `appFolders.ts`, documented in `panel-lib-2.md`, let any session make their display-only writes); actions that the UI shows an error for return a discriminated `{ ok: true } | { ok: false, error }` result instead of throwing, because Next replaces a thrown server-action error message in a production build; every export of a `"use server"` module must be `async`, even when the work is a synchronous SQLite read (Next.js Turbopack rejects sync exports at build time).
 
 ## `src/server-actions/apps.ts`
 
@@ -811,10 +811,10 @@ Settings > Appearance: the panel's name in browser tabs (`src/lib/tabTitle.ts`, 
 The first-run setup wizard.
 
 - Keys: `panel.setup_complete` (`COMPLETE_KEY`, `"true"` when done), `panel.setup_step` (`STEP_KEY`, one of `SETUP_STEPS` from `src/app/(setup)/setup/steps`; an unknown stored value falls back to the first step), `security.fail2ban_policy` (`POLICY_KEY`, JSON).
-- `getSetupState`: reads complete and step (no session check of its own).
+- `getSetupState`: reads complete and step (`requireSession()` first).
 - `advanceSetupStepAction(next)`: refuses an unknown step.
 - `setFail2banPolicyAction`: `bantime` and `findtime` are a positive integer with an optional `s`/`m`/`h`/`d`/`w` suffix, `maxretry` 1..1000, at least one jail. The agent applies the policy first; only then is it stored as JSON. It revalidates `/setup` and also `/firewall`, because the firewall page has its own policy form using this same action.
-- `getFail2banPolicy` (no session check of its own either): defaults when unset: `bantime` `1h`, `findtime` `10m`, `maxretry` 5, jails `sshd`, `postfix-sasl`, `dovecot`. When the stored JSON does not parse, the fallback jails are only `sshd`; a missing jails array reads as empty.
+- `getFail2banPolicy` (`requireSession()` first): defaults when unset: `bantime` `1h`, `findtime` `10m`, `maxretry` 5, jails `sshd`, `postfix-sasl`, `dovecot`. When the stored JSON does not parse, the fallback jails are only `sshd`; a missing jails array reads as empty.
 - `triggerAptUpgradeAction`: starts the agent's apt upgrade task and returns its id.
 - `completeSetupAction`: sets complete and redirects to `/dashboard`.
 
