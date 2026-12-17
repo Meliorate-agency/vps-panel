@@ -22,6 +22,7 @@ When you change a file, update its section in the same change. A new file gets a
 - [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 42 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
 - [panel-lib-2.md](panel-lib-2.md): 36 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
 - [server-reset.md](server-reset.md): 6 files, the server reset feature (agent handler, uninstall and backup helpers, panel lib, action and section)
+- [server-transfer.md](server-transfer.md): 3 files, the server transfer engine in the agent (`agent/src/transfer/`)
 - [panel-server-actions.md](panel-server-actions.md): 32 files, from `src/server-actions/apps.ts` to `src/server-actions/users.ts`
 
 ## Source file to doc
@@ -90,6 +91,9 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/snapshot/mod.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `agent/src/snapshot/plan.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `agent/src/snapshot/pull.rs` | [agent-snapshots.md](agent-snapshots.md) |
+| `agent/src/transfer/mod.rs` | [server-transfer.md](server-transfer.md) |
+| `agent/src/transfer/source.rs` | [server-transfer.md](server-transfer.md) |
+| `agent/src/transfer/target.rs` | [server-transfer.md](server-transfer.md) |
 | `agent/src/validate.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `next.config.ts` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(auth)/login/LoginForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |

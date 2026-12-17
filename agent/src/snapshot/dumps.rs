@@ -156,7 +156,7 @@ fn file_safe(name: &str) -> String {
     out
 }
 
-async fn dump_to_zst(out: &Path, cmd: &str, args: &[&str]) -> AgentResult<()> {
+pub(crate) async fn dump_to_zst(out: &Path, cmd: &str, args: &[&str]) -> AgentResult<()> {
     let target = out.to_string_lossy().into_owned();
     let mut argv: Vec<&str> = vec![
         "-c",
@@ -234,7 +234,7 @@ pub(crate) fn filter_pg_roles(dump: &str) -> String {
     out
 }
 
-fn role_of(line: &str) -> Option<String> {
+pub(crate) fn role_of(line: &str) -> Option<String> {
     let rest = ["CREATE ROLE ", "ALTER ROLE ", "COMMENT ON ROLE "]
         .iter()
         .find_map(|p| line.strip_prefix(p))?;

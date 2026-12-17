@@ -112,7 +112,7 @@ pub async fn panel_info() -> PanelInfo {
     PanelInfo { commit, dirty }
 }
 
-async fn source(state: &AppState) -> SourceInfo {
+pub(crate) async fn source(state: &AppState) -> SourceInfo {
     let panel_host = crate::server_ip::panel_host_now(&state.config.panel_host).await;
     SourceInfo {
         hostname: stdout("hostname", &[]).await.unwrap_or_default(),

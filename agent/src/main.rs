@@ -11,6 +11,7 @@ mod notify;
 mod server_ip;
 mod snapshot;
 mod state;
+mod transfer;
 mod systemd_template;
 mod validate;
 

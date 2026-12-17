@@ -1012,9 +1012,13 @@ curl does the transfer: resumable (`-C -` with If-Range on the file's ETag, so a
 
 What the pull keeps between attempts (and agent restarts), in `incoming/<link id>.pull.json` (mode `0600`). No secret. Fields: url, client id, name, size, sha256, ETag.
 
-### `link_id`
+### `Dest`, `SNAPSHOTS`
 
-The link's id when `url` is a snapshot link: http(s), a plain host (no user name or password), the exact path `/api/snapshot-pull/<id>` with a 22-character base64url id, no query and no fragment, nothing else. This limits what a pasted address can make this server fetch.
+Where a pull goes and how it talks about it: the link path prefix, the folder, the word used in messages ("snapshot"), the sidecar kind, the name check, the file name of a name, and the note logged when done. `SNAPSHOTS` is the server snapshot destination (`/api/snapshot-pull/`, `INCOMING_DIR`). Server transfers use their own (`transfer::target::PULL_DEST`, see [server-transfer.md](server-transfer.md)).
+
+### `link_id`, `link_id_for`
+
+The link's id when `url` is a link of that destination: http(s), a plain host (no user name or password), the exact path `<link prefix><id>` with a 22-character base64url id, no query and no fragment, nothing else. This limits what a pasted address can make this server fetch. `link_id` is `link_id_for` with `SNAPSHOTS`.
 
 ### `valid_secret`
 
@@ -1025,6 +1029,8 @@ The link's id when `url` is a snapshot link: http(s), a plain host (no user name
 Validates link and secret, refuses overlap (`export::refuse_overlap`), makes `SNAPSHOT_DIR` and `INCOMING_DIR` private, and runs task `snapshots.pull`.
 
 ### `run`
+
+Takes the `Dest`; the state file is `<dest folder>/<link id>.pull.json`, and the messages name the destination's kind of file.
 
 - Loads the saved state; a missing client id or a different URL starts fresh with a new random client id.
 - HEAD the link: `X-Snapshot-Name`, `X-Snapshot-Size`, `X-Snapshot-Sha256`, `X-Snapshot-Format`, `X-Snapshot-Panel-Commit`, `ETag`. A name that is not a valid stem, a zero size or a sha256 that is not 64 hex digits means "the other server did not describe a snapshot (is it a vps-panel?)". A format newer than `format::FORMAT` is refused ("update this panel first"). A commit this panel does not have only logs a note (the import's preflight blocks it later).

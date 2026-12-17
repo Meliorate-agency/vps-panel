@@ -248,6 +248,19 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/system/apt-upgrade", post(system::apt_upgrade))
         .route("/server-reset", post(server_reset::start))
+        .route("/transfers/inventory", get(crate::transfer::source::inventory))
+        .route("/transfers/plan", post(crate::transfer::source::plan))
+        .route("/transfers/export", post(crate::transfer::source::export))
+        .route(
+            "/transfers/bundles/{name}",
+            get(crate::transfer::source::bundle_info).delete(crate::transfer::source::bundle_delete),
+        )
+        .route("/transfers/bundles/{name}/file", get(crate::transfer::source::bundle_file_get))
+        .route("/transfers/check", post(crate::transfer::target::check))
+        .route("/transfers/pull", post(crate::transfer::target::pull))
+        .route("/transfers/import", post(crate::transfer::target::import))
+        .route("/transfers/discard", post(crate::transfer::target::discard))
+        .route("/transfers/{id}/status", get(crate::transfer::target::status))
         .route("/system/panel-host", post(system::set_panel_host))
         .route("/system/panel-access", put(panel_access::set))
         .route("/system/root-password", post(system::set_root_password))

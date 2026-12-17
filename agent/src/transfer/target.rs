@@ -1,0 +1,1524 @@
+use super::*;
+use crate::error::{AgentError, AgentResult};
+use crate::exec;
+use crate::ipc::tasks::TaskHandle;
+use crate::ipc::{OkResponse, TaskAccepted};
+use crate::snapshot::archive;
+use crate::snapshot::format::{self as sformat, Index};
+use crate::snapshot::pull::{Dest, PullReq};
+use crate::state::AppState;
+use axum::extract::{Path as AxPath, State};
+use axum::Json;
+use mysql_async::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+pub const PULL_DEST: Dest = Dest {
+    link_prefix: LINK_PREFIX,
+    dir: IN_DIR,
+    what: "transfer",
+    kind: KIND,
+    valid_name: is_valid_bundle_name,
+    file_name: bundle_file,
+    done_note: "installing it next",
+};
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ItemCheck {
+    pub kind: String,
+    pub name: String,
+    pub level: String,
+    pub message: String,
+    pub new_port: Option<u16>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct CheckResult {
+    pub general: Vec<ItemCheck>,
+    pub items: Vec<ItemCheck>,
+    pub can_accept: bool,
+    pub free_bytes: Option<u64>,
+}
+
+fn ck(kind: &str, name: &str, level: &str, message: impl Into<String>) -> ItemCheck {
+    ItemCheck { kind: kind.into(), name: name.into(), level: level.into(), message: message.into(), new_port: None }
+}
+
+async fn exists(p: impl AsRef<Path>) -> bool {
+    tokio::fs::symlink_metadata(p.as_ref()).await.is_ok()
+}
+
+async fn non_empty_dir(p: &Path) -> bool {
+    match tokio::fs::symlink_metadata(p).await {
+        Ok(m) if m.is_dir() => match tokio::fs::read_dir(p).await {
+            Ok(mut rd) => rd.next_entry().await.ok().flatten().is_some(),
+            Err(_) => true,
+        },
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+async fn taken_ports(state: &AppState) -> BTreeSet<u16> {
+    let mut taken: BTreeSet<u16> = state
+        .panel_db
+        .with(|c| {
+            let mut st = c.prepare("SELECT port FROM apps UNION SELECT upstream_port FROM sites WHERE upstream_port IS NOT NULL")?;
+            let r = st.query_map([], |r| r.get::<_, i64>(0))?;
+            r.collect::<rusqlite::Result<Vec<i64>>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| u16::try_from(p).ok())
+        .collect();
+    if let Ok(mut rd) = tokio::fs::read_dir(UNIT_DIR).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("vps-app-") && n.ends_with(".service") {
+                if let Ok(body) = tokio::fs::read_to_string(e.path()).await {
+                    if let Some(p) = crate::handlers::apps::unit_port(&body) {
+                        taken.insert(p);
+                    }
+                }
+            }
+        }
+    }
+    taken
+}
+
+async fn free_port(state: &AppState, want: u16, also: &BTreeSet<u16>) -> Option<u16> {
+    let mut taken = taken_ports(state).await;
+    taken.extend(also.iter().copied());
+    let mut candidate = want;
+    for _ in 0..2000 {
+        let p = pick_port(candidate, &taken)?;
+        if !crate::handlers::apps::port_held_by_other(p, "").await {
+            return Some(p);
+        }
+        taken.insert(p);
+        candidate = p;
+    }
+    None
+}
+
+async fn pg_has(sql: &str) -> bool {
+    crate::handlers::postgres::psql_query(sql).await.map(|s| s.trim() == "1").unwrap_or(false)
+}
+
+async fn app_here(state: &AppState, name: &str) -> bool {
+    crate::handlers::apps::lookup_app(state, name).await.is_some()
+        || exists(format!("{UNIT_DIR}/vps-app-{name}.service")).await
+        || exists(format!("{APPS_ETC}/{name}.env")).await
+        || exists(format!("/srv/apps/{name}")).await
+}
+
+async fn name_served(name: &str) -> bool {
+    exists(format!("{SITES_ENABLED}/{name}")).await
+        || exists(format!("{SITES_ENABLED}/site-{name}")).await
+        || exists(format!("{SITES_AVAILABLE}/{name}")).await
+        || exists(format!("{SITES_AVAILABLE}/site-{name}")).await
+}
+
+pub async fn checks(state: &AppState, m: &Manifest, resuming: bool) -> CheckResult {
+    let mut r = CheckResult::default();
+    if let Err(e) = check_manifest(m) {
+        r.general.push(ck("general", "bundle", "block", e));
+        return r;
+    }
+    if !m.panel.commit.is_empty() && !crate::snapshot::pull::knows_commit(&m.panel.commit).await {
+        r.general.push(ck(
+            "general",
+            "version",
+            "block",
+            format!(
+                "this panel is older than the sending one (it does not have commit {}): update this panel first",
+                &m.panel.commit[..m.panel.commit.len().min(12)]
+            ),
+        ));
+    }
+    if !resuming && (state.tasks.any_live_with_prefix("transfers.") || state.tasks.any_live_with_prefix("snapshots.") || state.tasks.any_live_with_prefix("backups.")) {
+        r.general.push(ck("general", "busy", "warn", "another transfer, snapshot or backup runs here now; this one waits for it"));
+    }
+    let free = crate::handlers::files::available_bytes(Path::new("/var/lib"));
+    r.free_bytes = free;
+    let need = m.total_bytes.saturating_mul(3) + 2 * 1024 * 1024 * 1024;
+    match free {
+        Some(f) if f < need => r.general.push(ck(
+            "general",
+            "disk",
+            "block",
+            format!(
+                "not enough free disk space: about {} needed, {} free",
+                crate::snapshot::export::human(need),
+                crate::snapshot::export::human(f)
+            ),
+        )),
+        None => r.general.push(ck("general", "disk", "warn", "free disk space could not be read")),
+        _ => {}
+    }
+    let here = crate::snapshot::inventory::gather_platform().await;
+    if !m.platform.arch.is_empty() && !here.arch.is_empty() && m.platform.arch != here.arch {
+        r.general.push(ck(
+            "general",
+            "arch",
+            "warn",
+            format!("the sending server is {} and this one {}: apps with compiled parts need Install and Build again", m.platform.arch, here.arch),
+        ));
+    }
+    let major = |v: &Option<String>| v.as_deref().map(|s| s.trim_start_matches('v').split('.').next().unwrap_or("").to_string());
+    if m.apps.iter().any(|a| a.runtime == "node") && major(&m.platform.node) != major(&here.node) {
+        r.general.push(ck(
+            "general",
+            "node",
+            "warn",
+            format!(
+                "Node.js differs ({} there, {} here): if an app does not start, run its Install and Build",
+                m.platform.node.clone().unwrap_or_else(|| "none".into()),
+                here.node.clone().unwrap_or_else(|| "none".into())
+            ),
+        ));
+    }
+    if m.apps.iter().any(|a| a.runtime == "docker") && here.docker.is_none() {
+        r.general.push(ck("general", "docker", "warn", "Docker is installed here first"));
+    }
+    if !m.postgres.is_empty() && here.postgres.is_none() {
+        r.general.push(ck("general", "postgres", "warn", "PostgreSQL is installed here first"));
+    }
+    if m.postgres.iter().any(|p| p.vector) && !Path::new("/usr/share/postgresql").exists() {
+        r.general.push(ck("general", "pgvector", "warn", "pgvector is installed here first"));
+    }
+
+    let mut blocked_sites = BTreeSet::new();
+    for s in &m.sites {
+        let mut c = ck("site", &s.domain, "ok", "can be installed");
+        let row: bool = state
+            .panel_db
+            .with(|db| db.query_row("SELECT 1 FROM sites WHERE domain = ?1", [&s.domain], |_| Ok(true)))
+            .unwrap_or(false);
+        if row || name_served(&s.domain).await {
+            c = ck("site", &s.domain, "block", format!("{} is served here already", s.domain));
+        } else if s.cert && exists(format!("{CERTS}/{}", s.domain)).await {
+            c = ck("site", &s.domain, "block", format!("a certificate for {} is here already", s.domain));
+        } else if s.mode == "folder" && non_empty_dir(Path::new(s.folder_path.as_deref().unwrap_or("/"))).await {
+            c = ck("site", &s.domain, "block", format!("its folder {} is not empty here", s.folder_path.clone().unwrap_or_default()));
+        }
+        if c.level == "block" {
+            blocked_sites.insert(s.domain.clone());
+        }
+        r.items.push(c);
+    }
+
+    let mut new_ports: BTreeSet<u16> = BTreeSet::new();
+    for a in &m.apps {
+        let mut c = ck("app", &a.name, "ok", "can be installed");
+        if app_here(state, &a.name).await {
+            c = ck("app", &a.name, "block", format!("an app named {} is here already", a.name));
+        } else if !a.source_dir.is_empty() && non_empty_dir(Path::new(&a.source_dir)).await {
+            c = ck("app", &a.name, "block", format!("its folder {} is not empty here", a.source_dir));
+        } else if a.routed_by_site && blocked_sites.contains(&a.subdomain.to_ascii_lowercase()) {
+            c = ck("app", &a.name, "block", format!("the site that routes it ({}) cannot be installed", a.subdomain));
+        } else if !a.subdomain.is_empty() && !a.routed_by_site && name_served(&a.subdomain).await {
+            c = ck("app", &a.name, "block", format!("{} is served here already", a.subdomain));
+        } else if a.mirror && exists(format!("{MIRRORS}/{}.git", a.name)).await {
+            c = ck("app", &a.name, "block", format!("a git mirror for {} is here already", a.name));
+        } else if let Some(k) = &a.keypair {
+            let kp = m.keypairs.iter().find(|x| &x.name == k);
+            let here = tokio::fs::read_to_string(format!("{ROOT_SSH}/{k}.pub")).await.ok();
+            if let (Some(kp), Some(here)) = (kp, here) {
+                if here.trim() != kp.public_key.trim() {
+                    c = ck("app", &a.name, "block", format!("a different deploy key named {k} is here already"));
+                }
+            }
+        }
+        if c.level != "block" {
+            match free_port(state, a.port, &new_ports).await {
+                Some(p) if p != a.port => {
+                    c.level = "warn".into();
+                    c.message = format!("port {} is taken here: it gets port {p}", a.port);
+                    c.new_port = Some(p);
+                    new_ports.insert(p);
+                }
+                Some(p) => {
+                    new_ports.insert(p);
+                }
+                None => c = ck("app", &a.name, "block", "no free port is left here"),
+            }
+        }
+        r.items.push(c);
+    }
+
+    let zones_here = crate::handlers::dns::list_zone_names(state).await.unwrap_or_default();
+    for z in &m.zones {
+        let c = if zones_here.iter().any(|h| h.eq_ignore_ascii_case(&z.name)) {
+            ck("zone", &z.name, "block", format!("the DNS zone {} is here already", z.name))
+        } else {
+            ck("zone", &z.name, "ok", format!("{} record(s)", z.records))
+        };
+        r.items.push(c);
+    }
+
+    let pg_running = exec::run("systemctl", ["is-active", "--quiet", "postgresql"]).await.is_ok();
+    for p in &m.postgres {
+        let mut c = ck("postgres", &p.name, "ok", "can be installed");
+        if pg_running && pg_has(&format!("SELECT 1 FROM pg_database WHERE datname = '{}'", p.name)).await {
+            c = ck("postgres", &p.name, "block", format!("a PostgreSQL database {} is here already", p.name));
+        } else if pg_running {
+            let mut existing = Vec::new();
+            for role in &p.roles {
+                if pg_has(&format!("SELECT 1 FROM pg_roles WHERE rolname = '{role}'")).await {
+                    existing.push(role.clone());
+                }
+            }
+            if !existing.is_empty() {
+                c = ck(
+                    "postgres",
+                    &p.name,
+                    "warn",
+                    format!("role(s) {} are here already and are kept as they are (their password here may differ)", existing.join(", ")),
+                );
+            }
+        }
+        r.items.push(c);
+    }
+
+    if !m.mariadb.is_empty() {
+        let here: Vec<String> = match state.mariadb.pool().get_conn().await {
+            Ok(mut conn) => conn.query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA").await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let users: Vec<(String, String)> = match state.mariadb.pool().get_conn().await {
+            Ok(mut conn) => conn.query("SELECT User, Host FROM mysql.user").await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        for d in &m.mariadb {
+            let c = if here.iter().any(|h| h == &d.name) {
+                ck("mariadb", &d.name, "block", format!("a MariaDB database {} is here already", d.name))
+            } else {
+                let existing: Vec<&String> = d
+                    .accounts
+                    .iter()
+                    .filter(|a| a.rsplit_once('@').is_some_and(|(u, h)| users.iter().any(|(uu, hh)| uu == u && hh.eq_ignore_ascii_case(h))))
+                    .collect();
+                if existing.is_empty() {
+                    ck("mariadb", &d.name, "ok", "can be installed")
+                } else {
+                    ck(
+                        "mariadb",
+                        &d.name,
+                        "warn",
+                        format!(
+                            "account(s) {} are here already: they keep their password and get access to this database",
+                            existing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                        ),
+                    )
+                }
+            };
+            r.items.push(c);
+        }
+    }
+
+    r.can_accept = !r.general.iter().any(|c| c.level == "block") && r.items.iter().any(|c| c.level != "block");
+    r
+}
+
+pub async fn check(State(state): State<AppState>, Json(m): Json<Manifest>) -> AgentResult<Json<CheckResult>> {
+    Ok(Json(checks(&state, &m, false).await))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullBody {
+    pub id: String,
+    pub url: String,
+    pub secret: String,
+}
+
+pub async fn pull(State(state): State<AppState>, Json(req): Json<PullBody>) -> AgentResult<Json<TaskAccepted>> {
+    if !is_valid_id(&req.id) {
+        return Err(AgentError::Invalid("not a transfer id".into()));
+    }
+    let link = crate::snapshot::pull::link_id_for(&req.url, &PULL_DEST).map_err(AgentError::Invalid)?;
+    if !crate::snapshot::pull::valid_secret(&req.secret) {
+        return Err(AgentError::Invalid("the link's secret is missing or cut".into()));
+    }
+    super::source::refuse_overlap(&state)?;
+    crate::snapshot::export::ensure_private_dir(Path::new(OUT_DIR)).await?;
+    crate::snapshot::export::ensure_private_dir(Path::new(IN_DIR)).await?;
+    let task = state.tasks.create(&format!("transfers.pull:{}", req.id));
+    let task_id = task.id.clone();
+    tokio::spawn(async move {
+        task.start();
+        let preq = PullReq { url: req.url.clone(), secret: req.secret.clone() };
+        match crate::snapshot::pull::run(&preq, &link, &PULL_DEST, &task).await {
+            Ok(()) => task.finish(true),
+            Err(e) => {
+                task.log(format!("the transfer was not pulled: {e}"));
+                task.finish(false);
+            }
+        }
+    });
+    Ok(Json(TaskAccepted { task_id }))
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct Journal {
+    pub id: String,
+    pub started_at: String,
+    pub done: Vec<String>,
+    pub finished: bool,
+    pub discarding: bool,
+    pub discarded: bool,
+    pub skipped: BTreeMap<String, String>,
+    pub ports: BTreeMap<String, u16>,
+    pub uid_names: BTreeMap<u32, String>,
+    pub gid_names: BTreeMap<u32, String>,
+    pub placed: Vec<String>,
+    pub ssh_config_added: Vec<String>,
+    pub apps_rows: Vec<String>,
+    pub sites_rows: Vec<String>,
+    pub redirect_ids: Vec<i64>,
+    pub folder_ids: Vec<i64>,
+    pub comments: Vec<String>,
+    pub domain_rows: Vec<String>,
+    pub maria_dbs: Vec<String>,
+    pub maria_accounts: Vec<String>,
+    pub pg_dbs: Vec<String>,
+    pub pg_roles: Vec<String>,
+    pub zone_ids: Vec<i64>,
+    pub zones: Vec<String>,
+    pub images: Vec<String>,
+    pub volumes: Vec<String>,
+    pub units: Vec<String>,
+    pub results: BTreeMap<String, String>,
+    pub notes: Vec<String>,
+}
+
+fn stage(id: &str) -> PathBuf {
+    Path::new(STAGE_DIR).join(id)
+}
+
+fn journal_path(id: &str) -> PathBuf {
+    Path::new(STAGE_DIR).join(format!("{id}.journal.json"))
+}
+
+pub async fn load_journal(id: &str) -> Option<Journal> {
+    let b = tokio::fs::read(journal_path(id)).await.ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
+async fn save_journal(j: &Journal) -> AgentResult<()> {
+    crate::fs_atomic::write(&journal_path(&j.id), &serde_json::to_vec_pretty(j).unwrap_or_default(), 0o600).await
+}
+
+fn key(kind: &str, name: &str) -> String {
+    format!("{kind}:{name}")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportBody {
+    pub id: String,
+    pub passphrase: String,
+}
+
+fn open_error(e: sformat::OpenError) -> AgentError {
+    match e {
+        sformat::OpenError::Io(e) => AgentError::Io(e),
+        other => AgentError::Invalid(other.to_string()),
+    }
+}
+
+fn read_manifest_blocking(file: &Path, passphrase: &str) -> AgentResult<Manifest> {
+    let f = std::fs::File::open(file)?;
+    let mut ar = archive::open(BufReader::with_capacity(256 * 1024, f), passphrase).map_err(open_error)?;
+    let mut entries = ar.entries()?;
+    let mut first = entries
+        .next()
+        .ok_or_else(|| AgentError::Invalid("the transfer is empty".into()))??;
+    if first.path()?.to_string_lossy() != sformat::MANIFEST {
+        return Err(AgentError::Invalid("not a transfer (no manifest first)".into()));
+    }
+    if first.header().size().unwrap_or(0) > 16 * 1024 * 1024 {
+        return Err(AgentError::Invalid("the manifest is too large".into()));
+    }
+    let mut text = String::new();
+    first.read_to_string(&mut text)?;
+    let m: Manifest = serde_json::from_str(&text).map_err(|e| AgentError::Invalid(format!("unreadable manifest: {e}")))?;
+    check_manifest(&m).map_err(AgentError::Invalid)?;
+    Ok(m)
+}
+
+pub async fn read_manifest(id: &str, passphrase: &str) -> AgentResult<Manifest> {
+    let file = Path::new(IN_DIR).join(bundle_file(&bundle_name(id)));
+    if !tokio::fs::symlink_metadata(&file).await.is_ok_and(|m| m.is_file()) {
+        return Err(AgentError::Conflict("the transfer has not arrived here yet".into()));
+    }
+    let pass = passphrase.to_string();
+    let m = tokio::task::spawn_blocking(move || read_manifest_blocking(&file, &pass))
+        .await
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("manifest: {e}")))??;
+    if m.id != id {
+        return Err(AgentError::Invalid("the bundle belongs to another transfer".into()));
+    }
+    Ok(m)
+}
+
+pub async fn import(State(state): State<AppState>, Json(req): Json<ImportBody>) -> AgentResult<Json<TaskAccepted>> {
+    if !is_valid_id(&req.id) {
+        return Err(AgentError::Invalid("not a transfer id".into()));
+    }
+    super::source::refuse_overlap(&state)?;
+    let prior = load_journal(&req.id).await;
+    if let Some(j) = &prior {
+        if j.finished {
+            return Err(AgentError::Conflict("this transfer is installed already".into()));
+        }
+        if j.discarding || j.discarded {
+            return Err(AgentError::Conflict("this transfer was discarded".into()));
+        }
+    }
+    let m = read_manifest(&req.id, &req.passphrase).await?;
+    let c = checks(&state, &m, prior.is_some()).await;
+    if let Some(b) = c.general.iter().find(|c| c.level == "block") {
+        return Err(AgentError::Conflict(b.message.clone()));
+    }
+    crate::snapshot::export::ensure_private_dir(Path::new(STAGE_DIR)).await?;
+    let mut j = prior.unwrap_or_else(|| Journal { id: req.id.clone(), started_at: chrono::Utc::now().to_rfc3339(), ..Default::default() });
+    if !j.done.iter().any(|d| d == "checks") {
+        for item in &c.items {
+            if item.level == "block" {
+                j.skipped.insert(key(&item.kind, &item.name), item.message.clone());
+            }
+            if let Some(p) = item.new_port {
+                j.ports.insert(item.name.clone(), p);
+            }
+        }
+        if !j.skipped.is_empty() {
+            let skipped_keys: BTreeSet<String> = j.skipped.keys().cloned().collect();
+            for a in &m.apps {
+                if a.routed_by_site && skipped_keys.contains(&key("site", &a.subdomain)) {
+                    j.skipped.entry(key("app", &a.name)).or_insert_with(|| "the site that routes it is not installed".into());
+                }
+            }
+        }
+        j.done.push("checks".into());
+    }
+    save_journal(&j).await?;
+    let task = state.tasks.create(&format!("transfers.import:{}", req.id));
+    let task_id = task.id.clone();
+    tokio::spawn(async move {
+        task.start();
+        let result = Box::pin(run_import(&state, &m, &req.passphrase, &mut j, &task)).await;
+        match result {
+            Ok(()) => {
+                j.finished = true;
+                let _ = save_journal(&j).await;
+                let _ = tokio::fs::remove_dir_all(stage(&j.id)).await;
+                let name = bundle_name(&j.id);
+                let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(bundle_file(&name))).await;
+                let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(format!("{name}.json"))).await;
+                for (k, v) in &j.results {
+                    task.log(format!("{k}: {v}"));
+                }
+                for (k, v) in &j.skipped {
+                    task.log(format!("{k}: not installed: {v}"));
+                }
+                for n in &j.notes {
+                    task.log(format!("note: {n}"));
+                }
+                task.finish(true);
+            }
+            Err(e) => {
+                let _ = save_journal(&j).await;
+                task.log(format!("the transfer stopped: {e}"));
+                task.log("install it again to continue from here, or discard what was installed");
+                task.finish(false);
+            }
+        }
+    });
+    Ok(Json(TaskAccepted { task_id }))
+}
+
+const STEPS: [&str; 9] = ["unpack", "packages", "files", "panel", "mariadb", "postgres", "dns", "docker", "start"];
+
+async fn run_import(state: &AppState, m: &Manifest, passphrase: &str, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    for step in STEPS {
+        if j.done.iter().any(|d| d == step) {
+            task.log(format!("{step}: done earlier"));
+            continue;
+        }
+        task.log(format!("== {step}"));
+        match step {
+            "unpack" => Box::pin(step_unpack(m, passphrase, j)).await?,
+            "packages" => Box::pin(step_packages(state, m, j, task)).await?,
+            "files" => Box::pin(step_files(state, m, j, task)).await?,
+            "panel" => Box::pin(step_panel(state, m, j)).await?,
+            "mariadb" => Box::pin(step_mariadb(state, m, j, task)).await?,
+            "postgres" => Box::pin(step_postgres(m, j, task)).await?,
+            "dns" => Box::pin(step_dns(state, m, j, task)).await?,
+            "docker" => Box::pin(step_docker(m, j, task)).await?,
+            "start" => Box::pin(step_start(state, m, j, task)).await?,
+            _ => {}
+        }
+        j.done.push(step.to_string());
+        save_journal(j).await?;
+    }
+    Ok(())
+}
+
+fn skipped(j: &Journal, kind: &str, name: &str) -> bool {
+    j.skipped.contains_key(&key(kind, name))
+}
+
+fn unpack_blocking(file: &Path, passphrase: &str, dir: &Path, owned: &[PathBuf]) -> AgentResult<(BTreeMap<u32, String>, BTreeMap<u32, String>)> {
+    let f = std::fs::File::open(file)?;
+    let mut ar = archive::open(BufReader::with_capacity(256 * 1024, f), passphrase).map_err(open_error)?;
+    ar.set_preserve_permissions(true);
+    ar.set_preserve_ownerships(true);
+    ar.set_unpack_xattrs(false);
+    ar.set_overwrite(true);
+    let mut users = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    let mut index: Option<Index> = None;
+    let mut first = true;
+    for entry in ar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let name = path.to_string_lossy().into_owned();
+        if first {
+            first = false;
+            if name != sformat::MANIFEST {
+                return Err(AgentError::Invalid("not a transfer (no manifest first)".into()));
+            }
+            continue;
+        }
+        if name == sformat::INDEX {
+            let mut text = String::new();
+            entry.read_to_string(&mut text)?;
+            index = serde_json::from_str(&text).ok();
+            continue;
+        }
+        let allowed = if name.starts_with("fs/") || name == "fs" {
+            entry_allowed(&path, owned)
+                && (entry.header().entry_type().is_dir() || owned_or_below(&path, owned))
+        } else {
+            let top = name.split('/').next().unwrap_or("");
+            matches!(top, "db" | "dns" | "img") && !name.contains("..")
+        };
+        if !allowed {
+            return Err(AgentError::Invalid(format!("the transfer holds a path none of its items own: {name}")));
+        }
+        if name.starts_with("fs/") {
+            let h = entry.header();
+            if let (Ok(uid), Ok(Some(u))) = (h.uid(), h.username()) {
+                users.entry(uid as u32).or_insert_with(|| u.to_string());
+            }
+            if let (Ok(gid), Ok(Some(g))) = (h.gid(), h.groupname()) {
+                groups.entry(gid as u32).or_insert_with(|| g.to_string());
+            }
+        }
+        if !entry.unpack_in(dir)? {
+            return Err(AgentError::Invalid(format!("the transfer holds a path outside its folders: {name}")));
+        }
+    }
+    let index = index.filter(|i| i.completed).ok_or_else(|| AgentError::Invalid("the transfer is incomplete (no index at its end)".into()))?;
+    for (entry, want) in &index.entries {
+        let got = sformat::hash_file(&dir.join(entry))?;
+        if got.sha256 != want.sha256 {
+            return Err(AgentError::Invalid(format!("{entry} does not match its checksum: the transfer is damaged")));
+        }
+    }
+    Ok((users, groups))
+}
+
+fn owned_or_below(entry: &Path, owned: &[PathBuf]) -> bool {
+    let Ok(rest) = entry.strip_prefix("fs") else { return false };
+    let abs = Path::new("/").join(rest);
+    owned.iter().any(|p| abs == *p || abs.starts_with(p))
+}
+
+async fn step_unpack(m: &Manifest, passphrase: &str, j: &mut Journal) -> AgentResult<()> {
+    let dir = stage(&j.id);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    crate::snapshot::export::ensure_private_dir(&dir).await?;
+    let file = Path::new(IN_DIR).join(bundle_file(&bundle_name(&j.id)));
+    let owned = owned_paths(m);
+    let pass = passphrase.to_string();
+    let d = dir.clone();
+    let (users, groups) = tokio::task::spawn_blocking(move || unpack_blocking(&file, &pass, &d, &owned))
+        .await
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("unpack: {e}")))??;
+    j.uid_names = users;
+    j.gid_names = groups;
+    Ok(())
+}
+
+async fn step_packages(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    use crate::snapshot::import::{has_cmd, install};
+    let want_docker = m.apps.iter().any(|a| a.runtime == "docker" && !skipped(j, "app", &a.name));
+    if want_docker && !has_cmd("docker").await {
+        install(state, "docker", task).await?;
+    }
+    let want_pg = m.postgres.iter().any(|p| !skipped(j, "postgres", &p.name));
+    if want_pg && !has_cmd("psql").await {
+        install(state, "postgresql", task).await?;
+    }
+    if want_pg {
+        let _ = exec::run("systemctl", ["start", "postgresql"]).await;
+    }
+    if m.postgres.iter().any(|p| p.vector && !skipped(j, "postgres", &p.name)) {
+        let has = crate::handlers::postgres::pgvector_status().await.map(|s| s.0.available).unwrap_or(false);
+        if !has {
+            install(state, "pgvector", task).await?;
+        }
+    }
+    Ok(())
+}
+
+fn uid_of(name: &str) -> Option<u32> {
+    nix::unistd::User::from_name(name).ok().flatten().map(|u| u.uid.as_raw())
+}
+
+fn gid_of(name: &str) -> Option<u32> {
+    nix::unistd::Group::from_name(name).ok().flatten().map(|g| g.gid.as_raw())
+}
+
+fn remap(root: &Path, j: &Journal) -> Vec<String> {
+    let mut uids: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut gids: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut unknown = BTreeSet::new();
+    for (old, name) in &j.uid_names {
+        match uid_of(name) {
+            Some(n) => {
+                uids.insert(*old, n);
+            }
+            None => {
+                uids.insert(*old, 0);
+                unknown.insert(name.clone());
+            }
+        }
+    }
+    for (old, name) in &j.gid_names {
+        match gid_of(name) {
+            Some(n) => {
+                gids.insert(*old, n);
+            }
+            None => {
+                gids.insert(*old, 0);
+                unknown.insert(name.clone());
+            }
+        }
+    }
+    let root_entry = Root { path: root.to_path_buf(), children: crate::snapshot::plan::ChildFilter::All };
+    crate::snapshot::plan::walk(&root_entry, &crate::snapshot::plan::Excludes::default(), &mut |f| {
+        use crate::snapshot::plan::Found;
+        use std::os::unix::fs::MetadataExt;
+        let (p, meta) = match f {
+            Found::Dir(p, m) | Found::File(p, m) | Found::Symlink(p, m) => (p, m),
+            _ => return true,
+        };
+        let nu = uids.get(&meta.uid()).copied();
+        let ng = gids.get(&meta.gid()).copied();
+        if nu.is_some_and(|u| u != meta.uid()) || ng.is_some_and(|g| g != meta.gid()) {
+            let _ = std::os::unix::fs::lchown(p, nu, ng);
+        }
+        true
+    });
+    unknown.into_iter().collect()
+}
+
+use crate::snapshot::plan::Root;
+
+async fn place(path: &Path, j: &mut Journal) -> AgentResult<bool> {
+    let staged = stage(&j.id).join("fs").join(path.strip_prefix("/").unwrap_or(path));
+    if tokio::fs::symlink_metadata(&staged).await.is_err() {
+        return Ok(false);
+    }
+    let p = path.to_string_lossy().into_owned();
+    if j.placed.contains(&p) {
+        return Ok(true);
+    }
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.is_dir() && !non_empty_dir(path).await => {
+            tokio::fs::remove_dir(path).await?;
+        }
+        Ok(_) => return Err(AgentError::Conflict(format!("{p} is here already"))),
+        Err(_) => {}
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            crate::fs_atomic::ensure_dir(parent, 0o755).await?;
+        }
+    }
+    j.placed.push(p.clone());
+    save_journal(j).await?;
+    let (from, to) = (staged.clone(), path.to_path_buf());
+    tokio::task::spawn_blocking(move || crate::snapshot::import::move_path(&from, &to))
+        .await
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("move: {e}")))??;
+    let unknown = {
+        let jj = j.clone();
+        let to = path.to_path_buf();
+        tokio::task::spawn_blocking(move || remap(&to, &jj)).await.unwrap_or_default()
+    };
+    if !unknown.is_empty() {
+        j.notes.push(format!("{p}: owners unknown on this server, given to root: {}", unknown.join(", ")));
+    }
+    Ok(true)
+}
+
+async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    for s in &m.sites {
+        if skipped(j, "site", &s.domain) {
+            continue;
+        }
+        let mut failed = None;
+        for p in site_paths(s) {
+            if let Err(e) = place(&p, j).await {
+                failed = Some(e.to_string());
+                break;
+            }
+        }
+        if let Some(e) = failed {
+            task.log(format!("site {}: {e}", s.domain));
+            j.skipped.insert(key("site", &s.domain), e);
+        }
+    }
+    for k in &m.keypairs {
+        let users: Vec<&AppItem> = m.apps.iter().filter(|a| a.keypair.as_deref() == Some(&k.name) && !skipped(j, "app", &a.name)).collect();
+        if users.is_empty() {
+            continue;
+        }
+        let pub_here = tokio::fs::read_to_string(format!("{ROOT_SSH}/{}.pub", k.name)).await.ok();
+        if pub_here.as_deref().map(str::trim) == Some(k.public_key.trim()) {
+            task.log(format!("deploy key {}: the same key is here already", k.name));
+        } else if pub_here.is_some() || exists(format!("{ROOT_SSH}/{}", k.name)).await {
+            for a in users {
+                j.skipped.insert(key("app", &a.name), format!("a different deploy key named {} is here", k.name));
+            }
+            continue;
+        } else {
+            crate::fs_atomic::ensure_dir(Path::new(ROOT_SSH), 0o700).await?;
+            let staged_ok = {
+                let mut ok = true;
+                for p in keypair_paths(k) {
+                    let staged = stage(&j.id).join("fs").join(p.strip_prefix("/").unwrap_or(&p));
+                    ok &= tokio::fs::symlink_metadata(&staged).await.is_ok_and(|m| m.is_file());
+                }
+                ok
+            };
+            if !staged_ok && !keypair_paths(k).iter().all(|p| j.placed.contains(&p.to_string_lossy().into_owned())) {
+                for a in users {
+                    j.skipped.insert(key("app", &a.name), format!("the deploy key {} is missing from the transfer", k.name));
+                }
+                continue;
+            }
+            for (i, p) in keypair_paths(k).iter().enumerate() {
+                place(p, j).await?;
+                let mode = if i == 0 { 0o600 } else { 0o644 };
+                tokio::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).await?;
+            }
+            task.log(format!("deploy key {} added for root", k.name));
+        }
+        let cfg_path = PathBuf::from(format!("{ROOT_SSH}/config"));
+        let cfg = tokio::fs::read_to_string(&cfg_path).await.unwrap_or_default();
+        let has_block = crate::snapshot::import::host_blocks(&cfg).iter().any(|b| {
+            b.lines().next().is_some_and(|l| l.split_whitespace().skip(1).collect::<Vec<_>>() == [k.name.as_str()])
+        });
+        if !has_block && k.host_block.lines().next().is_some_and(|l| l.trim_start().to_ascii_lowercase().starts_with("host ")) {
+            let mut body = cfg.clone();
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push('\n');
+            body.push_str(k.host_block.trim_end());
+            body.push('\n');
+            crate::fs_atomic::write(&cfg_path, body.as_bytes(), 0o600).await?;
+            j.ssh_config_added.push(k.name.clone());
+            save_journal(j).await?;
+        }
+    }
+    for a in &m.apps {
+        if skipped(j, "app", &a.name) {
+            continue;
+        }
+        let mut failed = None;
+        for p in app_paths(a) {
+            if p.starts_with(VOLUMES) {
+                continue;
+            }
+            if let Err(e) = place(&p, j).await {
+                failed = Some(e.to_string());
+                break;
+            }
+        }
+        if let Some(e) = failed {
+            task.log(format!("app {}: {e}", a.name));
+            j.skipped.insert(key("app", &a.name), e);
+            continue;
+        }
+        if let Some(&new) = j.ports.get(&a.name) {
+            if new != a.port {
+                apply_port(state, m, a, new).await?;
+                task.log(format!("app {}: port {} -> {new}", a.name, a.port));
+            }
+        }
+        if a.runtime == "docker" {
+            if let Some(spec) = crate::handlers::docker_apps::read_config(&a.name).await {
+                crate::handlers::docker_apps::write_unit(&a.name, *j.ports.get(&a.name).unwrap_or(&a.port), &spec).await?;
+            }
+        }
+    }
+    save_journal(j).await?;
+    Ok(())
+}
+
+async fn apply_port(state: &AppState, m: &Manifest, a: &AppItem, new: u16) -> AgentResult<()> {
+    let unit = PathBuf::from(format!("{UNIT_DIR}/vps-app-{}.service", a.name));
+    if a.runtime == "node" {
+        let body = tokio::fs::read_to_string(&unit).await.unwrap_or_default();
+        crate::handlers::apps::write_unit_port(&unit, &body, new).await?;
+        crate::handlers::apps::rewrite_env_file_port(&state.config, &a.name, new).await?;
+    }
+    let mut vhosts = Vec::new();
+    if a.own_vhost {
+        vhosts.push(PathBuf::from(format!("{SITES_AVAILABLE}/{}", a.subdomain)));
+    }
+    if a.routed_by_site {
+        vhosts.push(PathBuf::from(format!("{SITES_AVAILABLE}/site-{}", a.subdomain)));
+    }
+    for v in vhosts {
+        if let Ok(body) = tokio::fs::read_to_string(&v).await {
+            let out = rewrite_port(&body, a.port, new);
+            if out != body {
+                crate::fs_atomic::write(&v, out.as_bytes(), 0o644).await?;
+            }
+        }
+    }
+    let _ = m;
+    Ok(())
+}
+
+fn table_columns(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let r = st.query_map([], |r| r.get::<_, String>(1))?;
+    r.collect()
+}
+
+fn to_sql(v: &Value) -> rusqlite::types::Value {
+    match v {
+        Value::Null => rusqlite::types::Value::Null,
+        Value::Bool(b) => rusqlite::types::Value::Integer(*b as i64),
+        Value::Number(n) => n
+            .as_i64()
+            .map(rusqlite::types::Value::Integer)
+            .or_else(|| n.as_f64().map(rusqlite::types::Value::Real))
+            .unwrap_or(rusqlite::types::Value::Null),
+        Value::String(s) => rusqlite::types::Value::Text(s.clone()),
+        other => rusqlite::types::Value::Text(other.to_string()),
+    }
+}
+
+fn insert_row(conn: &rusqlite::Connection, table: &str, row: &Map<String, Value>, skip: &[&str]) -> rusqlite::Result<i64> {
+    let cols = table_columns(conn, table)?;
+    let keep: Vec<(&String, &Value)> = row.iter().filter(|(k, _)| cols.contains(k) && !skip.contains(&k.as_str())).collect();
+    let names: Vec<String> = keep.iter().map(|(k, _)| format!("\"{}\"", k.replace('"', "\"\""))).collect();
+    let marks: Vec<String> = (1..=keep.len()).map(|i| format!("?{i}")).collect();
+    let values: Vec<rusqlite::types::Value> = keep.iter().map(|(_, v)| to_sql(v)).collect();
+    conn.execute(
+        &format!("INSERT INTO \"{table}\" ({}) VALUES ({})", names.join(", "), marks.join(", ")),
+        rusqlite::params_from_iter(values),
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+async fn step_panel(state: &AppState, m: &Manifest, j: &mut Journal) -> AgentResult<()> {
+    let mut folder_ids: BTreeMap<String, i64> = BTreeMap::new();
+    for f in &m.folders {
+        if !m.apps.iter().any(|a| a.folder.as_deref() == Some(f) && !skipped(j, "app", &a.name)) {
+            continue;
+        }
+        let found: Option<i64> = state.panel_db.with(|c| c.query_row("SELECT id FROM app_folders WHERE name = ?1", [f], |r| r.get(0))).ok();
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let id = state.panel_db.with(|c| {
+                    c.execute("INSERT INTO app_folders (name) VALUES (?1)", [f])?;
+                    Ok(c.last_insert_rowid())
+                })?;
+                j.folder_ids.push(id);
+                id
+            }
+        };
+        folder_ids.insert(f.clone(), id);
+    }
+    for s in &m.sites {
+        if skipped(j, "site", &s.domain) || j.sites_rows.contains(&s.domain) {
+            continue;
+        }
+        let mut row = s.row.clone();
+        if let Some(a) = m.apps.iter().find(|a| a.routed_by_site && a.subdomain.eq_ignore_ascii_case(&s.domain)) {
+            if let Some(&p) = j.ports.get(&a.name) {
+                if s.upstream_port == Some(a.port) {
+                    row.insert("upstream_port".into(), Value::from(p));
+                }
+            }
+        }
+        let ids: Vec<i64> = state.panel_db.with(|c| {
+            insert_row(c, "sites", &row, &[])?;
+            let mut ids = Vec::new();
+            for r in &s.redirect_rows {
+                ids.push(insert_row(c, "redirects", r, &["id"])?);
+            }
+            Ok(ids)
+        })?;
+        j.sites_rows.push(s.domain.clone());
+        j.redirect_ids.extend(ids);
+        save_journal(j).await?;
+    }
+    for a in &m.apps {
+        if skipped(j, "app", &a.name) || j.apps_rows.contains(&a.name) {
+            continue;
+        }
+        let mut row = a.row.clone();
+        if row.is_empty() {
+            row.insert("name".into(), Value::from(a.name.clone()));
+            row.insert("source_dir".into(), Value::from(a.source_dir.clone()));
+            row.insert("subdomain".into(), Value::from(a.subdomain.clone()));
+            row.insert("runtime".into(), Value::from(a.runtime.clone()));
+            if !a.repo_url.is_empty() {
+                row.insert("repo_url".into(), Value::from(a.repo_url.clone()));
+            }
+        }
+        row.insert("port".into(), Value::from(*j.ports.get(&a.name).unwrap_or(&a.port)));
+        row.insert("folder_id".into(), a.folder.as_ref().and_then(|f| folder_ids.get(f)).map(|id| Value::from(*id)).unwrap_or(Value::Null));
+        let comment = a.comment.clone();
+        let name = a.name.clone();
+        state.panel_db.with(|c| {
+            insert_row(c, "apps", &row, &[])?;
+            if let Some(text) = &comment {
+                c.execute("INSERT OR REPLACE INTO app_comments (name, comment) VALUES (?1, ?2)", rusqlite::params![name, text])?;
+            }
+            Ok(())
+        })?;
+        j.apps_rows.push(a.name.clone());
+        if a.comment.is_some() {
+            j.comments.push(a.name.clone());
+        }
+        save_journal(j).await?;
+    }
+    for z in &m.zones {
+        if skipped(j, "zone", &z.name) || z.row.is_empty() || j.domain_rows.contains(&z.name) {
+            continue;
+        }
+        let exists: bool = state.panel_db.with(|c| c.query_row("SELECT 1 FROM domains WHERE name = ?1", [&z.name], |_| Ok(true))).unwrap_or(false);
+        if !exists {
+            state.panel_db.with(|c| insert_row(c, "domains", &z.row, &[]).map(|_| ()))?;
+            j.domain_rows.push(z.name.clone());
+        }
+    }
+    Ok(())
+}
+
+fn account_parts(acc: &str) -> Option<(String, String)> {
+    let (u, h) = acc.rsplit_once('@')?;
+    Some((u.to_string(), h.to_string()))
+}
+
+async fn step_mariadb(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    let dir = stage(&j.id).join("db/mariadb");
+    let todo: Vec<&MariaItem> = m.mariadb.iter().filter(|d| !skipped(j, "mariadb", &d.name)).collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let mut conn = state.mariadb.pool().get_conn().await?;
+    let here: Vec<(String, String)> = conn.query("SELECT User, Host FROM mysql.user").await?;
+    drop(conn);
+    for d in &todo {
+        if j.maria_dbs.contains(&d.name) {
+            continue;
+        }
+        j.maria_dbs.push(d.name.clone());
+        save_journal(j).await?;
+        task.log(format!("loading MariaDB database {}", d.name));
+        crate::snapshot::import::mariadb_file(&dir.join(format!("{}.sql.zst", d.name)), None).await?;
+        j.results.insert(key("mariadb", &d.name), "installed".into());
+    }
+    let users = dir.join("users.sql");
+    if users.exists() {
+        for d in &todo {
+            for acc in &d.accounts {
+                if let Some((u, h)) = account_parts(acc) {
+                    if !here.iter().any(|(uu, hh)| *uu == u && hh.eq_ignore_ascii_case(&h)) && !j.maria_accounts.contains(acc) {
+                        j.maria_accounts.push(acc.clone());
+                    }
+                }
+            }
+        }
+        save_journal(j).await?;
+        let sql = tokio::fs::read_to_string(&users).await?;
+        let kept: Vec<&str> = sql
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                if t.starts_with("--") || t.is_empty() {
+                    return true;
+                }
+                todo.iter().flat_map(|d| d.accounts.iter()).any(|acc| {
+                    account_parts(acc).is_some_and(|(u, h)| {
+                        let quoted = crate::handlers::databases::quote_account(&u, &h);
+                        t.contains(&quoted) || t.contains(&format!("`{u}`@`{h}`")) || t.contains(&format!("'{u}'@'{h}'"))
+                    })
+                })
+            })
+            .collect();
+        exec::run_with_input("mariadb", ["--local-infile=0"], &(kept.join("\n") + "\n")).await?;
+        task.log(format!("MariaDB accounts: {} added", j.maria_accounts.len()));
+    }
+    Ok(())
+}
+
+async fn step_postgres(m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    let dir = stage(&j.id).join("db/postgres");
+    let todo: Vec<&PgItem> = m.postgres.iter().filter(|p| !skipped(j, "postgres", &p.name)).collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let _ = exec::run("systemctl", ["start", "postgresql"]).await;
+    let roles_file = dir.join("roles.sql");
+    if roles_file.exists() {
+        let wanted: BTreeSet<String> = todo.iter().flat_map(|p| p.roles.iter().cloned()).collect();
+        let mut new_roles = Vec::new();
+        for r in &wanted {
+            if !pg_has(&format!("SELECT 1 FROM pg_roles WHERE rolname = '{r}'")).await {
+                new_roles.push(r.clone());
+            }
+        }
+        for r in &new_roles {
+            if !j.pg_roles.contains(r) {
+                j.pg_roles.push(r.clone());
+            }
+        }
+        save_journal(j).await?;
+        let sql = tokio::fs::read_to_string(&roles_file).await?;
+        let keep: BTreeSet<String> = j.pg_roles.iter().cloned().collect();
+        let mut out = String::new();
+        for line in sql.lines() {
+            match crate::snapshot::dumps::role_of(line) {
+                Some(role) if keep.contains(&role) => {}
+                Some(_) => continue,
+                None => {
+                    let t = line.trim_start();
+                    if !(t.starts_with("SET ") || t.starts_with("--") || t.is_empty()) {
+                        continue;
+                    }
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        exec::run_with_input("runuser", ["-u", "postgres", "--", "psql", "-X", "-q"], &out).await?;
+        task.log(format!("PostgreSQL roles: {} added", new_roles.len()));
+    }
+    for p in &todo {
+        if j.pg_dbs.contains(&p.name) {
+            if pg_has(&format!("SELECT 1 FROM pg_database WHERE datname = '{}'", p.name)).await {
+                continue;
+            }
+        } else {
+            j.pg_dbs.push(p.name.clone());
+            save_journal(j).await?;
+        }
+        task.log(format!("restoring PostgreSQL database {}", p.name));
+        let f = dir.join(format!("{}.dump", p.name)).to_string_lossy().into_owned();
+        exec::run(
+            "bash",
+            ["-c", r#"runuser -u postgres -- pg_restore --create --exit-on-error -d postgres < "$1""#, "restore", f.as_str()],
+        )
+        .await?;
+        j.results.insert(key("postgres", &p.name), "installed".into());
+    }
+    Ok(())
+}
+
+async fn insert_zone(conn: &mut mysql_async::Conn, z: &crate::snapshot::import::SavedZone) -> AgentResult<i64> {
+    let mut tx = conn.start_transaction(mysql_async::TxOpts::default()).await?;
+    let here: Option<i64> = tx.exec_first("SELECT id FROM domains WHERE name = ?", (&z.name,)).await?;
+    if here.is_some() {
+        return Err(AgentError::Conflict(format!("the DNS zone {} is here already", z.name)));
+    }
+    tx.exec_drop("INSERT INTO domains (name, type) VALUES (?, ?)", (&z.name, &z.kind)).await?;
+    let id = tx.last_insert_id().unwrap_or(0) as i64;
+    for r in z.records.iter().cloned() {
+        tx.exec_drop(
+            "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled, auth) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (id, r.name, r.kind, r.content, r.ttl, r.prio, r.disabled.unwrap_or(0), r.auth.unwrap_or(1)),
+        )
+        .await?;
+    }
+    for (kind, content) in z.meta.iter().cloned() {
+        tx.exec_drop("INSERT INTO domainmetadata (domain_id, kind, content) VALUES (?, ?, ?)", (id, kind, content)).await?;
+    }
+    for k in z.keys.iter().cloned() {
+        tx.exec_drop(
+            "INSERT INTO cryptokeys (domain_id, flags, active, published, content) VALUES (?, ?, ?, ?, ?)",
+            (id, k.flags, k.active, k.published.unwrap_or(1), k.content),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn step_dns(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    let todo: Vec<&ZoneItem> = m.zones.iter().filter(|z| !skipped(j, "zone", &z.name)).collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let mut conn = crate::handlers::dns::pdns_conn(state).await?;
+    let mut new_ids = Vec::new();
+    for z in &todo {
+        if j.zones.contains(&z.name) {
+            continue;
+        }
+        let path = stage(&j.id).join(format!("dns/{}.json", z.name));
+        let saved: crate::snapshot::import::SavedZone = serde_json::from_slice(&tokio::fs::read(&path).await?)
+            .map_err(|e| AgentError::Invalid(format!("zone {}: {e}", z.name)))?;
+        if saved.name != z.name {
+            return Err(AgentError::Invalid(format!("zone file for {} names {}", z.name, saved.name)));
+        }
+        let id = insert_zone(&mut conn, &saved).await?;
+        j.zone_ids.push(id);
+        j.zones.push(z.name.clone());
+        new_ids.push(id);
+        save_journal(j).await?;
+        task.log(format!("DNS zone {}: {} record(s)", z.name, saved.records.len()));
+        j.results.insert(key("zone", &z.name), "installed".into());
+    }
+    drop(conn);
+    let own = crate::handlers::dns::own_addrs(state).await;
+    let pool = state.mariadb.pool();
+    let old_v4: Vec<String> = m.source.ipv4.iter().cloned().collect();
+    match &own.v4 {
+        Some(v4) if !new_ids.is_empty() && !old_v4.is_empty() => {
+            let n = crate::snapshot::merge::move_zones_ipv4(pool, &new_ids, &old_v4, v4, chrono::Utc::now()).await?;
+            task.log(format!("DNS: {n} record(s) now point at {v4}"));
+        }
+        None if !new_ids.is_empty() => j.notes.push("this server's IPv4 address is unknown: the moved zones still name the old server's".into()),
+        _ => {}
+    }
+    if let (Some(old6), false) = (&m.source.ipv6, new_ids.is_empty()) {
+        let mut own2 = own.clone();
+        if !own2.own_v6.contains(old6) {
+            own2.own_v6.push(old6.clone());
+        }
+        own2.own_v4.extend(old_v4.iter().cloned());
+        let mut conn = crate::handlers::dns::pdns_conn(state).await?;
+        let mut on = Vec::new();
+        for (id, zone) in j.zone_ids.iter().zip(&j.zones) {
+            if let Ok((true, _)) = crate::handlers::dns::zone_ipv6_on(&mut conn, *id as u32, zone, &own2.own_v6).await {
+                on.push(zone.clone());
+            }
+        }
+        drop(conn);
+        if own.v6.is_some() {
+            let n = crate::handlers::dns::move_zones_ipv6(state, &on, &own2, || Ok(()), || {}).await?;
+            task.log(format!("DNS: IPv6 moved in {n} zone(s)"));
+        } else if !on.is_empty() {
+            for zone in &on {
+                crate::handlers::dns::set_zone_ipv6(state, zone, false, &own2).await?;
+            }
+            j.notes.push(format!("this server has no IPv6 address: IPv6 was switched off in {}", on.join(", ")));
+        }
+    }
+    for z in &j.zones {
+        let _ = exec::run("pdnsutil", ["rectify-zone", z.as_str()]).await;
+    }
+    let _ = exec::run("pdns_control", ["rediscover"]).await;
+    let _ = exec::run("pdns_control", ["purge"]).await;
+    Ok(())
+}
+
+async fn step_docker(m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    for a in m.apps.iter().filter(|a| a.runtime == "docker") {
+        if skipped(j, "app", &a.name) {
+            continue;
+        }
+        let img = stage(&j.id).join(format!("img/{}.tar.zst", a.name));
+        if a.docker_image && img.exists() && !j.images.contains(&a.name) {
+            task.log(format!("loading Docker image for {}", a.name));
+            let p = img.to_string_lossy().into_owned();
+            exec::run("bash", ["-c", r#"set -o pipefail; zstd -dc "$1" | docker load"#, "load", p.as_str()]).await?;
+            j.images.push(a.name.clone());
+            save_journal(j).await?;
+        }
+        for v in &a.docker_volumes {
+            let staged = stage(&j.id).join(format!("fs{VOLUMES}/{v}/_data"));
+            if !staged.exists() || j.volumes.contains(v) {
+                continue;
+            }
+            let inspect = exec::run("docker", ["volume", "inspect", v.as_str()]).await;
+            if inspect.is_ok() {
+                j.skipped.insert(key("app", &a.name), format!("the Docker volume {v} is here already"));
+                break;
+            }
+            exec::run("docker", ["volume", "create", "--label", &format!("vps-panel.app={}", a.name), v.as_str()]).await?;
+            j.volumes.push(v.clone());
+            save_journal(j).await?;
+            let mount = exec::run("docker", ["volume", "inspect", "-f", "{{.Mountpoint}}", v.as_str()]).await?.stdout.trim().to_string();
+            let (from, to) = (staged.clone(), PathBuf::from(mount));
+            tokio::task::spawn_blocking(move || crate::snapshot::import::move_children(&from, &to, true))
+                .await
+                .map_err(|e| AgentError::Other(anyhow::anyhow!("volume: {e}")))??;
+            task.log(format!("Docker volume {v} filled"));
+        }
+    }
+    Ok(())
+}
+
+async fn step_start(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    let _ = exec::run("systemctl", ["daemon-reload"]).await;
+    match crate::handlers::nginx::test_config().await {
+        Ok(()) => {
+            let _ = exec::run("systemctl", ["reload", "nginx"]).await;
+        }
+        Err(e) => {
+            j.notes.push(format!("nginx refused its configuration ({e}); sites and apps are installed but not served until that is fixed"));
+        }
+    }
+    for s in &m.sites {
+        if !skipped(j, "site", &s.domain) {
+            j.results.entry(key("site", &s.domain)).or_insert_with(|| "installed".into());
+        }
+    }
+    for a in &m.apps {
+        if skipped(j, "app", &a.name) {
+            continue;
+        }
+        let unit = format!("vps-app-{}.service", a.name);
+        if !j.units.contains(&unit) {
+            j.units.push(unit.clone());
+            save_journal(j).await?;
+        }
+        let port = *j.ports.get(&a.name).unwrap_or(&a.port);
+        let moved = if port != a.port { format!(" on port {port} (was {})", a.port) } else { String::new() };
+        let _ = crate::handlers::apps::app_systemctl(&["enable"], &unit).await;
+        if let Err(e) = crate::handlers::apps::app_systemctl(&["restart"], &unit).await {
+            j.results.insert(key("app", &a.name), format!("installed{moved}, but it did not start: {e}"));
+            continue;
+        }
+        let readiness = crate::handlers::apps::Readiness::Listening;
+        match crate::handlers::apps::verify_unit_up(&unit, port, Duration::from_secs(45), readiness).await {
+            Ok(()) => {
+                j.results.insert(key("app", &a.name), format!("installed and running{moved}"));
+            }
+            Err(e) => {
+                crate::handlers::apps::log_journal_tail(&unit, 40, task).await;
+                j.results.insert(key("app", &a.name), format!("installed{moved}, but it does not answer yet: {e}"));
+            }
+        }
+        save_journal(j).await?;
+    }
+    let _ = state;
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    pub id: String,
+    pub arrived: bool,
+    pub journal: Option<Journal>,
+}
+
+pub async fn status(AxPath(id): AxPath<String>) -> AgentResult<Json<Status>> {
+    if !is_valid_id(&id) {
+        return Err(AgentError::Invalid("not a transfer id".into()));
+    }
+    let arrived = Path::new(IN_DIR).join(bundle_file(&bundle_name(&id))).is_file();
+    Ok(Json(Status { id: id.clone(), arrived, journal: load_journal(&id).await }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscardBody {
+    pub id: String,
+}
+
+pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardBody>) -> AgentResult<Json<OkResponse>> {
+    if !is_valid_id(&req.id) {
+        return Err(AgentError::Invalid("not a transfer id".into()));
+    }
+    if state.tasks.any_live_with_prefix(&format!("transfers.import:{}", req.id)) {
+        return Err(AgentError::Conflict("the transfer is being installed; wait for it to stop".into()));
+    }
+    let Some(mut j) = load_journal(&req.id).await else {
+        let name = bundle_name(&req.id);
+        let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(bundle_file(&name))).await;
+        let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(format!("{name}.json"))).await;
+        return Ok(Json(OkResponse::default()));
+    };
+    if j.finished {
+        return Err(AgentError::Conflict("this transfer finished; remove its items one by one instead".into()));
+    }
+    j.discarding = true;
+    save_journal(&j).await?;
+    let errors = Box::pin(undo(&state, &mut j)).await;
+    if !errors.is_empty() {
+        save_journal(&j).await?;
+        return Err(AgentError::Conflict(format!("some of it could not be removed: {}", errors.join("; "))));
+    }
+    j.discarded = true;
+    save_journal(&j).await?;
+    let _ = tokio::fs::remove_dir_all(stage(&j.id)).await;
+    let name = bundle_name(&j.id);
+    let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(bundle_file(&name))).await;
+    let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(format!("{name}.json"))).await;
+    Ok(Json(OkResponse::default()))
+}
+
+async fn undo(state: &AppState, j: &mut Journal) -> Vec<String> {
+    let mut errors = Vec::new();
+    for unit in j.units.clone() {
+        let _ = exec::run("systemctl", ["disable", "--now", unit.as_str()]).await;
+    }
+    for name in j.images.clone() {
+        let _ = exec::run("docker", ["rm", "-f", &format!("vps-app-{name}")]).await;
+        let _ = exec::run("docker", ["image", "rm", &format!("vps-app-{name}:current")]).await;
+    }
+    for v in j.volumes.clone() {
+        match exec::run("docker", ["volume", "rm", v.as_str()]).await {
+            Ok(_) => j.volumes.retain(|x| x != &v),
+            Err(e) => errors.push(format!("volume {v}: {e}")),
+        }
+    }
+    if !j.zone_ids.is_empty() {
+        match crate::handlers::dns::pdns_conn(state).await {
+            Ok(mut conn) => {
+                for id in j.zone_ids.clone() {
+                    let mut ok = true;
+                    for t in ["records", "domainmetadata", "cryptokeys", "comments"] {
+                        if conn.exec_drop(format!("DELETE FROM {t} WHERE domain_id = ?"), (id,)).await.is_err() {
+                            ok = false;
+                        }
+                    }
+                    if ok && conn.exec_drop("DELETE FROM domains WHERE id = ?", (id,)).await.is_ok() {
+                        j.zone_ids.retain(|x| *x != id);
+                    } else {
+                        errors.push(format!("DNS zone id {id}"));
+                    }
+                }
+                let _ = exec::run("pdns_control", ["purge"]).await;
+            }
+            Err(e) => errors.push(format!("DNS: {e}")),
+        }
+    }
+    for db in j.pg_dbs.clone() {
+        let sql = format!("DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE)");
+        match crate::handlers::postgres::psql_exec(&sql).await {
+            Ok(()) => j.pg_dbs.retain(|x| x != &db),
+            Err(e) => errors.push(format!("PostgreSQL {db}: {e}")),
+        }
+    }
+    for r in j.pg_roles.clone() {
+        if crate::handlers::postgres::psql_exec(&format!("DROP ROLE IF EXISTS \"{r}\"")).await.is_ok() {
+            j.pg_roles.retain(|x| x != &r);
+        } else {
+            errors.push(format!("PostgreSQL role {r}"));
+        }
+    }
+    if let Ok(mut conn) = state.mariadb.pool().get_conn().await {
+        for db in j.maria_dbs.clone() {
+            match conn.query_drop(format!("DROP DATABASE IF EXISTS `{}`", db.replace('`', "``"))).await {
+                Ok(()) => j.maria_dbs.retain(|x| x != &db),
+                Err(e) => errors.push(format!("MariaDB {db}: {e}")),
+            }
+        }
+        for acc in j.maria_accounts.clone() {
+            if let Some((u, h)) = account_parts(&acc) {
+                let q = crate::handlers::databases::quote_account(&u, &h);
+                if conn.query_drop(format!("DROP USER IF EXISTS {q}")).await.is_ok() {
+                    j.maria_accounts.retain(|x| x != &acc);
+                } else {
+                    errors.push(format!("MariaDB account {acc}"));
+                }
+            }
+        }
+    } else if !j.maria_dbs.is_empty() || !j.maria_accounts.is_empty() {
+        errors.push("MariaDB is not reachable".into());
+    }
+    let apps = j.apps_rows.clone();
+    let sites = j.sites_rows.clone();
+    let redirects = j.redirect_ids.clone();
+    let comments = j.comments.clone();
+    let folders = j.folder_ids.clone();
+    let domains = j.domain_rows.clone();
+    let res = state.panel_db.with(|c| {
+        for a in &apps {
+            c.execute("DELETE FROM apps WHERE name = ?1", [a])?;
+        }
+        for n in &comments {
+            c.execute("DELETE FROM app_comments WHERE name = ?1", [n])?;
+        }
+        for s in &sites {
+            c.execute("DELETE FROM sites WHERE domain = ?1", [s])?;
+        }
+        for id in &redirects {
+            c.execute("DELETE FROM redirects WHERE id = ?1", [id])?;
+        }
+        for d in &domains {
+            c.execute("DELETE FROM domains WHERE name = ?1", [d])?;
+        }
+        for id in &folders {
+            c.execute("DELETE FROM app_folders WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM apps WHERE folder_id = ?1)", [id])?;
+        }
+        Ok(())
+    });
+    match res {
+        Ok(()) => {
+            j.apps_rows.clear();
+            j.sites_rows.clear();
+            j.redirect_ids.clear();
+            j.comments.clear();
+            j.folder_ids.clear();
+            j.domain_rows.clear();
+        }
+        Err(e) => errors.push(format!("panel records: {e}")),
+    }
+    for p in j.placed.clone().into_iter().rev() {
+        let path = PathBuf::from(&p);
+        let r = match tokio::fs::symlink_metadata(&path).await {
+            Ok(m) if m.is_dir() => tokio::fs::remove_dir_all(&path).await,
+            Ok(_) => tokio::fs::remove_file(&path).await,
+            Err(_) => Ok(()),
+        };
+        match r {
+            Ok(()) => j.placed.retain(|x| x != &p),
+            Err(e) => errors.push(format!("{p}: {e}")),
+        }
+    }
+    if !j.ssh_config_added.is_empty() {
+        let cfg_path = PathBuf::from(format!("{ROOT_SSH}/config"));
+        if let Ok(cfg) = tokio::fs::read_to_string(&cfg_path).await {
+            let mut out = cfg.clone();
+            for k in &j.ssh_config_added {
+                for b in crate::snapshot::import::host_blocks(&cfg) {
+                    if b.lines().next().is_some_and(|l| l.split_whitespace().skip(1).collect::<Vec<_>>() == [k.as_str()]) {
+                        out = out.replace(&b, "");
+                    }
+                }
+            }
+            if out != cfg {
+                let _ = crate::fs_atomic::write(&cfg_path, out.as_bytes(), 0o600).await;
+            }
+        }
+        j.ssh_config_added.clear();
+    }
+    let _ = exec::run("systemctl", ["daemon-reload"]).await;
+    if crate::handlers::nginx::test_config().await.is_ok() {
+        let _ = exec::run("systemctl", ["reload", "nginx"]).await;
+    }
+    errors
+}
