@@ -286,6 +286,8 @@ Pulls the first integer (up to 5 digits) out of the display string. Handles `"22
 
 ## `src/app/(panel)/layout.tsx`
 
+Passes `incoming` (transfer requests waiting for an answer, `pendingIncomingCount`) to the sidebar ([panel-transfer.md](panel-transfer.md)).
+
 The `(panel)` layout: session check, setup redirect, sidebar, top bar.
 
 - `mcpOn`: the sidebar's MCP item shows whether AI agents can connect (a token is set, `getMcpTokenInfo() !== null`). The MCP actions revalidate, so the badge follows a change at once.
@@ -447,6 +449,8 @@ The name the other servers see. It saves by itself a moment after typing stops, 
 
 ## `src/app/(panel)/networks/networks.module.css`
 
+`.rowActions` lays out "Transfer to…" and Remove in a member row ([panel-transfer.md](panel-transfer.md)).
+
 - `.serverCard`: this server's address + fingerprint beside the name field, one under the other when the card is too narrow for both. The switch is by the card's width, not the window's, because the sidebar takes its share.
 - `.setup`: Create / Join, two buttons above the networks, the open one's form in a panel under them.
 - `.setupGhost`: padding `8px 14px`, the same height as the primary button next to it.
@@ -454,6 +458,8 @@ The name the other servers see. It saves by itself a moment after typing stops, 
 - `.latency`: the latency cell: the round trip, and the server's location under it.
 
 ## `src/app/(panel)/networks/page.tsx`
+
+Server transfer: the Incoming and Outgoing transfer lists and a "Transfer to…" link on each other member's row (`.rowActions`); see [panel-transfer.md](panel-transfer.md).
 
 ### `memberRow`
 

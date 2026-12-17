@@ -22,6 +22,8 @@ When you change a file, update its section in the same change. A new file gets a
 - [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 42 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
 - [panel-lib-2.md](panel-lib-2.md): 36 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
 - [server-reset.md](server-reset.md): 6 files, the server reset feature (agent handler, uninstall and backup helpers, panel lib, action and section)
+- [server-transfer.md](server-transfer.md): 4 files, the server transfer engine in the agent (`agent/src/transfer/`)
+- [panel-transfer.md](panel-transfer.md): 13 files, the server transfer screens, peer routes, background driver and MCP tools
 - [panel-server-actions.md](panel-server-actions.md): 32 files, from `src/server-actions/apps.ts` to `src/server-actions/users.ts`
 
 ## Source file to doc
@@ -90,6 +92,10 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/snapshot/mod.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `agent/src/snapshot/plan.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `agent/src/snapshot/pull.rs` | [agent-snapshots.md](agent-snapshots.md) |
+| `agent/src/transfer/cutover.rs` | [server-transfer.md](server-transfer.md) |
+| `agent/src/transfer/mod.rs` | [server-transfer.md](server-transfer.md) |
+| `agent/src/transfer/source.rs` | [server-transfer.md](server-transfer.md) |
+| `agent/src/transfer/target.rs` | [server-transfer.md](server-transfer.md) |
 | `agent/src/validate.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `next.config.ts` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(auth)/login/LoginForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
@@ -197,8 +203,13 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/networks/JoinNetworkForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/networks/NetworkSetup.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/networks/NodeNameForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/networks/CutoverPanel.tsx` | [panel-transfer.md](panel-transfer.md) |
+| `src/app/(panel)/networks/TransferList.tsx` | [panel-transfer.md](panel-transfer.md) |
 | `src/app/(panel)/networks/networks.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/networks/page.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/networks/transfer/TransferWizard.tsx` | [panel-transfer.md](panel-transfer.md) |
+| `src/app/(panel)/networks/transfer/page.tsx` | [panel-transfer.md](panel-transfer.md) |
+| `src/app/(panel)/networks/transfers.module.css` | [panel-transfer.md](panel-transfer.md) |
 | `src/app/(panel)/notifications/EmailFromForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/notifications/NotificationForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/notifications/TestButton.tsx` | [panel-pages-2.md](panel-pages-2.md) |
@@ -230,10 +241,9 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/settings/PrivacyRetentionForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PrivacySection.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/PrivacyStatus.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/ServerResetSection.tsx` | [server-reset.md](server-reset.md) |
 | `src/app/(panel)/settings/SettingsTabs.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/SshServerForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
-| `src/app/(panel)/settings/ServerResetSection.tsx` | [server-reset.md](server-reset.md) |
-| `src/app/(panel)/settings/serverReset.module.css` | [server-reset.md](server-reset.md) |
 | `src/app/(panel)/settings/SwapForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/TabTitleForm.module.css` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/TabTitleForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
@@ -247,6 +257,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/settings/mailIpParts.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/page.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/settings/privacy.module.css` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/settings/serverReset.module.css` | [server-reset.md](server-reset.md) |
 | `src/app/(panel)/ssh-keys/AddPublicKeyForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/ssh-keys/GenerateKeypairForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/ssh-keys/KeyActionsMenu.tsx` | [panel-pages-2.md](panel-pages-2.md) |
@@ -281,11 +292,13 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/api/peer/join/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/api/peer/leave/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/api/peer/roster/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
+| `src/app/api/peer/transfer/[action]/route.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/app/api/server-snapshots/[name]/download/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/api/snapshot-pull/[id]/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/api/tasks/[id]/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/api/tasks/[id]/stream/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/api/terminal/exec/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
+| `src/app/api/transfer-pull/[id]/route.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/app/globals.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/icon/[stops]/route.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/layout.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
@@ -356,6 +369,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/mcp/tools/services.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/sites.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/ssh.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
+| `src/lib/mcp/tools/transfers.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/mcp/types.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcpToken.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/networks/dns.ts` | [panel-lib-2.md](panel-lib-2.md) |
@@ -370,12 +384,12 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/notificationEvents.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/nsPair.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/panelAccess.ts` | [panel-lib-2.md](panel-lib-2.md) |
+| `src/lib/panelAutoUpdate.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/passwordGen.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/privacy.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/quickInstallRecipes.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/rateLimit.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/redirects.ts` | [panel-lib-2.md](panel-lib-2.md) |
-| `src/lib/panelAutoUpdate.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/serverAddress.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/serverReset.ts` | [server-reset.md](server-reset.md) |
 | `src/lib/serverSnapshots/links.ts` | [panel-lib-2.md](panel-lib-2.md) |
@@ -389,6 +403,10 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/terminalHistory.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/theme.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/totp.ts` | [panel-lib-2.md](panel-lib-2.md) |
+| `src/lib/transfers/cutover.ts` | [panel-transfer.md](panel-transfer.md) |
+| `src/lib/transfers/flow.ts` | [panel-transfer.md](panel-transfer.md) |
+| `src/lib/transfers/store.ts` | [panel-transfer.md](panel-transfer.md) |
+| `src/lib/transfers/types.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/uploadLimit.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/useFormActionState.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/proxy.ts` | [panel-lib-2.md](panel-lib-2.md) |
@@ -426,6 +444,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/server-actions/tailscale.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/terminal.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/theme.ts` | [panel-server-actions.md](panel-server-actions.md) |
+| `src/server-actions/transfers.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/server-actions/update.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/users.ts` | [panel-server-actions.md](panel-server-actions.md) |
 

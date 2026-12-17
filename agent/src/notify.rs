@@ -64,6 +64,7 @@ pub const EVENTS: &[&str] = &[
     "memory.oom",
     "network.peer_down",
     "network.peer_up",
+    "network.transfer_request",
 ];
 
 pub fn event_for_task(kind: &str) -> &'static str {
@@ -1553,7 +1554,7 @@ async fn check_oom(db: &PanelDb) {
     let _ = db.with(|c| c.execute("DELETE FROM notify_state WHERE key = ?1", [OOM_PENDING]));
 }
 
-const PANEL_EVENTS: &[&str] = &["network.peer_down", "network.peer_up"];
+const PANEL_EVENTS: &[&str] = &["network.peer_down", "network.peer_up", "network.transfer_request"];
 
 #[derive(Deserialize)]
 pub struct SendReq {

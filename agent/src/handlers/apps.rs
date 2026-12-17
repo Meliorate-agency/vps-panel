@@ -2363,7 +2363,7 @@ async fn remove_app_vhost(name: &str, subdomain: &str) {
     }
 }
 
-async fn write_unit_port(unit_path: &std::path::Path, body: &str, port: u16) -> AgentResult<()> {
+pub(crate) async fn write_unit_port(unit_path: &std::path::Path, body: &str, port: u16) -> AgentResult<()> {
     let mut lines: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in body.lines() {
@@ -2386,7 +2386,7 @@ async fn write_unit_port(unit_path: &std::path::Path, body: &str, port: u16) -> 
     fs_atomic::write(unit_path, out.as_bytes(), 0o644).await
 }
 
-async fn rewrite_env_file_port(
+pub(crate) async fn rewrite_env_file_port(
     cfg: &crate::config::Config,
     name: &str,
     port: u16,
@@ -2779,7 +2779,7 @@ pub(crate) async fn port_held_by_other(port: u16, own_unit: &str) -> bool {
     !(unit_port(&body) == Some(port) && unit_prop(own_unit, "ActiveState").await == "active")
 }
 
-fn unit_port(unit_body: &str) -> Option<u16> {
+pub(crate) fn unit_port(unit_body: &str) -> Option<u16> {
     const PUBLISH: &str = "-p 127.0.0.1:";
     for line in unit_body.lines().map(str::trim) {
         if let Some(p) = line.strip_prefix("Environment=PORT=") {

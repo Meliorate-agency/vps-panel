@@ -16,6 +16,7 @@ import { TOOLS as SSH } from "./tools/ssh";
 import { TOOLS as TASKS } from "./tools/tasks";
 import { TOOLS as PRIVACY } from "./tools/privacy";
 import { TOOLS as IPV6 } from "./tools/ipv6";
+import { TOOLS as TRANSFERS } from "./tools/transfers";
 
 const READ_ONLY_TOOLS = new Set([
   "sysinfo",
@@ -34,6 +35,9 @@ const READ_ONLY_TOOLS = new Set([
   "sites.status",
   "sites.get_nginx_custom",
   "networks.status",
+  "transfers.list_incoming",
+  "transfers.inventory",
+  "transfers.list",
   "ssl.list",
   "mail.list_domains",
   "mail.list_mailboxes",
@@ -108,6 +112,7 @@ const ALL: Tool[] = [
   ...DOMAINS,
   ...SITES,
   ...NETWORKS,
+  ...TRANSFERS,
   ...SSL,
   ...MAIL,
   ...DATABASES,

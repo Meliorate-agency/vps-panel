@@ -379,7 +379,7 @@ server {{
     )
 }
 
-async fn ensure_dkim_key(domain: &str) -> AgentResult<String> {
+pub(crate) async fn ensure_dkim_key(domain: &str) -> AgentResult<String> {
     fs_atomic::ensure_dir(std::path::Path::new(DKIM_DIR), 0o750).await?;
     let priv_path = PathBuf::from(format!("{DKIM_DIR}/{domain}.{DKIM_SELECTOR}.key"));
     if !priv_path.exists() {

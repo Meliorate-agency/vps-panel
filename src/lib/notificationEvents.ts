@@ -27,4 +27,5 @@ export const NOTIFICATION_EVENTS = [
   { id: "memory.oom", label: "Memory: the server ran out of memory and processes were killed (at most hourly)" },
   { id: "network.peer_down", label: "My Networks: a server stopped answering for 1 minute" },
   { id: "network.peer_up", label: "My Networks: a server answers again" },
+  { id: "network.transfer_request", label: "My Networks: a server asks to transfer items here (needs your accept)" },
 ] as const;

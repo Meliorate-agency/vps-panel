@@ -95,7 +95,7 @@ pub(crate) fn is_reserved_db(s: &str) -> bool {
     RESERVED_DBS.iter().any(|r| r.eq_ignore_ascii_case(s))
 }
 
-async fn psql_exec(sql: &str) -> AgentResult<()> {
+pub(crate) async fn psql_exec(sql: &str) -> AgentResult<()> {
     exec::run_with_input(
         "sudo",
         ["-u", "postgres", "psql", "-X", "-v", "ON_ERROR_STOP=1"],
@@ -105,7 +105,7 @@ async fn psql_exec(sql: &str) -> AgentResult<()> {
     Ok(())
 }
 
-async fn psql_query(sql: &str) -> AgentResult<String> {
+pub(crate) async fn psql_query(sql: &str) -> AgentResult<String> {
     let out = exec::run_with_input(
         "sudo",
         [
@@ -137,7 +137,7 @@ async fn psql_exec_on_db(db: &str, sql: &str) -> AgentResult<()> {
     Ok(())
 }
 
-async fn psql_query_on_db(db: &str, sql: &str) -> AgentResult<String> {
+pub(crate) async fn psql_query_on_db(db: &str, sql: &str) -> AgentResult<String> {
     let out = exec::run_with_input(
         "sudo",
         [

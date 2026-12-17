@@ -154,6 +154,20 @@
   stroke-linejoin: round;
 }
 
+.countBadge {
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+}
+
 .statusOn circle {
   fill: var(--ok);
 }

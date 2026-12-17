@@ -25,7 +25,31 @@ struct PullState {
     etag: String,
 }
 
+pub struct Dest {
+    pub link_prefix: &'static str,
+    pub dir: &'static str,
+    pub what: &'static str,
+    pub kind: &'static str,
+    pub valid_name: fn(&str) -> bool,
+    pub file_name: fn(&str) -> String,
+    pub done_note: &'static str,
+}
+
+pub const SNAPSHOTS: Dest = Dest {
+    link_prefix: "/api/snapshot-pull/",
+    dir: format::INCOMING_DIR,
+    what: "snapshot",
+    kind: format::KIND,
+    valid_name: format::is_valid_stem,
+    file_name: format::file_name,
+    done_note: "import it from the list on Backups",
+};
+
 pub fn link_id(url: &str) -> Result<String, String> {
+    link_id_for(url, &SNAPSHOTS)
+}
+
+pub fn link_id_for(url: &str, dest: &Dest) -> Result<String, String> {
     let u = url::Url::parse(url).map_err(|_| "that is not a link".to_string())?;
     if !matches!(u.scheme(), "https" | "http") {
         return Err("the link must start with https:// (or http://)".into());
@@ -38,13 +62,13 @@ pub fn link_id(url: &str) -> Result<String, String> {
     }
     let id = u
         .path()
-        .strip_prefix("/api/snapshot-pull/")
+        .strip_prefix(dest.link_prefix)
         .filter(|id| id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-        .ok_or_else(|| "that is not a snapshot link (.../api/snapshot-pull/<id>)".to_string())?;
+        .ok_or_else(|| format!("that is not a {} link (...{}<id>)", dest.what, dest.link_prefix))?;
     Ok(id.to_string())
 }
 
-fn valid_secret(s: &str) -> bool {
+pub(crate) fn valid_secret(s: &str) -> bool {
     s.len() == 43 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -60,7 +84,7 @@ pub async fn start(state: AppState, req: PullReq) -> AgentResult<String> {
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
-        match run(&req, &id, &task).await {
+        match run(&req, &id, &SNAPSHOTS, &task).await {
             Ok(()) => task.finish(true),
             Err(e) => {
                 task.log(format!("the snapshot was not pulled: {e}"));
@@ -71,12 +95,12 @@ pub async fn start(state: AppState, req: PullReq) -> AgentResult<String> {
     Ok(task_id)
 }
 
-fn state_path(id: &str) -> PathBuf {
-    Path::new(format::INCOMING_DIR).join(format!("{id}.pull.json"))
+fn state_path(dest: &Dest, id: &str) -> PathBuf {
+    Path::new(dest.dir).join(format!("{id}.pull.json"))
 }
 
-async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
-    let mut st: PullState = match tokio::fs::read(state_path(id)).await {
+pub(crate) async fn run(req: &PullReq, id: &str, dest: &Dest, task: &TaskHandle) -> AgentResult<()> {
+    let mut st: PullState = match tokio::fs::read(state_path(dest, id)).await {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
         Err(_) => PullState::default(),
     };
@@ -84,7 +108,7 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
         st = PullState { url: req.url.clone(), client_id: random_client_id(), ..Default::default() };
     }
 
-    task.log(format!("asking {} about the snapshot", host_of(&req.url)));
+    task.log(format!("asking {} about the {}", host_of(&req.url), dest.what));
     let head = head(req, &st.client_id).await?;
     let name = head.header("x-snapshot-name").unwrap_or_default();
     let size: u64 = head.header("x-snapshot-size").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -92,8 +116,8 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
     let fmt: u32 = head.header("x-snapshot-format").and_then(|s| s.parse().ok()).unwrap_or(0);
     let commit = head.header("x-snapshot-panel-commit").unwrap_or_default();
     let etag = head.header("etag").unwrap_or_default();
-    if !format::is_valid_stem(&name) || size == 0 || sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(AgentError::Invalid("the other server did not describe a snapshot (is it a vps-panel?)".into()));
+    if !(dest.valid_name)(&name) || size == 0 || sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AgentError::Invalid(format!("the other server did not describe a {} (is it a vps-panel?)", dest.what)));
     }
     if fmt > format::FORMAT {
         return Err(AgentError::Conflict(format!(
@@ -101,16 +125,17 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
             format::FORMAT
         )));
     }
-    task.log(format!("snapshot {name}: {} (sha256 {sha256})", super::export::human(size)));
+    task.log(format!("{} {name}: {} (sha256 {sha256})", dest.what, super::export::human(size)));
     if !commit.is_empty() && !knows_commit(&commit).await {
         task.log(format!(
-            "note: this panel does not have the commit that made the snapshot ({}); update this panel before importing it",
+            "note: this panel does not have the commit that made the {} ({}); update this panel before importing it",
+            dest.what,
             &commit[..commit.len().min(12)]
         ));
     }
 
-    let final_path = Path::new(format::INCOMING_DIR).join(format::file_name(&name));
-    let part = final_path.with_file_name(format!("{}.part", format::file_name(&name)));
+    let final_path = Path::new(dest.dir).join((dest.file_name)(&name));
+    let part = final_path.with_file_name(format!("{}.part", (dest.file_name)(&name)));
     if tokio::fs::metadata(&final_path).await.is_ok() {
         return Err(AgentError::Conflict(format!("{name} is here already; delete it first to pull it again")));
     }
@@ -121,10 +146,10 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
         st.sha256 = sha256.clone();
         st.etag = etag.clone();
     }
-    save_state(id, &st).await?;
+    save_state(dest, id, &st).await?;
 
     let have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
-    let free = crate::handlers::files::available_bytes(Path::new(format::INCOMING_DIR)).unwrap_or(u64::MAX);
+    let free = crate::handlers::files::available_bytes(Path::new(dest.dir)).unwrap_or(u64::MAX);
     let need = size.saturating_sub(have) + MIN_FREE_BYTES;
     if free < need {
         return Err(AgentError::Conflict(format!(
@@ -146,7 +171,7 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
         .map_err(|e| AgentError::Other(anyhow::anyhow!("hash: {e}")))??;
     if got.bytes != size || got.sha256 != sha256 {
         let _ = tokio::fs::remove_file(&part).await;
-        let _ = tokio::fs::remove_file(state_path(id)).await;
+        let _ = tokio::fs::remove_file(state_path(dest, id)).await;
         return Err(AgentError::Conflict(
             "the file arrived damaged (its sha256 does not match); pull it again".into(),
         ));
@@ -155,7 +180,7 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
     tokio::fs::rename(&part, &final_path).await?;
     let sidecar = Sidecar {
         name: name.clone(),
-        kind: format::KIND.to_string(),
+        kind: dest.kind.to_string(),
         format: fmt,
         size,
         sha256,
@@ -171,11 +196,11 @@ async fn run(req: &PullReq, id: &str, task: &TaskHandle) -> AgentResult<()> {
         0o600,
     )
     .await?;
-    let _ = tokio::fs::remove_file(state_path(id)).await;
+    let _ = tokio::fs::remove_file(state_path(dest, id)).await;
     if let Err(e) = curl_simple(req, &st.client_id, "DELETE").await {
         task.log(format!("note: the other server was not told the pull is done ({e}); its link expires on its own"));
     }
-    task.log(format!("{name} is here; import it from the list on Backups"));
+    task.log(format!("{name} is here; {}", dest.done_note));
     Ok(())
 }
 
@@ -380,8 +405,8 @@ async fn curl_simple(req: &PullReq, client_id: &str, method: &str) -> Result<(),
     }
 }
 
-async fn save_state(id: &str, st: &PullState) -> AgentResult<()> {
-    crate::fs_atomic::write(&state_path(id), &serde_json::to_vec(st).unwrap_or_default(), 0o600).await
+async fn save_state(dest: &Dest, id: &str, st: &PullState) -> AgentResult<()> {
+    crate::fs_atomic::write(&state_path(dest, id), &serde_json::to_vec(st).unwrap_or_default(), 0o600).await
 }
 
 fn random_client_id() -> String {

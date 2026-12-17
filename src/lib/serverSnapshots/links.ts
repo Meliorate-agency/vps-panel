@@ -48,7 +48,7 @@ export function linkBase(): { base: string; warning: string | null } {
   };
 }
 
-export function createLink(snapshot: string, ttlHours: number, userId: number) {
+export function createLink(snapshot: string, ttlHours: number, userId: number | null, route = "/api/snapshot-pull/") {
   const id = randomToken(16);
   const secret = randomToken(32);
   const now = Date.now();
@@ -60,7 +60,7 @@ export function createLink(snapshot: string, ttlHours: number, userId: number) {
     )
     .run(id, snapshot, hash(secret), userId, now, expiresAt);
   const { base, warning } = linkBase();
-  return { id, url: `${base}/api/snapshot-pull/${id}#${secret}`, expiresAt, warning };
+  return { id, url: `${base}${route}${id}#${secret}`, expiresAt, warning };
 }
 
 export function getLink(id: string): LinkRow | undefined {
@@ -120,7 +120,7 @@ export function listLinks(): LinkView[] {
   const rows = db()
     .prepare(
       `SELECT * FROM snapshot_links
-       WHERE created_at > ? OR (revoked_at IS NULL AND completed_at IS NULL)
+       WHERE (created_at > ? OR (revoked_at IS NULL AND completed_at IS NULL)) AND snapshot NOT LIKE 'xfer-%'
        ORDER BY created_at DESC`,
     )
     .all(weekAgo) as LinkRow[];

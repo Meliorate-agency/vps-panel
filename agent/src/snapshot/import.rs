@@ -76,31 +76,31 @@ struct Journal {
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
-struct SavedZone {
-    id: i64,
-    name: String,
-    kind: String,
-    host: String,
-    records: Vec<ZoneRecord>,
-    meta: Vec<(Option<String>, Option<String>)>,
-    keys: Vec<ZoneKey>,
+pub(crate) struct SavedZone {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub host: String,
+    pub records: Vec<ZoneRecord>,
+    pub meta: Vec<(Option<String>, Option<String>)>,
+    pub keys: Vec<ZoneKey>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
-struct ZoneRecord {
-    name: Option<String>,
-    kind: Option<String>,
-    content: Option<String>,
-    ttl: Option<i64>,
-    prio: Option<i64>,
-    disabled: Option<i64>,
-    auth: Option<i64>,
+pub(crate) struct ZoneRecord {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub content: Option<String>,
+    pub ttl: Option<i64>,
+    pub prio: Option<i64>,
+    pub disabled: Option<i64>,
+    pub auth: Option<i64>,
 }
 
-type ZoneRecordRow = (Option<String>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+pub(crate) type ZoneRecordRow = (Option<String>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
-type CryptoKeyRow = (i64, Option<i64>, Option<i64>, Option<String>);
+pub(crate) type CryptoKeyRow = (i64, Option<i64>, Option<i64>, Option<String>);
 
 impl From<ZoneRecordRow> for ZoneRecord {
     fn from((name, kind, content, ttl, prio, disabled, auth): ZoneRecordRow) -> Self {
@@ -110,11 +110,11 @@ impl From<ZoneRecordRow> for ZoneRecord {
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
-struct ZoneKey {
-    flags: i64,
-    active: Option<i64>,
-    published: Option<i64>,
-    content: Option<String>,
+pub(crate) struct ZoneKey {
+    pub flags: i64,
+    pub active: Option<i64>,
+    pub published: Option<i64>,
+    pub content: Option<String>,
 }
 
 fn staging(stem: &str) -> PathBuf {
@@ -604,7 +604,7 @@ fn read_json(path: &Path) -> Value {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
 
-async fn has_cmd(cmd: &str) -> bool {
+pub(crate) async fn has_cmd(cmd: &str) -> bool {
     exec::run("sh", ["-c", &format!("command -v {cmd}")]).await.is_ok()
 }
 
@@ -626,7 +626,7 @@ fn old_containers(stage: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn install(state: &AppState, slug: &str, task: &TaskHandle) -> AgentResult<()> {
+pub(crate) async fn install(state: &AppState, slug: &str, task: &TaskHandle) -> AgentResult<()> {
     task.log(format!("installing {slug}"));
     let accepted = crate::handlers::quick_install::run(State(state.clone()), AxPath(slug.to_string())).await?;
     let id = accepted.0.task_id;
@@ -675,11 +675,11 @@ async fn step_packages(state: &AppState, stage: &Path, task: &TaskHandle) -> Age
     Ok(())
 }
 
-async fn user_exists(name: &str) -> bool {
+pub(crate) async fn user_exists(name: &str) -> bool {
     exec::run("getent", ["passwd", name]).await.is_ok()
 }
 
-async fn group_exists(name: &str) -> bool {
+pub(crate) async fn group_exists(name: &str) -> bool {
     exec::run("getent", ["group", name]).await.is_ok()
 }
 
@@ -817,7 +817,7 @@ async fn fill_from_stage(staged: &Path, live: &Path, key: &str, keep_owner: bool
     Ok(())
 }
 
-fn empty_dir(dir: &Path) {
+pub(crate) fn empty_dir(dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
@@ -826,7 +826,7 @@ fn empty_dir(dir: &Path) {
     }
 }
 
-fn move_children(staged: &Path, live: &Path, keep_owner: bool) -> std::io::Result<usize> {
+pub(crate) fn move_children(staged: &Path, live: &Path, keep_owner: bool) -> std::io::Result<usize> {
     std::fs::create_dir_all(live)?;
     if keep_owner {
         let m = std::fs::symlink_metadata(staged)?;
@@ -850,7 +850,7 @@ fn move_children(staged: &Path, live: &Path, keep_owner: bool) -> std::io::Resul
     Ok(n)
 }
 
-fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(nix::libc::EXDEV) => {
@@ -1023,7 +1023,7 @@ async fn merge_root_ssh(stage: &Path, task: &TaskHandle) {
     }
 }
 
-fn host_blocks(config: &str) -> Vec<String> {
+pub(crate) fn host_blocks(config: &str) -> Vec<String> {
     let mut blocks: Vec<String> = Vec::new();
     for line in config.lines() {
         if line.trim_start().to_ascii_lowercase().starts_with("host ") {
@@ -1037,7 +1037,7 @@ fn host_blocks(config: &str) -> Vec<String> {
     blocks
 }
 
-async fn mariadb_file(path: &Path, db: Option<&str>) -> AgentResult<()> {
+pub(crate) async fn mariadb_file(path: &Path, db: Option<&str>) -> AgentResult<()> {
     let p = path.to_string_lossy().into_owned();
     let script = if p.ends_with(".zst") {
         r#"set -o pipefail; zstd -dc "$1" | mariadb --local-infile=0 ${2:+"$2"}"#
@@ -1354,7 +1354,7 @@ fn record_zone(j: &mut Journal, id: i64, zone: &str) {
     }
 }
 
-async fn restore_zone(conn: &mut mysql_async::Conn, saved: &SavedZone) -> AgentResult<()> {
+pub(crate) async fn restore_zone(conn: &mut mysql_async::Conn, saved: &SavedZone) -> AgentResult<()> {
     let here: Option<i64> = conn
         .exec_first("SELECT id FROM pdns.domains WHERE name = ?", (&saved.name,))
         .await?;

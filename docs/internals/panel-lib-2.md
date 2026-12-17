@@ -447,6 +447,8 @@ A member list handed over by another server: apply it and log what it did to thi
 
 ## `src/lib/notificationEvents.ts`
 
+`network.transfer_request`: another server asks to transfer items here ([panel-transfer.md](panel-transfer.md)).
+
 ### `NOTIFICATION_EVENTS`
 
 The events the agent sends, defined in `agent/src/notify.rs` (`EVENTS`); a test there checks that this list has the same ids. The `network.*` ones come from the panel's My Networks heartbeat, sent through the agent. Each label says when the event fires. A notification channel with no events selected gets all of them, including events added by later updates.
@@ -701,6 +703,8 @@ Not loopback, private, link-local, carrier-grade NAT or `0/8`: `0/8`, `10/8`, `1
 
 ## `src/lib/serverSnapshots/links.ts`
 
+`createLink` takes the route prefix (server transfers use `/api/transfer-pull/`); `listLinks` leaves out `xfer-` links ([panel-transfer.md](panel-transfer.md)).
+
 One-time links another server pulls a server snapshot with (`/api/snapshot-pull/<id>#<secret>`). The secret travels in the URL fragment, which a browser or curl never sends: the pulling agent sends it in an `Authorization` header, so it is in no log. Only its SHA-256 hash is kept here (table `snapshot_links`).
 
 "One-time but resumable": the first server that uses the link with the right secret is bound to it (its client id) and may ask for ranges until the link expires, it says it is done, or three times the file has been served. Any other server is refused.
@@ -760,6 +764,8 @@ Pure: the snapshot form checks as the operator types, and the server action chec
 30 random characters in dash-separated groups of five, from a 32-character alphabet with no `0`/`O`/`1`/`l` look-alikes: easy to copy, far past the 20-character rule. (32 divides 256, so the modulo is unbiased.)
 
 ## `src/lib/serverSnapshots/relay.ts`
+
+Optional `agentPath` lets the transfer download stream from `/transfers/bundles/<name>` ([panel-transfer.md](panel-transfer.md)).
 
 ### `SNAPSHOT_NAME`
 

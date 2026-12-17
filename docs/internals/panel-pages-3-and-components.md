@@ -383,6 +383,8 @@ Downloads a server snapshot (Backups > Server snapshot). Admins only: the file h
 
 ## `src/app/api/snapshot-pull/[id]/route.ts`
 
+Refuses links whose bundle is `xfer-…`; those go through `/api/transfer-pull/` ([panel-transfer.md](panel-transfer.md)).
+
 A server snapshot pulled by another server with a one-time link (Backups > Server snapshot > Link). Public: nginx lets this exact path through from any address, past Settings > Panel access, so a freshly installed panel elsewhere can fetch the file directly. Every request carries the link's secret (`Authorization: Bearer`) and the pulling server's client id (`X-Snapshot-Client`, matching `CLIENT_ID`, `^[A-Za-z0-9_-]{16,64}$`); the first one binds the link.
 
 - `HEAD`: size, sha256, format and panel commit (the `X-Snapshot-*` headers from `snapshotHeaders`), before any byte moves.
@@ -798,11 +800,15 @@ House rules for anything added here:
 
 ## `src/components/Sidebar/Sidebar.module.css`
 
+`.countBadge`: the red count on My Networks ([panel-transfer.md](panel-transfer.md)).
+
 - `.nav` (the first rule, the sidebar's own box) `padding: 16px 12px 50px`: the `50px` bottom padding is extra room below the last link so it never sits on the bottom edge when the list scrolls.
 - `.linkIcon`: icons inherit colour from the row, so hover and active recolour them for free. They sit one step dimmer than the label at rest: the label is what you read, the icon is what you aim at.
 - `.statusBadge`: the on/off badge after a label (MCP): a filled circle with a white check or dash. It has its own colours, not the row's, because it must read the same at rest, on hover and on the active row.
 
 ## `src/components/Sidebar/Sidebar.tsx`
+
+`incoming` puts a red count (`countBadge`) on My Networks while transfer requests wait for an answer ([panel-transfer.md](panel-transfer.md)).
 
 ### `SECTIONS`
 

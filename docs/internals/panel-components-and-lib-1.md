@@ -127,6 +127,8 @@ The shared page styles (header, sections, form rows, inputs, buttons, notices, c
 
 ## `src/instrumentation.ts`
 
+Also starts the server transfer driver (`startTransfers`, every 5 s; [panel-transfer.md](panel-transfer.md)).
+
 ### `register`
 
 Runs once when the panel's server starts. It starts the My Networks heartbeat (`startHeartbeat` from `lib/networks/heartbeat`: every 10 s this server pings the others in its networks) and the daily clean-up of expired sessions and old login attempts (`startHousekeeping` from `lib/housekeeping`). It does nothing during `next build` (`NEXT_PHASE === "phase-production-build"`) and runs only in the Node.js runtime (`NEXT_RUNTIME === "nodejs"`). Both modules are imported dynamically.
@@ -158,6 +160,8 @@ The browser tab name (Settings > Appearance, `lib/tabTitle.ts`). The root layout
 The operator's saved themes. Only the settings page needs these: the root layout renders the ACTIVE theme, which is a plain config in `panel.theme` and does not depend on the library at all. Never throws (returns `[]`), same reasoning as `getThemeConfig`.
 
 ## `src/lib/agent.ts`
+
+`agent.transfers.*` wraps the agent's `/transfers/*` routes ([panel-transfer.md](panel-transfer.md)).
 
 The panel's typed client for the Rust agent: HTTP over the agent's Unix socket (`config.agentSocket`) with `Authorization: Bearer <config.agentToken>`, JSON in and out. The `agent` object groups one method per agent route; the types below it describe the agent's responses and request bodies.
 
@@ -632,6 +636,8 @@ Returns why the request is refused (`400 "invalid origin"` for an unparseable Or
 
 ## `src/lib/db.ts`
 
+`transfers` table: one row per server transfer and direction ([panel-transfer.md](panel-transfer.md)).
+
 The panel's own SQLite database (`better-sqlite3`, `config.panelDbPath`), its schema and its in-place migrations.
 
 ### `db`
@@ -745,6 +751,8 @@ Whether `ip` falls in any of `entries`. Unparsable entries never match, and an u
 The domains a new mailbox can go on: every site and DNS zone the panel knows (the Domains page's list, lowercased, sorted), minus subdomains of another name on it. A mail domain like `shop.example.com` gets no MX/SPF/DKIM records (the agent only publishes them into a zone of that exact name) and a `mail.<domain>` certificate order that cannot pass, so the Add mailbox picker offers only this list and `createMailboxAction` refuses anything else.
 
 ## `src/lib/mcp/registry.ts`
+
+Registers the transfer tools; `transfers.list_incoming` is read-only ([panel-transfer.md](panel-transfer.md)).
 
 The MCP tool registry: collects the `TOOLS` arrays of every module under `src/lib/mcp/tools/`, sets each tool's `readOnly` flag and MCP `annotations`, and serves lookups to the `/api/mcp` route and the `/ai-agent` preview.
 

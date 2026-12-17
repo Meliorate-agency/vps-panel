@@ -552,6 +552,8 @@ The `LOG` fixture covers an inbound delivery through a forwarder via Dovecot LMT
 
 ## `agent/src/handlers/mod.rs`
 
+`POST /transfers/manifest` reads a pulled bundle's manifest; `/transfers/mailsync/export`, `/transfers/mailsync/import` and `/transfers/remove` are the switch-over steps ([server-transfer.md](server-transfer.md)).
+
 Declares every handler module and builds the agent's axum `Router` (`router`). The route groups, in order, with what each group's comment said:
 
 - `/health`, `/sysinfo`, `/sysinfo/folders`.
@@ -570,6 +572,7 @@ Declares every handler module and builds the agent's axum `Router` (`router`). T
 - Databases, PostgreSQL: a separate `/pg/` prefix so the MariaDB endpoints stay untouched. Mirrors the MariaDB shape; the Postgres handler shells out to `sudo -u postgres psql` over peer auth. pgvector: per-database enable/disable plus a status probe the databases page uses to render each row's Enable/Enabled control (`/pg/pgvector`, `/pg/pgvector/enable`, `/pg/pgvector/disable`).
 - Backups: `/backups`, `/backups/run`, `/backups/restore`.
 - Server snapshots (move this server to another panel): `/server-snapshots/...`, the import routes in `crate::snapshot::import`, then `/notifications/test` and `/notifications/send` (`crate::notify`).
+- Server transfer (copy chosen items to another server, `crate::transfer`, see [server-transfer.md](server-transfer.md)): `/transfers/inventory`, `/transfers/plan`, `/transfers/export`, `/transfers/bundles/{name}` and its `file`, `/transfers/check`, `/transfers/pull`, `/transfers/import`, `/transfers/discard`, `/transfers/{id}/status`. They sit after `/server-reset`.
 - Firewall: `/firewall/...` and `/fail2ban/...`.
 - Privacy, what the logs hold and for how long (`privacy.rs`): `/privacy/status`, `/privacy/apply`.
 - SSH keys and server config: `/ssh/...`.

@@ -2,6 +2,7 @@ import "server-only";
 import http from "node:http";
 import { config } from "./config";
 import type { ResetPlan } from "./serverReset";
+import type { TransferCheck, TransferInventory, TransferManifest, TransferSelection } from "./transfers/types";
 
 export class AgentError extends Error {
   constructor(public status: number, public body: string) {
@@ -970,6 +971,56 @@ export const agent = {
       }),
   },
 
+  transfers: {
+    inventory: () =>
+      agentRequest<TransferInventory>({ method: "GET", path: "/transfers/inventory", timeoutMs: READ_MS }),
+    plan: (selection: TransferSelection) =>
+      agentRequest<TransferManifest>({ method: "POST", path: "/transfers/plan", body: selection, timeoutMs: READ_MS }),
+    export: (id: string, passphrase: string, selection: TransferSelection) =>
+      agentRequest<TaskAccepted>({
+        method: "POST",
+        path: "/transfers/export",
+        body: { id, passphrase, selection },
+        timeoutMs: READ_MS,
+      }),
+    bundle: (name: string) =>
+      agentRequest<TransferBundleInfo>({
+        method: "GET",
+        path: `/transfers/bundles/${encodeURIComponent(name)}`,
+        timeoutMs: QUICK_MS,
+      }),
+    deleteBundle: (name: string) =>
+      agentRequest<Ok>({ method: "DELETE", path: `/transfers/bundles/${encodeURIComponent(name)}`, timeoutMs: QUICK_MS }),
+    check: (manifest: TransferManifest) =>
+      agentRequest<TransferCheck>({ method: "POST", path: "/transfers/check", body: manifest, timeoutMs: READ_MS }),
+    pull: (id: string, url: string, secret: string) =>
+      agentRequest<TaskAccepted>({ method: "POST", path: "/transfers/pull", body: { id, url, secret }, timeoutMs: READ_MS }),
+    manifest: (id: string, passphrase: string) =>
+      agentRequest<TransferManifest>({
+        method: "POST",
+        path: "/transfers/manifest",
+        body: { id, passphrase },
+        timeoutMs: READ_MS,
+      }),
+    import: (id: string, passphrase: string) =>
+      agentRequest<TaskAccepted>({ method: "POST", path: "/transfers/import", body: { id, passphrase }, timeoutMs: READ_MS }),
+    discard: (id: string) =>
+      agentRequest<Ok>({ method: "POST", path: "/transfers/discard", body: { id }, timeoutMs: READ_MS }),
+    status: (id: string) =>
+      agentRequest<TransferStatus>({ method: "GET", path: `/transfers/${encodeURIComponent(id)}/status`, timeoutMs: QUICK_MS }),
+    mailsyncExport: (id: string, passphrase: string, domains: string[], since: number) =>
+      agentRequest<TaskAccepted>({
+        method: "POST",
+        path: "/transfers/mailsync/export",
+        body: { id, passphrase, domains, since },
+        timeoutMs: READ_MS,
+      }),
+    mailsyncImport: (id: string, passphrase: string) =>
+      agentRequest<TaskAccepted>({ method: "POST", path: "/transfers/mailsync/import", body: { id, passphrase }, timeoutMs: READ_MS }),
+    remove: (manifest: TransferManifest) =>
+      agentRequest<TaskAccepted>({ method: "POST", path: "/transfers/remove", body: manifest, timeoutMs: READ_MS }),
+  },
+
   serverReset: {
     start: (plan: ResetPlan) =>
       agentRequest<TaskAccepted>({ method: "POST", path: "/server-reset", body: plan, timeoutMs: QUICK_MS }),
@@ -1705,6 +1756,22 @@ export type CronJobRow = {
   command: string;
   label: string;
 };
+
+export type TransferBundleInfo = { name: string; size: number; sha256: string; format: number; panel_commit: string };
+
+export type TransferJournal = {
+  id: string;
+  done: string[];
+  finished: boolean;
+  discarding: boolean;
+  discarded: boolean;
+  skipped: Record<string, string>;
+  ports: Record<string, number>;
+  results: Record<string, string>;
+  notes: string[];
+};
+
+export type TransferStatus = { id: string; arrived: boolean; journal: TransferJournal | null };
 
 export type TaskState = {
   id: string;

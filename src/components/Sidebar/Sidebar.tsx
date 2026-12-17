@@ -73,7 +73,7 @@ const SECTIONS: { group: string; items: NavItem[] }[] = [
 
 export const SIDEBAR_TOGGLE_EVENT = "vps-panel:toggle-sidebar";
 
-export default function Sidebar({ mcpOn }: { mcpOn: boolean }) {
+export default function Sidebar({ mcpOn, incoming }: { mcpOn: boolean; incoming: number }) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
 
@@ -152,6 +152,7 @@ export default function Sidebar({ mcpOn }: { mcpOn: boolean }) {
                         icon={item.icon}
                         label={item.label}
                         status={item.href === "/ai-agent" ? (mcpOn ? "on" : "off") : undefined}
+                        count={item.href === "/networks" ? incoming : 0}
                       />
                     </Link>
                   </li>
@@ -169,10 +170,12 @@ function SidebarLinkLabel({
   icon,
   label,
   status,
+  count = 0,
 }: {
   icon: NavIconName;
   label: string;
   status?: "on" | "off";
+  count?: number;
 }) {
   const { pending } = useLinkStatus();
   useReportNavPending(pending);
@@ -182,6 +185,10 @@ function SidebarLinkLabel({
       <span className={styles.linkText}>{label}</span>
       {pending ? (
         <span className={styles.linkSpinner} aria-hidden="true" />
+      ) : count > 0 ? (
+        <span className={styles.countBadge} aria-label={`${count} waiting`}>
+          {count}
+        </span>
       ) : (
         status && <StatusBadge on={status === "on"} />
       )}
