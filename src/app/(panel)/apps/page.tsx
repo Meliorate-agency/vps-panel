@@ -49,9 +49,12 @@ import MoveToFolderButton from "./MoveToFolderButton";
 import NewFolderButton from "./NewFolderButton";
 import UpdateAllButton from "./UpdateAllButton";
 import UpdateQueueStrip from "./UpdateQueueStrip";
+import { AppSelectionProvider, SelectAppBox, UpdateSelectedButton } from "./AppSelection";
 import { getSetting } from "@/lib/settings";
 
 export const dynamic = "force-dynamic";
+
+const SELECT_COLUMN = { key: "select", label: "", width: "40px" };
 
 const COLUMNS = [
   { key: "name", label: "Name" },
@@ -81,6 +84,7 @@ function buildAppRow(
   const statusText = a.sub || a.active || (isExternal ? "no unit" : "unknown");
   return {
     _key: a.name,
+    select: isExternal ? <span /> : <SelectAppBox appName={a.name} />,
     name: (
       <Link href={`/apps/${encodeURIComponent(a.name)}`}>
         <strong style={{ whiteSpace: "nowrap" }}>{a.name}</strong>
@@ -253,6 +257,9 @@ export default async function AppsPage() {
   const panelApps = apps.filter((a) => a.kind !== "external");
   const externalApps = apps.filter((a) => a.kind === "external");
   const folderList = folders.map((f) => ({ id: f.id, name: f.name }));
+  const isAdmin = session?.role === "admin";
+  const columns = isAdmin ? [SELECT_COLUMN, ...COLUMNS] : COLUMNS;
+  const queueRunning = updateQueue?.running ?? false;
 
   const inFolder = (folderId: number) =>
     panelApps.filter((a) => folderAssignments[a.name] === folderId);
@@ -262,7 +269,7 @@ export default async function AppsPage() {
       folderAssignments[a.name] === undefined,
   );
 
-  return (
+  const content = (
     <div>
       <div className={styles.head}>
         <div>
@@ -277,8 +284,11 @@ export default async function AppsPage() {
         </div>
         <div className={styles.actions}>
           <NewFolderButton action={createAppFolderAction} />
-          {session?.role === "admin" && (
-            <UpdateAllButton running={updateQueue?.running ?? false} appCount={panelApps.length} />
+          {isAdmin && (
+            <>
+              <UpdateSelectedButton validNames={panelApps.map((a) => a.name)} running={queueRunning} />
+              <UpdateAllButton running={queueRunning} appCount={panelApps.length} />
+            </>
           )}
           <DeployMethodButton />
         </div>
@@ -331,7 +341,7 @@ export default async function AppsPage() {
               <AppFolderSection
                 key={f.id}
                 folder={{ id: f.id, name: f.name, collapsed: f.collapsed }}
-                columns={COLUMNS}
+                columns={columns}
                 rows={folderApps.map((a) =>
                   buildAppRow(
                     a,
@@ -354,7 +364,7 @@ export default async function AppsPage() {
             <AppFolderSection
               folder={null}
               fallbackLabel="Ungrouped"
-              columns={COLUMNS}
+              columns={columns}
               rows={ungrouped.map((a) =>
                 buildAppRow(
                   a,
@@ -377,7 +387,7 @@ export default async function AppsPage() {
             <AppFolderSection
               folder={null}
               fallbackLabel="External"
-              columns={COLUMNS}
+              columns={columns}
               rows={externalApps.map((a) =>
                 buildAppRow(a, gitStatuses, imageStatuses, comments, null, autoCheck),
               )}
@@ -398,4 +408,5 @@ export default async function AppsPage() {
       </div>
     </div>
   );
+  return isAdmin ? <AppSelectionProvider>{content}</AppSelectionProvider> : content;
 }
