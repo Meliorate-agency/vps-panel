@@ -1,0 +1,80 @@
+.title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--text-dim);
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  font-style: italic;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.icon::before {
+  content: "";
+  position: absolute;
+  inset: -12px;
+}
+
+@media (hover: hover) {
+  .icon:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+}
+
+.iconOpen {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.icon:focus {
+  outline: none;
+}
+
+.icon:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.info {
+  margin: -4px 0 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
+  border-radius: 4px;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+  animation: infoIn 120ms ease;
+}
+
+@keyframes infoIn {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
