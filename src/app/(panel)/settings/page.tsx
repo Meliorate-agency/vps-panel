@@ -68,6 +68,7 @@ import Ipv6Section, { loadIpv6Status } from "./Ipv6Section";
 import PanelAutoUpdateForm from "./PanelAutoUpdateForm";
 import { getPanelAutoUpdateStatus } from "@/lib/panelAutoUpdate";
 import { setPanelAutoUpdateAction } from "@/server-actions/update";
+import SectionTitle from "@/components/SectionTitle/SectionTitle";
 
 export const dynamic = "force-dynamic";
 
@@ -129,10 +130,9 @@ export default async function SettingsPage() {
           content: (
             <>
             <div className={styles.section} id="panel-host">
-                    <h2 className={styles.sectionTitle}>Panel hostname</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Panel hostname">
                       The FQDN this panel is accessible at. Leave blank for IP-only mode
-                      (HTTP on <span className={styles.code}>http://{config.panelHost || "&lt;server-ip&gt;"}</span>{" "}
+                      (HTTP on <span className={styles.code}>http://{config.panelHost || "<server-ip>"}</span>{" "}
                       with non-Secure cookies). Setting an FQDN rewrites the nginx vhost,
                       Postfix <span className={styles.code}>myhostname</span>, Dovecot
                       <span className={styles.code}>postmaster_address</span>, and{" "}
@@ -146,7 +146,7 @@ export default async function SettingsPage() {
                       standard seed records. This is the public web and mail name; the
                       server&apos;s own hostname (what <span className={styles.code}>hostname</span>{" "}
                       prints) is set separately under Server.
-                    </p>
+                    </SectionTitle>
                     <PanelHostForm
                       value={config.panelHost}
                       saveAction={setPanelHostAction}
@@ -157,14 +157,13 @@ export default async function SettingsPage() {
                   </div>
 
             <div className={styles.section} id="panel-updates">
-                    <h2 className={styles.sectionTitle}>Panel updates</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Panel updates">
                       Once a day the panel checks GitHub for a new version and, when there is
                       one, installs it by itself, the same as pressing Update in the top bar. The
                       panel restarts for about half a minute during an update, and a failed update
                       is rolled back to the version that was running. A check waits while other
                       tasks are running. Turn this off to update only by hand.
-                    </p>
+                    </SectionTitle>
                     <PanelAutoUpdateForm
                       status={autoUpdate}
                       canManage={session?.role === "admin"}
@@ -173,23 +172,21 @@ export default async function SettingsPage() {
                   </div>
 
             <div className={styles.section}>
-                    <h2 className={styles.sectionTitle}>Panel timezone</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Panel timezone">
                       Controls how times are displayed in the top-bar clock and the
                       audit log&apos;s day grouping. The agent stores all timestamps in
                       UTC underneath — switching this only changes how they&apos;re
                       rendered, never the data on disk.
-                    </p>
+                    </SectionTitle>
                     <TimezoneForm value={panelTimezone} action={setPanelTimezoneAction} />
                   </div>
 
             <div className={styles.section} id="uploads">
-                    <h2 className={styles.sectionTitle}>Uploads</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Uploads">
                       The largest file one upload can carry, in Files and in SQL imports on
                       Databases. A bigger file is refused before anything is written. The server
                       takes at most {UPLOAD_LIMIT_MAX_MB} MB (5 GB) per file.
-                    </p>
+                    </SectionTitle>
                     <UploadLimitForm
                       value={uploadLimitMb()}
                       max={UPLOAD_LIMIT_MAX_MB}
@@ -224,14 +221,13 @@ export default async function SettingsPage() {
           content: (
             <>
             <div className={styles.section} id="hostname">
-              <h2 className={styles.sectionTitle}>Server hostname</h2>
-              <p className={styles.muted} style={{ marginBottom: 10 }}>
+              <SectionTitle title="Server hostname">
                 The name the server calls itself: what{" "}
                 <span className={styles.code}>hostname</span> prints, the SSH prompt and log
                 lines. It is separate from the panel hostname, which is the public web and mail
                 address, and changing it does not touch the web, mail or certificates. Most
                 servers use the same name for both.
-              </p>
+              </SectionTitle>
               {"error" in hostname ? (
                 <div className={styles.error}>
                   Could not read the hostname, so it can&apos;t be changed here: {hostname.error}
@@ -246,11 +242,10 @@ export default async function SettingsPage() {
             </div>
 
             <div className={styles.section} id="ssh-server">
-              <h2 className={styles.sectionTitle}>SSH server</h2>
-              <p className={styles.muted} style={{ marginBottom: 10 }}>
+              <SectionTitle title="SSH server">
                 Port, idle timeout, password login and root login for the SSH daemon. The values
                 shown are what sshd is running with right now.
-              </p>
+              </SectionTitle>
               {"error" in sshConfig ? (
                 <div className={styles.error}>
                   Could not read the SSH server settings, so they can&apos;t be edited here:{" "}
@@ -259,28 +254,24 @@ export default async function SettingsPage() {
               ) : (
                 <SshServerForm config={sshConfig} action={setSshServerConfigAction} />
               )}
-              <h3 className={styles.sectionTitle} style={{ marginTop: 20 }}>
-                Root password
-              </h3>
-              <p className={styles.muted} style={{ marginBottom: 10 }}>
+              <SectionTitle as="h3" style={{ marginTop: 20 }} title="Root password">
                 Sets the password of the Linux <span className={styles.code}>root</span> account,
                 like Reset password on the root row in{" "}
                 <Link href="/users" className={styles.code}>/users</Link>. Your provider&apos;s
                 web console accepts it straight away.
-              </p>
+              </SectionTitle>
               <SshAvailabilityNotice config={"error" in sshConfig ? null : sshConfig} inSettings />
               <RootPasswordForm action={setRootPasswordAction} />
             </div>
 
             <div className={styles.section} id="swap">
-              <h2 className={styles.sectionTitle}>Swap</h2>
-              <p className={styles.muted} style={{ marginBottom: 10 }}>
+              <SectionTitle title="Swap">
                 Disk space Linux uses as extra memory. When the apps need more RAM than the server
                 has, Linux moves memory nothing is using right now into the swap file instead of
                 killing a process, so a build or a burst of traffic gets slower rather than
                 failing. The disk is far slower than RAM: if swap is busy all the time, the server
                 needs more RAM.
-              </p>
+              </SectionTitle>
               {"error" in swap ? (
                 <div className={styles.error}>
                   Could not read the swap settings, so they can&apos;t be changed here: {swap.error}
@@ -291,7 +282,11 @@ export default async function SettingsPage() {
             </div>
             {session?.role === "admin" && (
               <div className={styles.section} id="server-reset">
-                <h2 className={styles.sectionTitle}>Reset server</h2>
+                <SectionTitle title="Reset server">
+                  Wipe this server back towards a clean state: choose exactly which apps, domains, mail, databases, SSH
+                  keys, users, one-click installs, backups and files to delete. Nothing is removed until you review the
+                  list, confirm it twice and enter your password.
+                </SectionTitle>
                 <ServerResetSection
                   loadAction={loadServerResetInventoryAction}
                   startAction={startServerResetAction}
@@ -307,15 +302,14 @@ export default async function SettingsPage() {
           content: (
             <>
             <div className={styles.section}>
-                    <h2 className={styles.sectionTitle}>Account</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Account">
                       Change the admin login email. The current value was seeded from{" "}
                       <span className={styles.code}>ADMIN_EMAIL</span> in{" "}
                       <span className={styles.code}>/etc/vps-panel/.env</span> at install
                       time; once you change it here, the .env value is no longer
                       authoritative. You&apos;ll be signed out and asked to log in with
                       the new email.
-                    </p>
+                    </SectionTitle>
                     <AdminEmailForm
                       currentEmail={session?.email ?? ""}
                       action={changeAdminEmailAction}
@@ -327,12 +321,11 @@ export default async function SettingsPage() {
                   </div>
 
             <div className={styles.section}>
-                    <h2 className={styles.sectionTitle}>Session security</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Session security">
                       How long the panel stays signed in without use. Clicks and key presses in an
                       open panel tab renew the session; after this long with no activity you are
                       signed out. Logins with Remember me last 30 days instead.
-                    </p>
+                    </SectionTitle>
                     <SessionTimeoutForm
                       value={sessionTtl}
                       action={setSettingAction.bind(null, "panel.session_ttl_minutes")}
@@ -348,8 +341,7 @@ export default async function SettingsPage() {
           content: (
             <>
             <div className={styles.section} id="theme">
-                    <h2 className={styles.sectionTitle}>Panel theme</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Panel theme">
                       The whole palette is computed from one accent colour: buttons, links,
                       focus rings, surfaces, borders, text and the background wash move
                       together. The three dials control how loud that is &mdash; saturated
@@ -361,7 +353,7 @@ export default async function SettingsPage() {
                       Name a combination you like and it joins the grid, ready to edit,
                       rename or delete. The preview is live; nothing is stored until you
                       save. Applies to every panel user, including the login screen.
-                    </p>
+                    </SectionTitle>
                     <ThemeForm
                       value={theme}
                       savedThemes={savedThemes}
@@ -374,15 +366,14 @@ export default async function SettingsPage() {
                   </div>
 
             <div className={styles.section} id="tab-name">
-                    <h2 className={styles.sectionTitle}>Browser tab</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Browser tab">
                       The name browsers show for this panel in tabs, bookmarks and history, handy
                       for telling your servers apart. Pages with a title of their own put it in
                       front, e.g. <span className={styles.code}>Sign in - {tabTitleOrDefault(tabTitle)}</span>.
                       The icon is the theme&apos;s bolt in its colours, so the preview follows the
                       theme above, saved or only previewed. Leave the name empty for{" "}
                       <span className={styles.code}>{DEFAULT_TAB_TITLE}</span>.
-                    </p>
+                    </SectionTitle>
                     <TabTitleForm value={tabTitle} host={config.panelHost} action={setTabTitleAction} />
                   </div>
             </>
@@ -394,24 +385,22 @@ export default async function SettingsPage() {
           content: (
             <>
             <div className={styles.section}>
-                    <h2 className={styles.sectionTitle}>Panel access</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Panel access">
                       Only these IP addresses or ranges can open the panel, the MCP endpoint for AI agents
                       included. Leave it empty to allow every address. Your current address is{" "}
                       <span className={styles.code}>{clientIp}</span> and has to be in the list. Locked out
                       after your IP changed? On the server run{" "}
                       <span className={styles.code}>vps-panel-agent access-reset</span>.
-                    </p>
+                    </SectionTitle>
                     <PanelAccessForm value={panelAccess} clientIp={clientIp} action={setPanelAccessAction} />
                   </div>
 
             <div className={styles.section}>
-                    <h2 className={styles.sectionTitle}>Trusted IPs</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="Trusted IPs">
                       Comma-separated IPs or CIDRs that fail2ban never bans for failed mail logins (the
                       dovecot jail), so an office full of mail clients can&apos;t lock itself out of IMAP
                       and SMTP. This does not limit who can reach the panel.
-                    </p>
+                    </SectionTitle>
                     <IpAllowlistForm
                       value={ipAllowlist}
                       action={setSettingAction.bind(null, "panel.ip_allowlist")}
@@ -439,8 +428,7 @@ export default async function SettingsPage() {
           content: (
             <>
             <div className={styles.section}>
-                    <h2 className={styles.sectionTitle}>DNS nameserver pair</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="DNS nameserver pair">
                       Authoritative nameservers used when the panel creates or reconciles a
                       PowerDNS zone, e.g. <span className={styles.code}>ns1.example.com</span> and{" "}
                       <span className={styles.code}>ns2.example.com</span>. Leave both blank to use
@@ -448,7 +436,7 @@ export default async function SettingsPage() {
                       / <span className={styles.code}>ns2.&lt;zone&gt;</span>). Changing this does
                       not rewrite existing zones: run &quot;Reconcile zone&quot; on each
                       zone&apos;s detail page to pick up the new pair.
-                    </p>
+                    </SectionTitle>
                     <NameserverPairForm
                       value={nsPair}
                       action={setSettingAction.bind(null, "dns.ns_pair")}
@@ -458,15 +446,14 @@ export default async function SettingsPage() {
             <Ipv6Section status={ipv6} />
 
             <div className={styles.section}>
-                    <h2 className={styles.sectionTitle}>SSL contact email</h2>
-                    <p className={styles.muted} style={{ marginBottom: 10 }}>
+                    <SectionTitle title="SSL contact email">
                       Address Let&apos;s Encrypt uses for expiry and security notifications. Must be a real
                       email with a dotted domain (e.g.{" "}
                       <span className={styles.code}>you@yourdomain.com</span>) &mdash; LE rejects single-label
                       domains. Leave blank to fall back to <span className={styles.code}>ACME_EMAIL</span> from{" "}
                       <span className={styles.code}>/etc/vps-panel/.env</span>. Takes effect on the next
                       issuance, no agent restart needed.
-                    </p>
+                    </SectionTitle>
                     <AcmeEmailForm value={acmeEmail} action={setAcmeEmailAction} />
                   </div>
             </>
