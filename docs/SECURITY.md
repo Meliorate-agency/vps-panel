@@ -57,6 +57,7 @@ Adversaries we explicitly do NOT defend against:
   - `apps.replace_env` overwrites a variable that already exists, given its exact name; a name that does not exist is refused and nothing is created. Names that control how programs start (`PORT`, `PATH`, `NODE_OPTIONS`, `LD_*`, `DYLD_*`, `PYTHONPATH`, `BASH_ENV` and similar, case-insensitive) are refused even when they exist.
   - Values may not hold a line break, carriage return or null byte (which could smuggle in a second variable). Values are never returned or logged; the audit log gets the tool name with `app:NAME`. The agent copies the file to `/etc/vps-panel/apps/env-backups/` (root-only, newest 20 per app) before every write, and nothing is restarted. `apps.create` refuses `env` for an app that already exists.
   - This bounds what the tools do, not what deployed code can do: a full-access agent can still deploy code that reads its own app's env.
+- Custom nginx directives (`sites.set_nginx_custom`, and the same card on the Domains page) cannot name files nginx would open as root: `include`, `load_module`, temp and cache paths, certificate and key files, Lua/Perl/njs, and log paths outside `/var/log/nginx/` are refused before `nginx -t` runs (`agent/src/handlers/nginx_custom.rs`). Before this, `access_log /etc/ld.so.preload;` was enough to turn a full-access key into root.
 - Every tool call, refused ones included, writes an audit-log row (`mcp.call`) with the tool, the result, the client address, the key name and its scope.
 
 ### Secret hygiene
@@ -88,6 +89,12 @@ RESTIC_REPOSITORY=/var/backups/vps-panel
 ADMIN_EMAIL=...                    # seeds the first admin only
 ADMIN_INITIAL_PASSWORD=...         # seeds the first admin only - never read again once an admin exists
 ```
+
+## Known issues
+
+- **Local processes can reach the panel port directly (open).** The panel listens on `127.0.0.1:10000`, and nginx is the only intended client. A Node app running as `apps` on the same server can connect to that port too, skip the Settings > Panel access allowlist (enforced by nginx) and set its own `X-Real-IP`, which spreads its login attempts over made-up addresses. The per-account limit (10 failures in 15 minutes) and the password still hold. Planned fix: a firewall rule that refuses loopback connections to port 10000 from the `apps` user (`meta skuid`), or a secret header that only nginx sends.
+- Fixed 2026-12-17: custom nginx directives could write root-owned files anywhere (see MCP server above); a Repository URL of the form `file:///...@x:`, `ext::...@x:` or `--upload-pack=...@x:` passed `is_safe_git_url` and reached root's `git clone`; `getSetupState` and `getFail2banPolicy` answered without a session; 21 RustSec advisories in agent dependencies (rustls, rustls-webpki, h2, openssl, serde_json, zstd, url, libz-sys, crossbeam-epoch, and SQLite through rusqlite 0.44), and a semver ReDoS in the panel's npm tree.
+- Not fixed: RUSTSEC-2026-0620 in `curve25519-dalek` 4.1.3 (through `age`); it affects the AVX-512 backend, which is not built by default, and needs an `age` release on curve25519-dalek 5.
 
 ## Reporting
 

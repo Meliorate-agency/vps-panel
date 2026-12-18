@@ -254,7 +254,7 @@ pub async fn inventory(State(state): State<AppState>) -> AgentResult<Json<Invent
 
 fn row_map(conn: &rusqlite::Connection, sql: &str, key: &str) -> rusqlite::Result<Vec<Map<String, Value>>> {
     let mut st = conn.prepare(sql)?;
-    let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+    let cols: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
     let rows = st.query_map([key], |r| {
         let mut m = Map::new();
         for (i, c) in cols.iter().enumerate() {

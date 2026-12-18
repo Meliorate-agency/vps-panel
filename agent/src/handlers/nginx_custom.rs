@@ -55,7 +55,218 @@ pub fn normalise(raw: &str) -> AgentResult<String> {
         return Err(AgentError::Invalid("custom directives contain a NUL byte".into()));
     }
     check_braces(&text)?;
+    check_directives(&text)?;
     Ok(text)
+}
+
+const LOG_DIR: &str = "/var/log/nginx/";
+
+const REFUSED: &[&str] = &[
+    "include",
+    "load_module",
+    "pid",
+    "user",
+    "env",
+    "lock_file",
+    "working_directory",
+    "ssl_certificate",
+    "ssl_certificate_key",
+    "ssl_trusted_certificate",
+    "ssl_client_certificate",
+    "ssl_crl",
+    "ssl_dhparam",
+    "ssl_password_file",
+    "ssl_session_ticket_key",
+    "ssl_stapling_file",
+    "ssl_ecdh_curve",
+    "ssl_engine",
+    "proxy_ssl_certificate",
+    "proxy_ssl_certificate_key",
+    "proxy_ssl_password_file",
+    "proxy_ssl_trusted_certificate",
+    "proxy_ssl_crl",
+    "grpc_ssl_certificate",
+    "grpc_ssl_certificate_key",
+    "grpc_ssl_password_file",
+    "grpc_ssl_trusted_certificate",
+    "grpc_ssl_crl",
+    "uwsgi_ssl_certificate",
+    "uwsgi_ssl_certificate_key",
+    "uwsgi_ssl_password_file",
+    "uwsgi_ssl_trusted_certificate",
+    "uwsgi_ssl_crl",
+    "google_perftools_profiles",
+];
+
+fn refused_directive(name: &str) -> bool {
+    REFUSED.contains(&name)
+        || name.ends_with("_temp_path")
+        || name.ends_with("_cache_path")
+        || name.starts_with("perl")
+        || name.starts_with("js_")
+        || name.starts_with("lua_")
+        || name.contains("_by_lua")
+        || name.starts_with("ssl_")
+            && (name.ends_with("_file") || name.ends_with("_key") || name.ends_with("_certificate"))
+}
+
+fn log_target_allowed(arg: &str) -> bool {
+    if arg == "off" || arg == "stderr" || arg.starts_with("syslog:") {
+        return true;
+    }
+    let Some(rest) = arg.strip_prefix(LOG_DIR) else {
+        return false;
+    };
+    !rest.is_empty() && !rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn unescape(raw: &[u8]) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            match raw[i + 1] {
+                b'"' | b'\'' | b'\\' => out.push(raw[i + 1]),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                b'n' => out.push(b'\n'),
+                other => {
+                    out.push(b'\\');
+                    out.push(other);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+pub fn statements(text: &str) -> AgentResult<Vec<Vec<String>>> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut depth: i64 = 0;
+    let mut i = 0;
+    let unexpected = |what: &str| AgentError::Invalid(format!("custom directives have an unexpected {what}"));
+    while i < bytes.len() {
+        let c = bytes[i];
+        if is_space(c) {
+            i += 1;
+            continue;
+        }
+        match c {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b';' | b'{' | b'}' => {
+                if c == b'}' && !words.is_empty() {
+                    return Err(unexpected("`}`"));
+                }
+                if c != b'}' && words.is_empty() {
+                    return Err(unexpected(if c == b';' { "`;`" } else { "`{`" }));
+                }
+                if !words.is_empty() {
+                    out.push(std::mem::take(&mut words));
+                }
+                if c == b'{' {
+                    depth += 1;
+                } else if c == b'}' {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(unexpected("`}` that would close the server block"));
+                    }
+                }
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() && bytes[i] != c {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(unexpected("unclosed quote"));
+                }
+                words.push(unescape(&bytes[start..i]));
+                i += 1;
+                if i < bytes.len() && !is_space(bytes[i]) && !matches!(bytes[i], b';' | b'{' | b')') {
+                    return Err(unexpected("character right after a closing quote"));
+                }
+                if i < bytes.len() && bytes[i] == b')' {
+                    i += 1;
+                }
+            }
+            _ => {
+                let start = i;
+                let mut variable = false;
+                while i < bytes.len() {
+                    let ch = bytes[i];
+                    if ch == b'{' && variable {
+                        variable = false;
+                        i += 1;
+                        continue;
+                    }
+                    variable = false;
+                    if ch == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == b'$' {
+                        variable = true;
+                        i += 1;
+                        continue;
+                    }
+                    if is_space(ch) || ch == b';' || ch == b'{' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let end = i.min(bytes.len());
+                words.push(unescape(&bytes[start..end]));
+            }
+        }
+    }
+    if !words.is_empty() {
+        out.push(words);
+    }
+    if depth != 0 {
+        return Err(unexpected("block that is not closed"));
+    }
+    Ok(out)
+}
+
+pub fn check_directives(text: &str) -> AgentResult<()> {
+    for words in statements(text)? {
+        let name = words[0].to_ascii_lowercase();
+        if refused_directive(&name) {
+            return Err(AgentError::Invalid(format!(
+                "`{name}` is not allowed in custom directives: it makes nginx, which starts as root, \
+                 read, write or load files outside the site"
+            )));
+        }
+        if name == "access_log" || name == "error_log" {
+            let target = words.get(1).map(String::as_str).unwrap_or("");
+            if !log_target_allowed(target) {
+                return Err(AgentError::Invalid(format!(
+                    "`{name}` may only write under {LOG_DIR} (or be `off`, `stderr` or `syslog:`): \
+                     nginx opens log files as root"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn check_braces(text: &str) -> AgentResult<()> {
@@ -294,6 +505,53 @@ mod tests {
             clean_nginx_error("nginx: [emerg] unknown directive \"foo\" in /x.conf:3\n"),
             "unknown directive \"foo\" in /x.conf:3"
         );
+    }
+
+    #[test]
+    fn directives_that_reach_files_as_root_are_refused() {
+        for bad in [
+            "access_log /etc/ld.so.preload;",
+            "access_log /var/log/nginx/../../../etc/cron.d/x;",
+            "location / { error_log /root/.ssh/authorized_keys; }",
+            "\"access_log\" /etc/passwd;",
+            "'error_log' /etc/x;",
+            "ACCESS_LOG /etc/x;",
+            "access_log;",
+            "include /etc/shadow;",
+            "client_body_temp_path /etc/sudoers.d;",
+            "proxy_temp_path /etc;",
+            "ssl_certificate_key /etc/shadow;",
+            "ssl_password_file /etc/shadow;",
+            "load_module /tmp/x.so;",
+            "content_by_lua_block { os.execute('id') }",
+            "perl_modules /tmp;",
+            "js_import /tmp/x.js;",
+            "if ($x) { access_log '/etc/x'; }",
+            "add_header X a\"b; access_log /etc/pwn; add_header Y c\"d;",
+            "add_header X a'b; } server { listen 81; } location /z { add_header Y c'd;",
+        ] {
+            assert!(check_directives(bad).is_err(), "{bad} was accepted");
+            assert!(normalise(bad).is_err(), "{bad} was accepted by normalise");
+        }
+    }
+
+    #[test]
+    fn ordinary_directives_and_nginx_logs_pass() {
+        for good in [
+            "client_max_body_size 100m;\ngzip on;",
+            "access_log off;",
+            "access_log /var/log/nginx/shop.access.log combined;",
+            "error_log /var/log/nginx/shop.error.log warn;",
+            "error_log stderr;",
+            "access_log syslog:server=127.0.0.1;",
+            "location /api/ { proxy_read_timeout 600s; add_header X-A \"b; c\"; }",
+            "# access_log /etc/x;\nadd_header X-Note \"access_log /etc/x\";",
+            "ssl_protocols TLSv1.2 TLSv1.3;",
+            "rewrite \"^/(\\d{2})$\" /$1 last;",
+            "location ~ ^/a/(?<n>[0-9]+)$ { return 200 ${n}; }",
+        ] {
+            assert!(check_directives(good).is_ok(), "{good} was refused");
+        }
     }
 
     #[test]

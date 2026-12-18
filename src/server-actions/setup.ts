@@ -2,7 +2,7 @@
 
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
-import { requireAdmin } from "@/lib/auth";
+import { requireAdmin, requireSession } from "@/lib/auth";
 import { getSetting, setSetting } from "@/lib/settings";
 import { agent } from "@/lib/agent";
 import { writeAudit } from "@/lib/audit";
@@ -23,6 +23,7 @@ export type SetupState = {
 };
 
 export async function getSetupState(): Promise<SetupState> {
+  await requireSession();
   const complete = getSetting(COMPLETE_KEY, "false") === "true";
   const raw = getSetting(STEP_KEY, SETUP_STEPS[0]);
   const step = (SETUP_STEPS as readonly string[]).includes(raw)
@@ -96,6 +97,7 @@ export async function getFail2banPolicy(): Promise<{
   maxretry: number;
   jails: string[];
 }> {
+  await requireSession();
   const raw = getSetting(POLICY_KEY, "");
   if (!raw) {
     return {

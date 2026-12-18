@@ -1087,18 +1087,30 @@ fn misused_alias_hint(repo_url: &str) -> Option<String> {
 }
 
 fn is_safe_git_url(url: &str) -> bool {
-    if url.is_empty() || url.len() > 1024 {
+    if url.is_empty() || url.len() > 1024 || url.starts_with('-') {
         return false;
     }
     if url
         .chars()
-        .any(|c| c == ' ' || c == ';' || c == '|' || c == '&' || c == '$' || c == '`' || c == '\n')
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '|' | '&' | '$' | '`' | '\\'))
     {
         return false;
     }
-    url.starts_with("https://")
-        || url.starts_with("http://")
-        || (url.contains('@') && url.contains(':') && !url.starts_with('/'))
+    if let Some(rest) = ["https://", "http://", "ssh://"].iter().find_map(|p| url.strip_prefix(p)) {
+        return !rest.is_empty() && !rest.starts_with('-');
+    }
+    let Some((user_host, path)) = url.split_once(':') else {
+        return false;
+    };
+    let Some((user, host)) = user_host.split_once('@') else {
+        return false;
+    };
+    let word = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    word(user) && word(host) && !path.is_empty() && !path.starts_with('-') && !path.starts_with(':')
 }
 
 const NPM_STEP_LIMIT: Duration = Duration::from_secs(docker_apps::BUILD_TIMEOUT_SECS);
@@ -3174,7 +3186,22 @@ ExecStart=/usr/bin/npm start
         ] {
             assert!(check_repo_url(ok).is_ok(), "{ok} should be accepted");
         }
-        for bad in ["", "/root/repo", "file:///root/repo", "ext::sh -c id", "git://host/repo", "my-alias@github.com:owner/repo.git"] {
+        for bad in [
+            "",
+            "/root/repo",
+            "file:///root/repo",
+            "ext::sh -c id",
+            "git://host/repo",
+            "my-alias@github.com:owner/repo.git",
+            "file:///root/repo@x:",
+            "ext::/srv/apps/x/run@x:y",
+            "fd::3@x:y",
+            "--upload-pack=/srv/apps/x/run@x:y",
+            "-uX@x:y",
+            "git@host:--upload-pack=x",
+            "https://-oProxyCommand=x",
+            "git@host:/path\\x",
+        ] {
             assert!(check_repo_url(bad).is_err(), "{bad:?} should be refused");
         }
     }
