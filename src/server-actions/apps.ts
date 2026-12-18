@@ -440,7 +440,6 @@ export async function updateAllAppsAction(): Promise<
       result: "ok",
       message: res.added.length ? `queued: ${res.added.join(", ")}` : "nothing new to queue",
     });
-    revalidatePath("/apps");
     return { ok: true, taskId: res.task_id, added: res.added };
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -463,7 +462,6 @@ export async function updateSelectedAppsAction(names: string[]): Promise<
       result: "ok",
       message: res.added.length ? `queued in order: ${res.added.join(", ")}` : "already in the queue",
     });
-    revalidatePath("/apps");
     return { ok: true, taskId: res.task_id, added: res.added };
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);

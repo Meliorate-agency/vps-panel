@@ -21,11 +21,54 @@ export default function UpdateQueueStrip({
   dismissedTaskId: string;
   canManage: boolean;
 }) {
-  const { queue, setQueue } = useUpdateQueue();
+  const { queue, setQueue, starting, setStarting } = useUpdateQueue();
   const [dismissed, setDismissed] = useState(dismissedTaskId);
   const [error, setError] = useState<string | null>(null);
   const [stopping, startStop] = useTransition();
   const running = queue?.running ?? false;
+
+  if (starting && (starting.error || !running)) {
+    const n = starting.names?.length ?? 0;
+    const what = starting.names === null ? "all apps" : `${n} selected ${n === 1 ? "app" : "apps"}`;
+    return (
+      <div className={`${styles.strip} ${starting.error ? styles.failed : styles.running}`} role="status" aria-live="polite">
+        <div className={styles.row}>
+          {!starting.error && <span className={styles.spinner} aria-hidden="true" />}
+          <div className={styles.text}>
+            {starting.error ? (
+              <>
+                <strong>Could not start the update queue:</strong> {starting.error}
+              </>
+            ) : (
+              <>
+                <strong>Starting the update queue</strong> for {what}...
+                {starting.names && starting.names.length > 0 && (
+                  <span className={styles.dim}>
+                    {" "}
+                    {starting.names.slice(0, 4).join(", ")}
+                    {starting.names.length > 4 ? `, +${starting.names.length - 4} more` : ""}.
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+          {starting.error && (
+            <div className={styles.buttons}>
+              <button
+                type="button"
+                className={styles.close}
+                onClick={() => setStarting(null)}
+                aria-label="Dismiss"
+                title="Dismiss"
+              >
+                ×
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (!queue || !queue.task_id) return null;
   if (!running && (queue.done.length === 0 || dismissed === queue.task_id)) return null;
@@ -78,6 +121,9 @@ export default function UpdateQueueStrip({
                   Next: {queue.waiting.slice(0, 4).join(", ")}
                   {queue.waiting.length > 4 ? `, +${queue.waiting.length - 4} more` : ""}.
                 </span>
+              )}
+              {starting?.names && starting.names.length > 0 && (
+                <span className={styles.dim}> Adding {starting.names.join(", ")} to the queue...</span>
               )}
             </>
           ) : (

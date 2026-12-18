@@ -1,11 +1,11 @@
 "use client";
 
-import { createContext, useContext, useState, useTransition } from "react";
-import { useRouter } from "next/navigation";
+import { createContext, useContext, useState } from "react";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import pageStyles from "@/components/page.module.css";
 import { updateSelectedAppsAction } from "@/server-actions/apps";
 import styles from "./AppSelection.module.css";
+import { useStartUpdateQueue, useUpdateQueue } from "./UpdateQueueContext";
 
 type Selection = {
   order: string[];
@@ -45,26 +45,17 @@ export function SelectAppBox({ appName }: { appName: string }) {
 
 export function UpdateSelectedButton({ validNames, running }: { validNames: string[]; running: boolean }) {
   const sel = useContext(SelectionContext);
-  const router = useRouter();
+  const startQueue = useStartUpdateQueue();
+  const { starting } = useUpdateQueue();
   const [open, setOpen] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [pending, startTransition] = useTransition();
   if (!sel) return null;
   const names = sel.order.filter((n) => validNames.includes(n));
   if (names.length === 0) return null;
 
   const start = () => {
-    setError(null);
-    startTransition(async () => {
-      const res = await updateSelectedAppsAction(names);
-      if (!res.ok) {
-        setError(res.error);
-        return;
-      }
-      setOpen(false);
-      sel.clear();
-      router.refresh();
-    });
+    setOpen(false);
+    sel.clear();
+    startQueue(names, () => updateSelectedAppsAction(names));
   };
 
   return (
@@ -72,10 +63,8 @@ export function UpdateSelectedButton({ validNames, running }: { validNames: stri
       <button
         type="button"
         className={pageStyles.btnGhost}
-        onClick={() => {
-          setError(null);
-          setOpen(true);
-        }}
+        onClick={() => setOpen(true)}
+        disabled={!!starting && !starting.error}
         title="Check the selected apps in the order you picked them and update the ones with something new"
       >
         Update selected ({names.length})
@@ -87,7 +76,6 @@ export function UpdateSelectedButton({ validNames, running }: { validNames: stri
         open={open}
         title={`Update ${names.length} selected ${names.length === 1 ? "app" : "apps"}?`}
         confirmLabel="Update selected"
-        pending={pending}
         onConfirm={start}
         onCancel={() => setOpen(false)}
       >
@@ -108,11 +96,6 @@ export function UpdateSelectedButton({ validNames, running }: { validNames: stri
           One whose new version fails to build or does not come up is put back on its previous build, and the queue goes
           on with the next app. You can stop the queue after the app in progress.
         </p>
-        {error && (
-          <div className={pageStyles.error} style={{ marginTop: 10 }}>
-            {error}
-          </div>
-        )}
       </ConfirmDialog>
     </>
   );

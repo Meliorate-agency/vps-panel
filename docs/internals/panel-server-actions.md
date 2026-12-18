@@ -102,11 +102,11 @@ One-click "pull latest + reinstall + restart" for a panel-managed app. Wraps `ag
 
 ### `updateAllAppsAction`
 
-Update all: the agent checks every app one at a time and updates each one that has something new (new commits, a newer image), never two at once. A queue that is already running keeps going; apps not in it yet join it. Audit message lists the queued apps or says `nothing new to queue`.
+Update all: the agent checks every app one at a time and updates each one that has something new (new commits, a newer image), never two at once. A queue that is already running keeps going; apps not in it yet join it. Audit message lists the queued apps or says `nothing new to queue`. No `revalidatePath`: the client refreshes on its own after the start, so the action answers without waiting for a page re-render.
 
 ### `updateSelectedAppsAction`
 
-Update selected: the same queue as Update all, but only for the apps ticked on `/apps`, in the order they were ticked (`agent.apps.updateAll(names)`; the agent keeps that order and rejects a name it does not manage). Admin only. If a queue is already running, the apps join the end of it. Audit action `apps.update_selected`.
+Update selected: the same queue as Update all, but only for the apps ticked on `/apps`, in the order they were ticked (`agent.apps.updateAll(names)`; the agent keeps that order and rejects a name it does not manage). Admin only. If a queue is already running, the apps join the end of it. Audit action `apps.update_selected`. No `revalidatePath`, same reason as Update all.
 
 ### `appUpdateQueueAction`, `stopAppUpdateQueueAction`, `dismissUpdateAllResultAction`
 
