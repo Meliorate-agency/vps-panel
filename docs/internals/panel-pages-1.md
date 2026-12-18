@@ -283,13 +283,13 @@ A checkbox-like button in each panel app's row: empty when not selected, filled 
 
 ### `UpdateSelectedButton`
 
-Shown in the header next to Update all once something is selected: "Update selected (N)" plus "Clear". It confirms with the numbered list, then calls `updateSelectedAppsAction` with the names in order; progress shows in `UpdateQueueStrip` like Update all. Names no longer in the list (`validNames`, the panel apps) are dropped.
+Shown in the header next to Update all once something is selected: "Update selected (N)" plus "Clear". It confirms with the numbered list, then closes the dialog, clears the selection and starts the queue through `useStartUpdateQueue` (so the strip shows a loader at once); progress shows in `UpdateQueueStrip` like Update all. Disabled while a start is in flight. Names no longer in the list (`validNames`, the panel apps) are dropped.
 
 ## `src/app/(panel)/apps/UpdateAllButton.tsx`
 
 ### `UpdateAllButton`
 
-"Update all" in the `/apps` header: the agent checks the apps one at a time and updates each one that has something new, never two at once. The queue's progress is shown by `UpdateQueueStrip`, below the header; the page refresh after starting hands it the running queue.
+"Update all" in the `/apps` header: the agent checks the apps one at a time and updates each one that has something new, never two at once. Confirming closes the dialog and starts the queue through `useStartUpdateQueue`, so the strip shows a loader at once. The queue's progress is shown by `UpdateQueueStrip`, below the header. The button is disabled while a queue runs or a start is in flight.
 
 ## `src/app/(panel)/apps/UpdateQueueContext.tsx`
 
@@ -297,17 +297,21 @@ The live update queue shared by the `/apps` page. `AppsPage` wraps everything in
 
 ### `UpdateQueueProvider`
 
-Holds the queue and follows the agent every 2 s while it runs (`appUpdateQueueAction`); when it ends it refreshes the page so the Updates column shows the new state. A page refresh that hands down a newer queue (Update all or Update selected started) replaces the local one (`seenInitial`).
+Holds the queue and follows the agent every 2 s while it runs (`appUpdateQueueAction`); when it ends it refreshes the page so the Updates column shows the new state. A page refresh that hands down a newer queue (Update all or Update selected started) replaces the local one (`seenInitial`). Also holds `starting` (`{ names, error }`, `names` null for Update all) between the click and the agent's answer.
+
+### `useStartUpdateQueue`
+
+Returns `(names, run)`: sets `starting` right away, runs the server action, and on success fetches the queue (`appUpdateQueueAction`), stores it (which starts the polling), clears `starting` and refreshes the page in the background. On failure it keeps `starting` with the error so the strip can show it. Exists so the banner appears instantly instead of after the action and page re-render (a few seconds).
 
 ### `QueueAwareUpdates`
 
-Wraps a panel app's Updates cell. While a queue runs, the app's queue state replaces the cell (commits behind or the update check): `checking` or `updating` with a spinner for the app in progress, `queued #N` (its place among the apps still waiting) for one that waits, and its result (`updated`, `up to date`, `update failed`, `skipped`) once done, until the page refresh at the end. With no queue running, or an app not in it, the normal cell shows.
+Wraps a panel app's Updates cell. While a queue runs, the app's queue state replaces the cell (commits behind or the update check): `checking` or `updating` with a spinner for the app in progress, `queued #N` (its place among the apps still waiting) for one that waits, and its result (`updated`, `up to date`, `update failed`, `skipped`) once done, until the page refresh at the end. With no queue running, or an app not in it, the normal cell shows. While a start is in flight, the apps being added (all, for Update all) show `queued`.
 
 ## `src/app/(panel)/apps/UpdateQueueStrip.tsx`
 
 ### `UpdateQueueStrip`
 
-The update queue on `/apps` (started by Update all or Update selected): which app is being checked or updated, which wait, and what happened to the ones done. It reads the queue from `UpdateQueueProvider`, which follows the agent while the queue runs. The last run's result stays until it is dismissed (remembered in `panel.db`) or the next run starts.
+The update queue on `/apps` (started by Update all or Update selected): which app is being checked or updated, which wait, and what happened to the ones done. It reads the queue from `UpdateQueueProvider`, which follows the agent while the queue runs. The last run's result stays until it is dismissed (remembered in `panel.db`) or the next run starts. While `starting` is set and no queue runs, it shows "Starting the update queue for ..." with a spinner instead (or the start error, dismissable); if a queue already runs, the running strip gets an "Adding ... to the queue" line.
 
 - `notable`: up-to-date apps are only counted; the rest (results other than `up_to_date`) get a line each.
 

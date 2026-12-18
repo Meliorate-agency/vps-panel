@@ -9,9 +9,13 @@ import styles from "./UpdateQueueStrip.module.css";
 
 const POLL_MS = 2000;
 
+export type QueueStart = { names: string[] | null; error: string | null };
+
 type QueueState = {
   queue: AppUpdateQueue | null;
   setQueue: (q: AppUpdateQueue) => void;
+  starting: QueueStart | null;
+  setStarting: (s: QueueStart | null) => void;
 };
 
 const QueueContext = createContext<QueueState | null>(null);
@@ -32,6 +36,7 @@ export function UpdateQueueProvider({
   const router = useRouter();
   const [queue, setQueue] = useState(initial);
   const [seenInitial, setSeenInitial] = useState(initial);
+  const [starting, setStarting] = useState<QueueStart | null>(null);
 
   if (initial !== seenInitial) {
     setSeenInitial(initial);
@@ -62,7 +67,7 @@ export function UpdateQueueProvider({
     };
   }, [running, router]);
 
-  return <QueueContext.Provider value={{ queue, setQueue }}>{children}</QueueContext.Provider>;
+  return <QueueContext.Provider value={{ queue, setQueue, starting, setStarting }}>{children}</QueueContext.Provider>;
 }
 
 const DONE_BADGE: Record<AppUpdateOutcome["result"], { text: string; tone: "ok" | "danger" | "muted" }> = {
@@ -75,6 +80,17 @@ const DONE_BADGE: Record<AppUpdateOutcome["result"], { text: string; tone: "ok" 
 export function QueueAwareUpdates({ appName, children }: { appName: string; children: React.ReactNode }) {
   const ctx = useContext(QueueContext);
   const queue = ctx?.queue;
+  const starting = ctx?.starting;
+  if (starting && !starting.error && (starting.names === null || starting.names.includes(appName))) {
+    const waitingNow = queue?.running && (queue.current?.name === appName || queue.waiting.includes(appName));
+    if (!waitingNow) {
+      return (
+        <span title="Joining the update queue">
+          <StatusBadge text="queued" tone="info" />
+        </span>
+      );
+    }
+  }
   if (!queue?.running) return <>{children}</>;
 
   if (queue.current?.name === appName) {
@@ -103,4 +119,26 @@ export function QueueAwareUpdates({ appName, children }: { appName: string; chil
     );
   }
   return <>{children}</>;
+}
+
+export function useStartUpdateQueue() {
+  const { setQueue, setStarting } = useUpdateQueue();
+  const router = useRouter();
+  return (names: string[] | null, run: () => Promise<{ ok: true } | { ok: false; error: string }>) => {
+    setStarting({ names, error: null });
+    void (async () => {
+      const res = await run().catch((e: unknown) => ({
+        ok: false as const,
+        error: e instanceof Error ? e.message : String(e),
+      }));
+      if (!res.ok) {
+        setStarting({ names, error: res.error });
+        return;
+      }
+      const q = await appUpdateQueueAction().catch(() => null);
+      if (q?.ok) setQueue(q.queue);
+      setStarting(null);
+      router.refresh();
+    })();
+  };
 }
