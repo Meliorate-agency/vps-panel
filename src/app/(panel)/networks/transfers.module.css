@@ -136,6 +136,15 @@
   color: var(--text-dim);
 }
 
+.cutoverNote {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0;
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
 .actions {
   display: flex;
   flex-wrap: wrap;

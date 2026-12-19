@@ -89,6 +89,21 @@ servers (from the agent's `ns-pair`); A keeps them in `cutover_json`.
   (`planDns`). Records pointing anywhere else are left alone. The changes are kept in `cutover_json.dns`, so
   `pointDnsBack` can set exactly those records back (only where they still hold B's address). Names with no
   record here are reported. When a zone moved too, the card shows B's name servers to set at the registrar.
+- Every enabled A/AAAA record in a zone that moved (and was installed on B) and holds the source's address is
+  changed too, whatever its name (`movedZones`, the `wholeZones` argument of `planDns`): these are the same records
+  B's import moved to its own address, so this server's copy answers like B's while the registrar still delegates
+  the domain here.
+- Temporary redirect until the name servers change (Adrian, 2026-12-19): the Confirm step of the wizard offers a
+  tick, off by default and shown only when a zone moves, "Redirect … from here until the registrar changes the name
+  servers". It is kept as `cutover_json.autoDns` from the moment the request is sent. `tickCutover` runs `pointDns`
+  by itself (`autoRedirect`, audit line marked "redirect until the name servers change") as soon as the transfer is
+  `done` and B's address is known, and stores `autoDnsAt` / `autoDnsError`. `setRedirect(id, on)` turns it on or
+  off: on an unfinished transfer it only sets the flag, on a finished one it runs `pointDns` or `pointDnsBack` now
+  (audit `transfer.redirect_dns`).
+- Name server watch: while records are redirected and B's name servers are known, `tickCutover` asks 1.1.1.1 and
+  8.8.8.8 for the NS of every moved zone at most every 15 minutes (`watchNs`). A zone whose NS are all B's goes
+  into `nsMoved` (audit `transfer.ns_moved`); the card shows "Waiting for registrar" or "Name servers changed" per
+  zone. Nothing is changed automatically after that: removing the zone here stays with Remove from old server.
 - `removeFromOld`: sends `removalManifest` (the transferred items minus those B did not install; zones only when
   ticked) to the agent's `/transfers/remove`. `tickCutover` (in the driver) records when it finished.
 - Audit lines: `transfer.point_dns`, `transfer.point_dns_back`, `transfer.mail_sync`, `transfer.remove_source`.
@@ -96,7 +111,8 @@ servers (from the agent's `ns-pair`); A keeps them in `cutover_json`.
 ## `src/app/(panel)/networks/CutoverPanel.tsx`
 
 The "Switch over to …" steps on a finished outgoing card: how to test on B before DNS changes (a `curl
---resolve` line), Point DNS at new server / Point again / Point back here with the records that changed, Sync mail
+--resolve` line), Point DNS at new server / Point again / Point back here with the records that changed, the automatic redirect's
+state and, per moved zone, whether the registrar points at B yet, Sync mail
 again with the last syncs, and Remove from old server: lists what goes, an optional tick for moved zones, password
 and 2FA code. Steps that make no sense after the removal are hidden.
 
@@ -114,7 +130,7 @@ the agent's `/transfers/bundles/<name>` through the relay. `snapshot-pull` refus
 ## `src/server-actions/transfers.ts`
 
 `loadTransferInventoryAction` (the agent's inventory, the target's name and URL, whether 2FA is needed),
-`checkTransferAction` (plan plus B's preflight check), `sendTransferAction` (password and 2FA with the same rate
+`checkTransferAction` (plan plus B's preflight check), `sendTransferAction` (with `redirectDns`; password and 2FA with the same rate
 limit as Server reset, then `send`), `acceptTransferAction`, `declineTransferAction`, `retryTransferAction`,
 `discardTransferAction`, and for the switch-over `pointDnsAction`, `pointDnsBackAction`, `syncMailAction` and
 `removeFromOldAction` (password and 2FA, own rate limit bucket). All need an admin.
@@ -132,7 +148,8 @@ limit as Server reset, then `send`), `acceptTransferAction`, `declineTransferAct
 - Check: every item of the manifest with B's verdict and reason. Items the person did not tick but that came along
   (an app's deploy key, a site's app) are marked "included". Per app: stop it during the copy, and leave it stopped
   afterwards (the second implies the first). Continue is off when B can accept nothing.
-- Confirm: password and 2FA code, then "Request sent" with what happens next.
+- Confirm: the redirect tick when a zone moves (off by default, see `cutover.ts`), password and 2FA code, then
+  "Request sent" with what happens next.
 
 The footer stays at the bottom of the screen on phones (`sticky`).
 
@@ -150,6 +167,9 @@ already refreshes itself every 10 s (`AutoRefresh`), so states move on without a
 `transfers.inventory` (read-only): what this server can transfer. `transfers.list` (read-only): outgoing and
 incoming transfers with results and, for finished outgoing ones, the switch-over state. Starting a transfer,
 pointing DNS and removing stay with a person in the panel.
+`transfers.redirect_dns` (full keys only) takes `id` and `on` and calls `setRedirect` with "MCP" in the audit line;
+`transfers.list` shows `redirect_until_ns_change` on outgoing transfers and a `redirect` block (on, applied_at,
+error, name_servers_changed, waiting_for_registrar) in the switch-over state.
 `transfers.accept` and `transfers.decline` (full keys only) take the id; they do the same as the buttons, with
 "MCP" in the audit line.
 

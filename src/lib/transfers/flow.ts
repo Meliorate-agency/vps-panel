@@ -105,7 +105,7 @@ export async function preflight(
   }
 }
 
-export async function send(networkId: string, to: string, selection: TransferSelection, userId: number | null): Promise<string> {
+export async function send(networkId: string, to: string, selection: TransferSelection, userId: number | null, redirectDns = false): Promise<string> {
   const { net, member } = peerOf(networkId, to);
   const id = newTransferId();
   const manifest = await plan(selection, id);
@@ -125,6 +125,7 @@ export async function send(networkId: string, to: string, selection: TransferSel
     createdBy: userId,
     expiresAt: Date.now() + REQUEST_TTL_MS,
   });
+  if (redirectDns && manifest.zones.length) updateTransfer(id, "out", { cutover_json: JSON.stringify({ autoDns: true }) });
   try {
     const data = await call<{ check?: TransferCheck }>(member, "/api/peer/transfer/request", body);
     if (data.check) updateTransfer(id, "out", { check_json: JSON.stringify(data.check) });

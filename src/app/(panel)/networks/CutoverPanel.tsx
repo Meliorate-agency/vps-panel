@@ -64,12 +64,14 @@ export default function CutoverPanel({ id, peer, c, act }: { id: string; peer: s
         </li>
         <li>
           <strong>Point DNS at {peer}.</strong>{" "}
-          {c.names.length === 0 ? (
+          {c.names.length === 0 && c.zonesMoved.length === 0 ? (
             "Nothing with a name moved."
           ) : (
             <>
-              Changes the A/AAAA records of {c.names.join(", ")} that point at this server to {[c.ipv4, c.ipv6].filter(Boolean).join(" and ")}, in the
-              zones this server hosts. Traffic moves within the records&apos; TTL.
+              Changes the A/AAAA records {c.names.length > 0 && <>of {c.names.join(", ")} </>}
+              {c.zonesMoved.length > 0 && <>{c.names.length > 0 ? "and every record " : ""}in the moved zone{c.zonesMoved.length > 1 ? "s" : ""} </>}
+              that point at this server to {[c.ipv4, c.ipv6].filter(Boolean).join(" and ")}, in the zones this server hosts. Traffic moves within the
+              records&apos; TTL.
               {c.zonesMoved.length > 0 && (
                 <>
                   {" "}
@@ -78,6 +80,25 @@ export default function CutoverPanel({ id, peer, c, act }: { id: string; peer: s
                 </>
               )}
             </>
+          )}
+          {c.autoDns && (
+            <div className={local.cutoverNote}>
+              {c.autoDnsAt
+                ? c.autoDnsError
+                  ? `The automatic redirect did not finish: ${c.autoDnsError}`
+                  : `Redirected automatically when ${peer} finished installing, until the registrar changes the name servers.`
+                : `Redirects automatically as soon as ${peer}'s address is known.`}
+            </div>
+          )}
+          {c.zonesMoved.length > 0 && c.dns.length > 0 && c.ns.length > 0 && (
+            <div className={local.cutoverNote}>
+              {c.zonesMoved.map((z) => (
+                <div key={z}>
+                  <StatusBadge text={c.nsMoved.includes(z) ? "Name servers changed" : "Waiting for registrar"} tone={c.nsMoved.includes(z) ? "ok" : "info"} /> {z}
+                  {c.nsMoved.includes(z) ? `: ${peer} answers for it now, the redirect here is no longer used.` : ""}
+                </div>
+              ))}
+            </div>
           )}
           {c.dns.length > 0 && (
             <ul className={local.notes}>
@@ -89,7 +110,7 @@ export default function CutoverPanel({ id, peer, c, act }: { id: string; peer: s
             </ul>
           )}
           <div className={local.actions}>
-            {c.names.length > 0 && !removed && (
+            {(c.names.length > 0 || c.zonesMoved.length > 0) && !removed && (
               <button type="button" className={styles.btn} disabled={pending} onClick={() => run(() => act.pointDns(id), (r: { changed: number; missing: string[] }) => `${r.changed} record(s) changed.${r.missing.length ? ` No record here pointed ${r.missing.join(", ")} at this server.` : ""}`)}>
                 {c.dnsAt ? "Point DNS again" : "Point DNS at new server"}
               </button>

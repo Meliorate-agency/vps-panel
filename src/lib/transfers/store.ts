@@ -178,6 +178,11 @@ export const EMPTY_CUTOVER: CutoverState = {
   removeTaskId: null,
   removeState: null,
   removedAt: null,
+  autoDns: false,
+  autoDnsAt: null,
+  autoDnsError: null,
+  nsCheckedAt: null,
+  nsMoved: [],
 };
 
 export function parseCutover(row: TransferRow): CutoverState {
