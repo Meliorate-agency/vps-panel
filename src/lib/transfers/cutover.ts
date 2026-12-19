@@ -1,8 +1,9 @@
 import "server-only";
+import { Resolver } from "node:dns/promises";
 import { agent, type RecordRow } from "../agent";
 import { writeAudit } from "../audit";
 import { TransferError, errText } from "./flow";
-import { getTransfer, movedNames, parseCutover, parseManifest, parseResults, rowsInState, updateTransfer, type TransferRow } from "./store";
+import { ACTIVE_OUT, getTransfer, movedNames, parseCutover, parseManifest, parseResults, rowsInState, updateTransfer, type TransferRow } from "./store";
 import type { CutoverState, DnsChange, TransferManifest } from "./types";
 
 function doneRow(id: string): TransferRow {
@@ -33,14 +34,16 @@ export function planDns(
   records: { zone: string; rows: RecordRow[] }[],
   from: { ipv4: string | null; ipv6: string | null },
   to: { ipv4: string | null; ipv6: string | null },
+  wholeZones: string[] = [],
 ): { changes: DnsChange[]; missing: string[] } {
   const wanted = new Set(names.map(bare));
+  const whole = new Set(wholeZones.map(bare));
   const changes: DnsChange[] = [];
   const touched = new Set<string>();
   for (const { zone, rows } of records) {
     for (const r of rows) {
       const name = bare(r.name);
-      if (!wanted.has(name) || r.disabled) continue;
+      if ((!wanted.has(name) && !whole.has(bare(zone))) || r.disabled) continue;
       if (r.type === "A" && from.ipv4 && to.ipv4 && r.content === from.ipv4) {
         changes.push({ id: r.id, zone, name, type: "A", from: r.content, to: to.ipv4 });
         touched.add(name);
@@ -53,26 +56,32 @@ export function planDns(
   return { changes, missing: [...wanted].filter((n) => !touched.has(n)) };
 }
 
-export async function pointDns(id: string, actorId: number | null): Promise<{ changed: number; missing: string[] }> {
+export function movedZones(m: TransferManifest, skipped: Record<string, string>): string[] {
+  return m.zones.filter((z) => skipped[`zone:${z.name}`] === undefined).map((z) => bare(z.name));
+}
+
+export async function pointDns(id: string, actorId: number | null, auto = false): Promise<{ changed: number; missing: string[] }> {
   const row = doneRow(id);
   const c = parseCutover(row);
   if (c.removedAt) throw new TransferError("the items were removed from this server already");
   if (!c.ipv4 && !c.ipv6) throw new TransferError("the other server's address is not known yet; wait a few seconds and try again");
   const m = parseManifest(row);
-  const names = movedNames(m, parseResults(row).skipped);
+  const skipped = parseResults(row).skipped;
+  const names = movedNames(m, skipped);
   const zones = (await agent.dns.listZones().catch((e) => {
     throw new TransferError(errText(e));
   })).map((z) => z.name);
-  const byZone = new Map<string, string[]>();
+  const whole = movedZones(m, skipped).filter((z) => zones.some((h) => bare(h) === z));
+  const scan = new Set<string>(whole);
   for (const n of names) {
     const z = zoneFor(n, zones);
-    if (z) byZone.set(z, [...(byZone.get(z) ?? []), n]);
+    if (z) scan.add(z);
   }
   const records: { zone: string; rows: RecordRow[] }[] = [];
-  for (const z of byZone.keys()) {
+  for (const z of scan) {
     records.push({ zone: z, rows: await agent.dns.listRecords(z).catch(() => []) });
   }
-  const { changes, missing } = planDns(names, records, m.source, { ipv4: c.ipv4, ipv6: c.ipv6 });
+  const { changes, missing } = planDns(names, records, m.source, { ipv4: c.ipv4, ipv6: c.ipv6 }, whole);
   const done: DnsChange[] = [];
   const errors: string[] = [];
   for (const ch of changes) {
@@ -91,7 +100,7 @@ export async function pointDns(id: string, actorId: number | null): Promise<{ ch
     target: row.peer_url,
     request: done.map((d) => `${d.name} ${d.type} ${d.from} -> ${d.to}`),
     result: errors.length ? "error" : "ok",
-    message: `transfer ${id}: ${done.length} record(s) now point at ${row.peer_name}${errors.length ? `; failed: ${errors.join("; ")}` : ""}`,
+    message: `transfer ${id}: ${auto ? "redirect until the name servers change: " : ""}${done.length} record(s) now point at ${row.peer_name}${errors.length ? `; failed: ${errors.join("; ")}` : ""}`,
   });
   if (errors.length) throw new TransferError(`${done.length} record(s) changed, but: ${errors.join("; ")}`);
   return { changed: done.length, missing };
@@ -170,10 +179,96 @@ export async function removeFromOld(id: string, withZones: boolean, actorId: num
   return taskId;
 }
 
+export async function setRedirect(id: string, on: boolean, actorId: number | null, via = "panel"): Promise<{ state: string; redirect: boolean; changed: number }> {
+  const row = getTransfer(id, "out");
+  if (!row || row.kind !== "transfer") throw new TransferError("no outgoing transfer with that id");
+  const m = parseManifest(row);
+  const zones = row.state === "done" ? movedZones(m, parseResults(row).skipped) : m.zones.map((z) => z.name);
+  if (on && !zones.length) throw new TransferError("this transfer moves no DNS zone");
+  const c = parseCutover(row);
+  let changed = 0;
+  if (ACTIVE_OUT.includes(row.state)) {
+    updateTransfer(id, "out", { cutover_json: JSON.stringify({ ...c, autoDns: on }) }, ACTIVE_OUT);
+  } else if (row.state === "done") {
+    if (on) {
+      changed = (await pointDns(id, actorId, true)).changed;
+      const fresh = getTransfer(id, "out")!;
+      save(fresh, { ...parseCutover(fresh), autoDns: true, autoDnsAt: Date.now(), autoDnsError: null });
+    } else {
+      if (c.dns.length) changed = await pointDnsBack(id, actorId);
+      const fresh = getTransfer(id, "out")!;
+      save(fresh, { ...parseCutover(fresh), autoDns: false });
+    }
+  } else {
+    throw new TransferError(`the transfer is ${row.state}`);
+  }
+  writeAudit({
+    actorId,
+    action: "transfer.redirect_dns",
+    target: row.peer_url,
+    result: "ok",
+    message: `transfer ${id}: redirect until the name servers change ${on ? "on" : "off"} (${via})${changed ? `, ${changed} record(s) changed` : ""}`,
+  });
+  return { state: row.state, redirect: on, changed };
+}
+
+const NS_CHECK_MS = 15 * 60 * 1000;
+
+export function delegatedTo(found: string[], ns: string[]): boolean {
+  const want = new Set(ns.map(bare));
+  return found.length > 0 && found.every((n) => want.has(bare(n)));
+}
+
+async function lookupNs(zone: string): Promise<string[]> {
+  const r = new Resolver({ timeout: 5000, tries: 2 });
+  r.setServers(["1.1.1.1", "8.8.8.8"]);
+  return r.resolveNs(zone).catch(() => []);
+}
+
+async function autoRedirect(row: TransferRow): Promise<void> {
+  let error: string | null = null;
+  try {
+    await pointDns(row.id, null, true);
+  } catch (e) {
+    error = errText(e);
+  }
+  const fresh = getTransfer(row.id, "out");
+  if (fresh) save(fresh, { ...parseCutover(fresh), autoDnsAt: Date.now(), autoDnsError: error });
+}
+
+async function watchNs(row: TransferRow, zones: string[]): Promise<void> {
+  const c = parseCutover(row);
+  const moved = new Set(c.nsMoved);
+  for (const z of zones) {
+    if (!moved.has(z) && delegatedTo(await lookupNs(z), c.ns)) moved.add(z);
+  }
+  const fresh = getTransfer(row.id, "out");
+  if (fresh) save(fresh, { ...parseCutover(fresh), nsCheckedAt: Date.now(), nsMoved: [...moved].sort() });
+  const added = [...moved].filter((z) => !c.nsMoved.includes(z));
+  if (added.length) {
+    writeAudit({
+      actorId: null,
+      action: "transfer.ns_moved",
+      target: row.peer_url,
+      result: "ok",
+      message: `transfer ${row.id}: the registrar now points ${added.join(", ")} at ${row.peer_name}'s name servers`,
+    });
+  }
+}
+
 export async function tickCutover(): Promise<void> {
   for (const row of rowsInState("out", ["done"])) {
     if (row.kind !== "transfer") continue;
     const c = parseCutover(row);
+    if (c.autoDns && !c.autoDnsAt && !c.removedAt && c.removeState !== "running" && (c.ipv4 || c.ipv6)) {
+      await autoRedirect(row);
+      continue;
+    }
+    const zones = movedZones(parseManifest(row), parseResults(row).skipped);
+    const waiting = zones.filter((z) => !c.nsMoved.includes(z));
+    if (c.dns.length && c.ns.length && waiting.length && !c.removedAt && c.removeState !== "running" && Date.now() - (c.nsCheckedAt ?? 0) > NS_CHECK_MS) {
+      await watchNs(row, waiting);
+    }
     if (c.removeState !== "running" || !c.removeTaskId) continue;
     const t = await agent.tasks.get(c.removeTaskId).catch(() => null);
     if (t && (t.status === "pending" || t.status === "running")) continue;

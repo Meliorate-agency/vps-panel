@@ -1,7 +1,8 @@
 import "server-only";
 import { agent } from "@/lib/agent";
 import { accept, decline, incomingForMcp } from "@/lib/transfers/flow";
-import { listTransfers, toView } from "@/lib/transfers/store";
+import { setRedirect } from "@/lib/transfers/cutover";
+import { listTransfers, parseCutover, toView } from "@/lib/transfers/store";
 import { requireString, type Tool } from "../types";
 
 const ID = { type: "string" as const, description: "The transfer id from transfers.list_incoming." };
@@ -33,6 +34,7 @@ export const TOOLS: Tool[] = [
           network: v.networkName,
           created_at: new Date(v.createdAt).toISOString(),
           error: v.error,
+          redirect_until_ns_change: v.direction === "out" ? parseCutover(row).autoDns : undefined,
           items: v.items.map((i) => ({ kind: i.kind, name: i.name, bytes: i.bytes })),
           installed: v.results.map((r) => r.key),
           not_installed: v.skipped,
@@ -42,6 +44,13 @@ export const TOOLS: Tool[] = [
                 new_addresses: { ipv4: v.cutover.ipv4, ipv6: v.cutover.ipv6 },
                 dns_changes: v.cutover.dns,
                 zones_moved: v.cutover.zonesMoved,
+                redirect: {
+                  on: v.cutover.autoDns,
+                  applied_at: v.cutover.autoDnsAt ? new Date(v.cutover.autoDnsAt).toISOString() : null,
+                  error: v.cutover.autoDnsError,
+                  name_servers_changed: v.cutover.nsMoved,
+                  waiting_for_registrar: v.cutover.zonesMoved.filter((z) => !v.cutover!.nsMoved.includes(z.toLowerCase())),
+                },
                 name_servers_to_set: v.cutover.zonesMoved.length ? v.cutover.ns : [],
                 mail_syncs: v.cutover.syncs.map((s) => ({ state: s.state, at: new Date(s.createdAt).toISOString(), result: s.result, error: s.error })),
                 removal: v.cutover.removeState,
@@ -79,6 +88,26 @@ export const TOOLS: Tool[] = [
       const id = requireString(args, "id");
       await decline(id, null, "MCP");
       return { ok: true, id, state: "declined" };
+    },
+  },
+  {
+    page: "My Networks",
+    name: "transfers.redirect_dns",
+    description:
+      "Turn on or off the temporary DNS redirect of an outgoing transfer that moves DNS zones. While the registrar still points a moved domain at this server's name servers, this server keeps answering for it: with the redirect on, this server's A/AAAA records in the moved zones (and of moved apps, sites and mail) that point at this server are changed to the new server's address, the same records the new server changed in its copy. For an unfinished transfer it only sets the option and the redirect runs by itself when the transfer is done; for a finished one it runs now. Off sets the changed records back to this server. Once the registrar's name servers point at the new server, transfers.list shows the zone under name_servers_changed and the redirect is no longer used. Same as the tick when sending and Point DNS / Point back here in the panel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "The id of an outgoing transfer from transfers.list." },
+        on: { type: "boolean", description: "true to redirect to the new server, false to point back here." },
+      },
+      required: ["id", "on"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const id = requireString(args, "id");
+      if (typeof args.on !== "boolean") throw new Error("on must be true or false");
+      return { ok: true, id, ...(await setRedirect(id, args.on, null, "MCP")) };
     },
   },
 ];

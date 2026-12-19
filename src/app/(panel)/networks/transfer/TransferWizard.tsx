@@ -26,7 +26,7 @@ type Props = {
   to: string;
   load: (networkId: string, to: string) => Promise<TransferInventoryResult>;
   check: (networkId: string, to: string, selection: TransferSelection) => Promise<TransferCheckResult>;
-  send: (input: { networkId: string; to: string; selection: TransferSelection; password: string; totp: string }) => Promise<
+  send: (input: { networkId: string; to: string; selection: TransferSelection; redirectDns: boolean; password: string; totp: string }) => Promise<
     { ok: true; id: string } | { ok: false; error: string }
   >;
 };
@@ -74,6 +74,7 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
   const [keys, setKeys] = useState<Set<Key>>(new Set());
   const [stop, setStop] = useState<Set<string>>(new Set());
   const [keep, setKeep] = useState<Set<string>>(new Set());
+  const [redirectDns, setRedirectDns] = useState(false);
   const [result, setResult] = useState<{ manifest: TransferManifest; check: TransferCheck } | null>(null);
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
@@ -98,6 +99,9 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
 
   const selection = useMemo(() => toSelection(keys, stop, keep), [keys, stop, keep]);
   const count = selectionCount(selection);
+  const zonesMoving = (result?.manifest.zones ?? [])
+    .map((z) => z.name)
+    .filter((n) => !result?.check.items.some((c) => c.kind === "zone" && c.name === n && c.level === "block"));
 
   const runCheck = () => {
     setError(null);
@@ -116,7 +120,7 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
     e.preventDefault();
     setError(null);
     start(async () => {
-      const r = await send({ networkId, to, selection, password, totp });
+      const r = await send({ networkId, to, selection, redirectDns: redirectDns && zonesMoving.length > 0, password, totp });
       if (!r.ok) {
         setError(r.error);
         return;
@@ -286,6 +290,19 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
         {items.length - blocked} item(s) go to {target.name} ({target.url}) once it accepts. Everything keeps running on
         this server: a transfer only copies. Moving DNS and removing the items here are separate steps afterwards.
       </div>
+      {zonesMoving.length > 0 && (
+        <label className={rs.item}>
+          <input type="checkbox" checked={redirectDns} onChange={(e) => setRedirectDns(e.target.checked)} />
+          <span>
+            <span className={rs.itemLabel}>Redirect {zonesMoving.join(", ")} to {target.name} from here until the registrar changes the name servers</span>
+            <span className={rs.itemDetail}>
+              The registrar still sends visitors to this server&apos;s name servers. With this on, as soon as {target.name} has installed the
+              zone{zonesMoving.length > 1 ? "s" : ""}, this server&apos;s A/AAAA records that point here are changed to {target.name}&apos;s
+              address, the same records {target.name} changed in its copy. Point back here undoes it.
+            </span>
+          </span>
+        </label>
+      )}
       <label className={rs.field}>
         <span>Your panel password</span>
         <input

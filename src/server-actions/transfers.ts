@@ -94,6 +94,7 @@ export async function sendTransferAction(input: {
   networkId: string;
   to: string;
   selection: TransferSelection;
+  redirectDns?: boolean;
   password: string;
   totp: string;
 }): Promise<{ ok: true; id: string } | Fail> {
@@ -103,7 +104,7 @@ export async function sendTransferAction(input: {
   const bad = await confirmUser(s, input.password, input.totp, "transfer-send", "transfer.send");
   if (bad) return { ok: false, error: bad };
   try {
-    const id = await send(input.networkId, input.to, sel, s.userId);
+    const id = await send(input.networkId, input.to, sel, s.userId, input.redirectDns === true);
     revalidatePath("/networks");
     return { ok: true, id };
   } catch (e) {

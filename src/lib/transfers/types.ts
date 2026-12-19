@@ -311,6 +311,11 @@ export type CutoverState = {
   removeTaskId: string | null;
   removeState: string | null;
   removedAt: number | null;
+  autoDns: boolean;
+  autoDnsAt: number | null;
+  autoDnsError: string | null;
+  nsCheckedAt: number | null;
+  nsMoved: string[];
 };
 
 export type SyncView = { id: string; state: string; stateText: string; error: string | null; createdAt: number; result: string | null };
