@@ -463,11 +463,11 @@ patch_panel_vhost_peer_api() {
     function peer(ind) {
       print ind "# My Networks: the other servers in a network reach this panel here";
       print ind "# from any address, whatever Settings > Panel access allows. The panel";
-      print ind "# checks each request'"'"'s signature. Only plain /api/peer/<name> paths";
+      print ind "# checks each request'"'"'s signature. Only plain /api/peer/<name>[/<step>] paths";
       print ind "# pass, so nothing else can be made to normalize into this location.";
       print ind "location ^~ /api/peer/ {";
       print ind "    allow all;";
-      print ind "    if ($request_uri !~ \"^/api/peer/[a-z]+(\\?[A-Za-z0-9=&_-]*)?$\") {";
+      print ind "    if ($request_uri !~ \"^/api/peer/[a-z]+(/[a-z]+)?(\\?[A-Za-z0-9=&_-]*)?$\") {";
       print ind "        return 404;";
       print ind "    }";
       print ind "    client_max_body_size 64k;";
@@ -516,6 +516,40 @@ patch_panel_vhost_peer_api() {
   fi
 }
 patch_panel_vhost_peer_api
+
+# Transfers use /api/peer/transfer/<step>. Vhosts written before that let only
+# /api/peer/<name> through and answered 404 ("no My Networks there"). Widen
+# the path check in every panel vhost that still has the old one. Reverted if
+# nginx -t fails.
+widen_panel_vhost_peer_api() {
+  local old='^/api/peer/[a-z]+(\?[A-Za-z0-9=&_-]*)?$'
+  local new='^/api/peer/[a-z]+(/[a-z]+)?(\?[A-Za-z0-9=&_-]*)?$'
+  local files f
+  files="$(grep -rlF -- "$old" /etc/nginx/sites-available/ 2>/dev/null)" || true
+  [[ -n "$files" ]] || return 0
+
+  local backup_dir=/var/backups/vps-panel-config
+  install -d -m 0700 "$backup_dir"
+  local stamp
+  stamp="$(date +%Y%m%d%H%M%S)"
+  while IFS= read -r f; do
+    echo "letting transfer steps through the My Networks location in $f"
+    cp -a "$f" "$backup_dir/$(basename "$f").bak-$stamp"
+    OLD="$old" NEW="$new" perl -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$f"
+  done <<< "$files"
+
+  if nginx -t >/dev/null 2>&1; then
+    systemctl reload nginx || true
+    echo "My Networks location widened; nginx reloaded"
+  else
+    echo "nginx -t failed after widening the My Networks location - reverting" >&2
+    while IFS= read -r f; do
+      cp -a "$backup_dir/$(basename "$f").bak-$stamp" "$f"
+    done <<< "$files"
+    nginx -t >/dev/null 2>&1 || echo "WARNING: nginx config still invalid" >&2
+  fi
+}
+widen_panel_vhost_peer_api
 
 # Server snapshots: another server pulls a snapshot from
 # /api/snapshot-pull/<id> with a one-time link, from any address, past
