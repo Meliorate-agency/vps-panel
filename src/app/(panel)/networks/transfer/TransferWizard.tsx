@@ -156,9 +156,11 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
           someone accepts it there (in its panel or with its MCP tool transfers.accept). Then this server packs the items
           and {target.name} downloads and installs them. You can follow it under Outgoing transfers.
         </p>
-        <Link className={styles.btn} href="/networks">
-          Back to My Networks
-        </Link>
+        <div className={rs.footer}>
+          <Link className={styles.btn} href="/networks">
+            Back to My Networks
+          </Link>
+        </div>
       </div>
     );
   }
