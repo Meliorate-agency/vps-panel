@@ -18,11 +18,11 @@ server {
 
     # My Networks: the other servers in a network reach this panel here
     # from any address, whatever Settings > Panel access allows. The panel
-    # checks each request's signature. Only plain /api/peer/<name> paths
+    # checks each request's signature. Only plain /api/peer/<name>[/<step>] paths
     # pass, so nothing else can be made to normalize into this location.
     location ^~ /api/peer/ {
         allow all;
-        if ($request_uri !~ "^/api/peer/[a-z]+(\?[A-Za-z0-9=&_-]*)?$") {
+        if ($request_uri !~ "^/api/peer/[a-z]+(/[a-z]+)?(\?[A-Za-z0-9=&_-]*)?$") {
             return 404;
         }
         client_max_body_size 64k;
