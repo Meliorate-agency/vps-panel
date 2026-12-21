@@ -275,6 +275,20 @@ export function cleanSelection(raw: unknown): TransferSelection | string {
   return out;
 }
 
+export type ProgressStage = "packing" | "downloading" | "installing";
+
+export type TransferProgress = { stage: ProgressStage; percent: number | null; line: string; at: number };
+
+export function cleanProgress(v: unknown): TransferProgress | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (o.stage !== "packing" && o.stage !== "downloading" && o.stage !== "installing") return null;
+  const percent = typeof o.percent === "number" && Number.isFinite(o.percent) ? Math.min(100, Math.max(0, Math.round(o.percent))) : null;
+  const line = typeof o.line === "string" ? o.line.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 200) : "";
+  const at = typeof o.at === "number" && Number.isFinite(o.at) ? o.at : Date.now();
+  return { stage: o.stage, percent, line, at };
+}
+
 export type TransferView = {
   id: string;
   direction: "in" | "out";
@@ -297,6 +311,7 @@ export type TransferView = {
   taskId: string | null;
   warnings: string[];
   cutover: CutoverView | null;
+  progress: TransferProgress | null;
 };
 
 export type DnsChange = { id: number; zone: string; name: string; type: string; from: string; to: string };

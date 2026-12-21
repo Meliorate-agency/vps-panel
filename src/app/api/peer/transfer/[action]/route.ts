@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 import { peerError, readSignedRequest, signedJson } from "@/lib/networks/peer";
-import { TransferError, onAnswer, onPreflight, onRequest, onStart, onStatus } from "@/lib/transfers/flow";
+import { TransferError, onAnswer, onPreflight, onProgress, onRequest, onStart, onStatus } from "@/lib/transfers/flow";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,6 +11,7 @@ const HANDLERS: Record<string, { perMinute: number; run: (key: string, body: Rec
   answer: { perMinute: 30, run: onAnswer },
   start: { perMinute: 30, run: onStart },
   status: { perMinute: 120, run: onStatus },
+  progress: { perMinute: 60, run: onProgress },
 };
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ action: string }> }) {

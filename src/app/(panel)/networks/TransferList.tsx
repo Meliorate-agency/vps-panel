@@ -5,7 +5,7 @@ import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import styles from "@/components/page.module.css";
-import { KIND_LABEL, humanBytes, type ItemCheck, type TransferView } from "@/lib/transfers/types";
+import { KIND_LABEL, humanBytes, type ItemCheck, type TransferProgress, type TransferView } from "@/lib/transfers/types";
 import CutoverPanel, { type CutoverActions } from "./CutoverPanel";
 import local from "./transfers.module.css";
 
@@ -50,6 +50,47 @@ function when(ms: number, now: number): string {
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
   return new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+}
+
+const STEPS = ["Accept", "Pack", "Download", "Install"];
+
+function stepOf(t: TransferView): number | null {
+  if (t.state === "pending" || t.state === "waiting") return 0;
+  if (t.state === "accepted" || t.state === "packing") return 1;
+  if (t.state === "pulling") return 2;
+  if (t.state === "installing") return t.direction === "in" || t.progress?.stage === "installing" ? 3 : 2;
+  return null;
+}
+
+function Progress({ t, now }: { t: TransferView; now: number }) {
+  const step = stepOf(t);
+  if (step === null) return null;
+  const p: TransferProgress | null = t.progress;
+  const stale = p ? now - p.at > 60_000 : false;
+  return (
+    <div className={local.progress}>
+      <ol className={local.steps}>
+        {STEPS.map((s, i) => (
+          <li key={s} className={i < step ? local.stepDone : i === step ? local.stepNow : local.step} aria-current={i === step ? "step" : undefined}>
+            {s}
+          </li>
+        ))}
+      </ol>
+      {p && p.percent !== null && (
+        <div className={local.bar} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={p.percent}>
+          <div className={local.barFill} style={{ width: `${p.percent}%` }} />
+        </div>
+      )}
+      {p && (p.percent !== null || p.line) && (
+        <div className={local.sub}>
+          {p.percent !== null ? `${p.percent}%` : ""}
+          {p.percent !== null && p.line ? " · " : ""}
+          {p.line}
+          {stale ? ` (${when(p.at, now)})` : ""}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function checkFor(checks: ItemCheck[], kind: string, name: string): ItemCheck | undefined {
@@ -123,6 +164,8 @@ function TransferCard({
         </div>
         <StatusBadge text={t.stateText} tone={TONE[t.state] ?? "muted"} />
       </div>
+
+      <Progress t={t} now={now} />
 
       {t.error && <div className={local.problem}>{t.error}</div>}
       {open && t.expiresAt && (

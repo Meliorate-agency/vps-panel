@@ -16,8 +16,10 @@ import {
   parseCheck,
   parseCutover,
   parseManifest,
+  parseProgress,
   parseResults,
   rowsInState,
+  setProgress,
   syncsOf,
   updateTransfer,
   type StoredResults,
@@ -27,9 +29,12 @@ import {
   REQUEST_TTL_MS,
   TRANSFER_ID,
   itemKeys,
+  cleanProgress,
   manifestItems,
+  type ProgressStage,
   type TransferCheck,
   type TransferManifest,
+  type TransferProgress,
   type TransferSelection,
 } from "./types";
 
@@ -380,7 +385,19 @@ export async function onStatus(key: string, body: Record<string, unknown>): Prom
     const ns = await agent.dns.nsPair().catch(() => null);
     if (ns) addresses = { ipv4: ns.server_ipv4, ipv6: ns.server_ipv6, ns: [ns.ns1, ns.ns2].filter(Boolean) };
   }
-  return { state: row.state, error: row.error, results: row.results_json ? JSON.parse(row.results_json) : null, addresses };
+  const live = parseProgress(row);
+  const progress = (row.state === "pulling" && live?.stage === "downloading") || (row.state === "installing" && live?.stage === "installing") ? live : null;
+  return { state: row.state, error: row.error, results: row.results_json ? JSON.parse(row.results_json) : null, addresses, progress };
+}
+
+export function onProgress(key: string, body: Record<string, unknown>): Record<string, unknown> {
+  requireMember(body.network, key);
+  const id = typeof body.id === "string" ? body.id : "";
+  const row = getTransfer(id, "in");
+  if (!row || row.peer_key !== key) throw new TransferError("no such transfer");
+  const p = cleanProgress(body.progress);
+  if (row.state === "accepted" && p?.stage === "packing") setProgress(id, "in", { ...p, at: Date.now() });
+  return { ok: true };
 }
 
 async function task(id: string | null): Promise<TaskState | null> {
@@ -391,6 +408,30 @@ async function task(id: string | null): Promise<TaskState | null> {
 function lastLine(t: TaskState | null): string {
   const lines = (t?.log ?? []).filter((l) => l.trim());
   return (lines.findLast((l) => /error|stopped|not |failed/i.test(l)) ?? lines.at(-1) ?? "the task failed").slice(0, 400);
+}
+
+export function progressOf(stage: ProgressStage, t: TaskState | null): TransferProgress {
+  const lines = (t?.log ?? []).map((l) => l.trim()).filter(Boolean);
+  const last = lines.at(-1) ?? "";
+  const m = /^progress (\d{1,3})%(?: \| (.*))?$/.exec(last);
+  if (m) return { stage, percent: Math.min(100, Number(m[1])), line: (m[2] ?? "").replace(/ \| /g, " · "), at: Date.now() };
+  return { stage, percent: null, line: last.replace(/^== /, "").slice(0, 200), at: Date.now() };
+}
+
+function sameProgress(a: TransferProgress | null, b: TransferProgress): boolean {
+  return !!a && a.stage === b.stage && a.percent === b.percent && a.line === b.line;
+}
+
+async function pushProgress(row: TransferRow, p: TransferProgress): Promise<void> {
+  const member = getMember(row.network_id, row.peer_key);
+  if (!member) return;
+  await peerRequest({
+    url: member.url,
+    path: "/api/peer/transfer/progress",
+    to: member.public_key,
+    body: { network: row.network_id, id: row.id, progress: p },
+    timeoutMs: 8_000,
+  }).catch(() => {});
 }
 
 async function sendStart(row: TransferRow): Promise<void> {
@@ -424,6 +465,13 @@ async function tickOut(): Promise<void> {
   }
   for (const row of rowsInState("out", ["packing"])) {
     const t = await task(row.task_id);
+    if (t && (t.status === "pending" || t.status === "running")) {
+      const p = progressOf("packing", t);
+      if (!sameProgress(parseProgress(row), p)) {
+        setProgress(row.id, "out", p);
+        await pushProgress(row, p);
+      }
+    }
     if (!t || t.status === "pending" || t.status === "running") {
       if (!t && now - row.updated_at > 10 * 60_000) {
         updateTransfer(row.id, "out", { state: "failed", error: "the packing task is gone (agent restarted?)", passphrase: null });
@@ -442,12 +490,14 @@ async function tickOut(): Promise<void> {
   for (const row of rowsInState("out", ["installing"])) {
     const member = getMember(row.network_id, row.peer_key);
     if (!member) continue;
-    let data: { state?: string; error?: string | null; results?: StoredResults | null; addresses?: Record<string, unknown> | null };
+    let data: { state?: string; error?: string | null; results?: StoredResults | null; addresses?: Record<string, unknown> | null; progress?: unknown };
     try {
       data = await call(member, "/api/peer/transfer/status", { network: row.network_id, id: row.id });
     } catch {
       continue;
     }
+    const progress = cleanProgress(data.progress);
+    if (progress && progress.stage !== "packing") setProgress(row.id, "out", progress);
     const patch: Parameters<typeof updateTransfer>[2] = {};
     if (data.results) patch.results_json = JSON.stringify(data.results);
     if (data.state === "done" || data.state === "failed" || data.state === "discarded") {
@@ -567,12 +617,14 @@ async function tickIn(): Promise<void> {
   }
   for (const row of rowsInState("in", ["pulling"])) {
     const t = await task(row.task_id);
+    if (t && (t.status === "pending" || t.status === "running")) setProgress(row.id, "in", progressOf("downloading", t));
     if (!t || t.status === "pending" || t.status === "running") continue;
     if (t.status === "succeeded") await startImport(row);
     else updateTransfer(row.id, "in", { state: "failed", error: `download failed: ${lastLine(t)}` });
   }
   for (const row of rowsInState("in", ["installing"])) {
     const t = await task(row.task_id);
+    if (t && (t.status === "pending" || t.status === "running")) setProgress(row.id, "in", progressOf("installing", t));
     if (!t || t.status === "pending" || t.status === "running") continue;
     await finishImport(row, t);
   }

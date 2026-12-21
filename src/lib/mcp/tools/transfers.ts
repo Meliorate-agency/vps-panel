@@ -34,6 +34,7 @@ export const TOOLS: Tool[] = [
           network: v.networkName,
           created_at: new Date(v.createdAt).toISOString(),
           error: v.error,
+          progress: v.progress ? { stage: v.progress.stage, percent: v.progress.percent, detail: v.progress.line, at: new Date(v.progress.at).toISOString() } : null,
           redirect_until_ns_change: v.direction === "out" ? parseCutover(row).autoDns : undefined,
           items: v.items.map((i) => ({ kind: i.kind, name: i.name, bytes: i.bytes })),
           installed: v.results.map((r) => r.key),

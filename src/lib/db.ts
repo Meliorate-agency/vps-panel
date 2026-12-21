@@ -278,6 +278,7 @@ function applyMigrations(handle: Database.Database) {
       kind            TEXT NOT NULL DEFAULT 'transfer',
       parent_id       TEXT,
       cutover_json    TEXT,
+      progress_json   TEXT,
       PRIMARY KEY (id, direction)
     );
     CREATE TABLE IF NOT EXISTS mcp_keys (
@@ -297,6 +298,15 @@ function applyMigrations(handle: Database.Database) {
   migrateUsersSchema(handle);
   migrateNotificationsSchema(handle);
   migrateSessionsSchema(handle);
+  migrateTransfersSchema(handle);
+}
+
+function migrateTransfersSchema(handle: Database.Database) {
+  const cols = handle.prepare("PRAGMA table_info(transfers)").all() as ColumnInfo[];
+  if (cols.length === 0) return;
+  if (!cols.some((c) => c.name === "progress_json")) {
+    handle.exec("ALTER TABLE transfers ADD COLUMN progress_json TEXT");
+  }
 }
 
 function migrateSessionsSchema(handle: Database.Database) {

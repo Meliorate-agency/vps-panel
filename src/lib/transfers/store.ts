@@ -8,7 +8,9 @@ import {
   type TransferCheck,
   type TransferManifest,
   type TransferSelection,
+  type TransferProgress,
   type TransferView,
+  cleanProgress,
 } from "./types";
 
 export type Direction = "in" | "out";
@@ -38,6 +40,7 @@ export type TransferRow = {
   kind: "transfer" | "mailsync";
   parent_id: string | null;
   cutover_json: string | null;
+  progress_json: string | null;
 };
 
 export type StoredResults = {
@@ -153,6 +156,28 @@ export function updateTransfer(id: string, direction: Direction, patch: Patch, o
     values.push(...onlyFrom);
   }
   return db().prepare(`UPDATE transfers SET ${sets.join(", ")} WHERE ${where}`).run(...values).changes === 1;
+}
+
+export function setProgress(id: string, direction: Direction, progress: TransferProgress): void {
+  db().prepare(`UPDATE transfers SET progress_json = ? WHERE id = ? AND direction = ?`).run(JSON.stringify(progress), id, direction);
+}
+
+export function parseProgress(row: TransferRow): TransferProgress | null {
+  try {
+    return cleanProgress(JSON.parse(row.progress_json ?? ""));
+  } catch {
+    return null;
+  }
+}
+
+const PROGRESS_STAGES: Record<Direction, Record<string, string[]>> = {
+  out: { packing: ["packing"], installing: ["downloading", "installing"] },
+  in: { accepted: ["packing"], pulling: ["downloading"], installing: ["installing"] },
+};
+
+function liveProgress(row: TransferRow): TransferProgress | null {
+  const p = parseProgress(row);
+  return p && PROGRESS_STAGES[row.direction][row.state]?.includes(p.stage) ? p : null;
 }
 
 export function parseResults(row: TransferRow): StoredResults {
@@ -284,5 +309,6 @@ export function toView(row: TransferRow): TransferView {
     taskId: row.task_id,
     warnings: m.warnings ?? [],
     cutover: row.direction === "out" && row.state === "done" ? cutoverView(row, m, r) : null,
+    progress: liveProgress(row),
   };
 }
