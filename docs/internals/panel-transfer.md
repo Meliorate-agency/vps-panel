@@ -36,6 +36,14 @@ The sender is A, the receiver B. Every arrow between them is a signed peer POST 
 6. A (driver): polls `status` while `installing` and copies B's final state and results. Then it deletes its
    bundle and revokes the link.
 
+Progress. Each driver tick turns the running agent task's last log line into a `TransferProgress` (`progressOf`:
+`stage` packing / downloading / installing, `percent` from a `progress N% | ...` line, else null, and the line)
+and stores it in the row's `progress_json` without touching `updated_at`. A pushes its packing progress to B
+with the `progress` step (only when it changed; B keeps it while `accepted`); B's `status` answer carries its
+download / install progress, which A copies while `installing`. `toView` shows `progress` only when its stage
+fits the row's state. The card draws Accept / Pack / Download / Install, a bar when there is a percent, and the
+line; `transfers.list` in MCP returns it too. An older peer simply sends none.
+
 7. Switch-over (A, on the finished card): Point DNS, Sync mail again and Remove from old server; see
    `cutover.ts` below.
 
@@ -118,8 +126,8 @@ and 2FA code. Steps that make no sense after the removal are hidden.
 
 ## `src/app/api/peer/transfer/[action]/route.ts`
 
-One signed route for the five steps, with a per-step rate limit per IP: `preflight` 20/min, `request` 10/min,
-`answer` 30/min, `start` 30/min, `status` 120/min.
+One signed route for the six steps, with a per-step rate limit per IP: `preflight` 20/min, `request` 10/min,
+`answer` 30/min, `start` 30/min, `status` 120/min, `progress` 60/min.
 
 ## `src/app/api/transfer-pull/[id]/route.ts`
 
