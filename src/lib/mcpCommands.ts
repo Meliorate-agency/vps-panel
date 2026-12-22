@@ -1,0 +1,63 @@
+import "server-only";
+import { getSetting, setSetting } from "./settings";
+
+const KEY = "mcp.commands";
+
+export const MAX_COMMANDS = 50;
+export const MAX_COMMAND_LENGTH = 200;
+
+export const DEFAULT_COMMANDS = [
+  "npm ci",
+  "npm install",
+  "npm run build",
+  "npm run db:generate",
+  "npm run db:migrate",
+  "npm run migrate",
+  "npx prisma generate",
+  "npx prisma migrate deploy",
+  "npx drizzle-kit migrate",
+];
+
+export function normalizeCommand(command: string): string {
+  return command.replace(/ +/g, " ").trim();
+}
+
+export function checkCommand(command: string): string | null {
+  if (!command) return "type a command, for example npm run db:migrate";
+  if (command.length > MAX_COMMAND_LENGTH) return `a command can have at most ${MAX_COMMAND_LENGTH} characters`;
+  if (/&&|\|\||;/.test(command)) return "add one command at a time: each step gets its own line in the list";
+  if (!/^[A-Za-z0-9_@:./=,+% -]+$/.test(command)) {
+    return "use only letters, digits, spaces and _ @ : . / = , + % - (commands do not go through a shell)";
+  }
+  const program = command.split(" ")[0];
+  if (program.includes("=")) return "variables cannot be set in the command: it already gets the app's own variables";
+  if (!/^(\.\/)?[A-Za-z0-9]/.test(program)) return "start with a program name, for example npm";
+  return null;
+}
+
+export function listMcpCommands(): string[] {
+  const raw = getSetting(KEY, "");
+  if (!raw) return [...DEFAULT_COMMANDS];
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (!Array.isArray(v)) return [];
+    return v.filter((c): c is string => typeof c === "string" && checkCommand(c) === null);
+  } catch {
+    return [];
+  }
+}
+
+export function saveMcpCommands(commands: string[]): void {
+  setSetting(KEY, JSON.stringify(commands));
+}
+
+export function approvedCommand(command: string): string {
+  const wanted = normalizeCommand(command);
+  const approved = listMcpCommands();
+  if (approved.includes(wanted)) return wanted;
+  throw new Error(
+    approved.length === 0
+      ? "no commands are approved: an admin adds them on the panel's MCP page, Commands tab"
+      : `not an approved command. Approved: ${approved.join(" | ")}. An admin can add more on the panel's MCP page, Commands tab`,
+  );
+}

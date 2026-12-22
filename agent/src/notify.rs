@@ -93,6 +93,7 @@ fn describe_task(kind: &str) -> String {
         ("backups.restore", s) => format!("Restore of snapshot {s}"),
         ("apps.create", a) => format!("Deploy of the app {a}"),
         ("apps.update", a) => format!("Update of the app {a}"),
+        ("apps.command", a) => format!("Command in the app {a}"),
         ("apps.update-all", _) => "Update all apps".to_string(),
         ("apps.recover", a) => format!("Putting back the last build of the app {a}"),
         ("system", "self-update") => "Panel update".to_string(),

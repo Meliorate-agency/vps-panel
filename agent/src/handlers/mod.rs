@@ -1,4 +1,5 @@
 pub mod agent_env;
+pub mod app_command;
 pub mod app_git;
 pub mod app_update_queue;
 pub mod apps;
@@ -57,6 +58,7 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/{name}/stop", post(apps::stop))
         .route("/apps/{name}/restart", post(apps::restart))
         .route("/apps/{name}/update", post(apps::update))
+        .route("/apps/{name}/command", post(app_command::run))
         .route("/apps/{name}/env", get(apps::get_env).patch(apps::patch_env))
         .route("/apps/{name}/env/append", post(agent_env::append_env))
         .route("/apps/{name}/env/replace", post(agent_env::replace_env))

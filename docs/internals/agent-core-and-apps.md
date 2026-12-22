@@ -143,7 +143,9 @@ Why: `kill_on_drop` reaches only the one process the agent started. For a build 
 
 `run_streaming_envs` for a command that must not run forever and whose children must not outlive it. It runs in a process group of its own; one still running after `limit` is stopped, the whole group, with SIGTERM and then SIGKILL, and so is one whose returned future is dropped. A command that ends on its own is left as `run_streaming_envs` leaves it. `run_streaming_limited` uses `GROUP_KILL_GRACE`; `run_streaming_group` takes the grace as a parameter (tests use short ones).
 
-Steps in `run_streaming_group`:
+`run_streaming_as_user` runs an argv in a folder as another user (`setuid`/`setgid` before exec, supplementary groups dropped, umask 022) with exactly the environment given, none of the agent's. The values are never on a command line, where `ps` would show them. It shares `stream_group` with `run_streaming_group`.
+
+Steps in `run_streaming_group` (through `stream_group`):
 
 - `process_group(0)`: the group id is the child's pid, so one signal reaches everything it starts.
 - If the stream finishes within `limit`: an error from it is returned with `group` still armed, and its drop stops the command; success disarms and returns `Exited(code)`.
@@ -243,6 +245,17 @@ The names in `<name>.env` as `parse_app_env` reads them (so commented lines are 
 ### `replace_at`
 
 Same lock, env-file and backup steps (`read_env`, `backup_then_write`). The name must already be in the parsed file (`parse_app_env`), else refused with nothing written and no backup; every entry with that name gets the new value and the file is rendered again with `render_app_env`, the way `patch_env` does, so comments and quoting style of other lines are normalised. Logs `agent env variable replaced`.
+
+## `agent/src/handlers/app_command.rs`
+
+`POST /apps/{name}/command` `{ command }`: runs one command in a Node app's source folder for the MCP tool `apps.run_command`. Whether a command is approved is decided by the panel (`src/lib/mcpCommands.ts`); this handler makes sure that whatever arrives is a plain command and never runs as root.
+
+- `parse_command`: at most 200 characters, words split on spaces, only letters, digits and `_@:./=,+%-`; the first word is a program name (an optional `./`, no `=`, no absolute path). No shell reads it, so `&&`, `|`, `$` and quotes are refused rather than passed on as text.
+- Refused: an unknown app (404), a Docker app, an app with no source folder, a server without an `apps` user (`apps_user`: uid or gid 0), and an app with a deploy, update, command or build recovery running (`refuse_if_app_task_running`).
+- Runs as task `apps.command:<name>` (`COMMAND_TASK_PREFIX`), stopped after `COMMAND_LIMIT` (30 minutes, as builds). A failure sends the `deploy.fail` notification like any other `apps.` task.
+- Environment: built from nothing (`exec::run_streaming_as_user`), so no agent secret reaches it. `PATH`, `LANG`, `TERM`, `NO_COLOR`, then the app's env file (it may override those), then `HOME`, `USER`, `LOGNAME`. An install (`is_install`) does not get the app's env file, as in a deploy: `NODE_ENV=production` would make npm skip the devDependencies the build needs. `npm_config_yes=false` makes `npx` fail when the package is not installed, instead of downloading its newest version.
+- `replaces_build` (an install, or an argument containing `build`): `ArtifactSnapshot` saves `node_modules` and the build first; a failed command puts them back, a successful one drops the copy. Nothing is restarted.
+- `hidden_values`, `hide`: env values of 8 or more characters (each line of a multi-line one, longest first, `NODE_ENV` excepted) are replaced by `[NAME]` in the log, since MCP never returns env values. Best effort: a program can still print part of a value or an encoded one.
 
 ## `agent/src/handlers/app_git.rs`
 
@@ -788,7 +801,7 @@ While Update all works through its queue, this update waits its turn in it (`app
 
 ### `refuse_if_app_task_running`, `running_app_task`
 
-One deploy stage or update per app at a time: two runs in the same checkout corrupt `node_modules` / `.next`, and they would share the app's build snapshot (`Conflict`: `a deploy or update of <name> is already running - wait for it to finish`). `running_app_task` returns the app's still-running task as `(what, task id)`: `deploy` (`apps.create:<name>`), `update` (`apps.update:<name>`) or `build recovery` (`apps.recover:<name>`, `recover_interrupted_builds`).
+One deploy stage or update per app at a time: two runs in the same checkout corrupt `node_modules` / `.next`, and they would share the app's build snapshot (`Conflict`: `a <what> of <name> is already running - wait for it to finish`). `running_app_task` returns the app's still-running task as `(what, task id)`: `deploy` (`apps.create:<name>`), `update` (`apps.update:<name>`), `command run` (`apps.command:<name>`, `app_command.rs`) or `build recovery` (`apps.recover:<name>`, `recover_interrupted_builds`).
 
 ### `run_app_update`
 
