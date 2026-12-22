@@ -1352,14 +1352,14 @@ const BUILD_SNAPSHOT_BASE: &str = "/var/lib/vps-panel/build-snapshots";
 
 const SNAPSHOT_COMPLETE: &str = ".complete";
 
-struct ArtifactSnapshot {
+pub(crate) struct ArtifactSnapshot {
     source_dir: PathBuf,
     dir: PathBuf,
     names: Vec<&'static str>,
 }
 
 impl ArtifactSnapshot {
-    async fn take(app: &str, source_dir: &str, task: &crate::ipc::tasks::TaskHandle) -> Self {
+    pub(crate) async fn take(app: &str, source_dir: &str, task: &crate::ipc::tasks::TaskHandle) -> Self {
         let dir = PathBuf::from(format!("{BUILD_SNAPSHOT_BASE}/{app}"));
         Self::take_in(dir, source_dir, task).await
     }
@@ -1426,7 +1426,7 @@ impl ArtifactSnapshot {
         self.names.clear();
     }
 
-    async fn restore(&self, task: &crate::ipc::tasks::TaskHandle) -> bool {
+    pub(crate) async fn restore(&self, task: &crate::ipc::tasks::TaskHandle) -> bool {
         let mut ok = true;
         for name in &self.names {
             let live = self.source_dir.join(name);
@@ -1453,7 +1453,7 @@ impl ArtifactSnapshot {
         ok
     }
 
-    async fn discard(&self) {
+    pub(crate) async fn discard(&self) {
         let _ = tokio::fs::remove_dir_all(&self.dir).await;
     }
 
@@ -1789,9 +1789,9 @@ impl UpdateJob {
 }
 
 pub(crate) fn refuse_if_app_task_running(state: &AppState, name: &str) -> AgentResult<()> {
-    if running_app_task(state, name).is_some() {
+    if let Some((what, _)) = running_app_task(state, name) {
         return Err(AgentError::Conflict(format!(
-            "a deploy or update of {name} is already running - wait for it to finish"
+            "a {what} of {name} is already running - wait for it to finish"
         )));
     }
     Ok(())
@@ -1801,6 +1801,7 @@ pub(crate) fn running_app_task(state: &AppState, name: &str) -> Option<(&'static
     [
         ("deploy", format!("apps.create:{name}")),
         ("update", format!("apps.update:{name}")),
+        ("command run", format!("{}{name}", super::app_command::COMMAND_TASK_PREFIX)),
         ("build recovery", format!("{RECOVER_TASK_PREFIX}{name}")),
     ]
     .into_iter()
@@ -2752,7 +2753,7 @@ pub(crate) fn parse_env_file(body: &str) -> Vec<EnvKv> {
         .collect()
 }
 
-async fn build_env_for(name: &str) -> Vec<(String, String)> {
+pub(crate) async fn build_env_for(name: &str) -> Vec<(String, String)> {
     tokio::fs::read_to_string(format!("/etc/vps-panel/apps/{name}.env"))
         .await
         .map(|body| {
@@ -2841,7 +2842,7 @@ pub(crate) fn stored_repo_url(state: &AppState, name: &str) -> Option<String> {
         .filter(|u| !u.is_empty())
 }
 
-async fn normalize_checkout_owner(cfg: &crate::config::Config, dir: &str) {
+pub(crate) async fn normalize_checkout_owner(cfg: &crate::config::Config, dir: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

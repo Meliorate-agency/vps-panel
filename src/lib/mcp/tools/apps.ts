@@ -3,6 +3,7 @@ import { agent, type CreateApp } from "@/lib/agent";
 import { applyAppRouting } from "@/lib/appRouting";
 import { recordAppDeploy, recordedApp, slotConflict } from "@/lib/appRows";
 import { writeAudit } from "@/lib/audit";
+import { approvedCommand, listMcpCommands } from "@/lib/mcpCommands";
 import { checkAgentEnvKey, checkAgentEnvValue, checkReplaceEnvKey } from "@/lib/agentEnv";
 import {
   optionalBoolean,
@@ -370,6 +371,44 @@ export const TOOLS: Tool[] = [
       "Stop the app update queue after the app in progress: the apps still waiting are taken out (recorded as skipped); the one being checked or updated finishes. Returns the queue as apps.update_queue_status does.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     call: async () => agent.apps.stopUpdateQueue(),
+  },
+  {
+    page: "Apps",
+    name: "apps.list_commands",
+    description:
+      "List the approved commands apps.run_command may run, e.g. 'npm run db:migrate'. The same list applies to every Node app; an admin edits it on the panel's MCP page (Commands tab). Returns { commands }.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    call: async () => ({ commands: listMcpCommands() }),
+  },
+  {
+    page: "Apps",
+    name: "apps.run_command",
+    description:
+      "Run ONE approved command in a Node app's source folder, e.g. 'npm run db:migrate' after a deploy. The command must match an entry of apps.list_commands exactly: no extra arguments, no shell syntax (&&, |, $VAR), one command per call. It runs as the unprivileged apps user with the app's own environment variables (installs run without them, as in a deploy), has no input to answer prompts, and is stopped after 30 minutes. Returns { task_id }: follow it with tasks.get, whose status ends as 'succeeded' or 'failed' and whose log holds the output, with the app's env values replaced by their names. Only one deploy, update or command runs per app at a time (409 otherwise). An install or build that fails puts the previous node_modules and build back. The app is NOT restarted: call apps.restart to run a new build. To pull new code, install, build and restart in one go use apps.update. Docker apps are refused.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "App name." },
+        command: { type: "string", description: "One command exactly as listed by apps.list_commands." },
+      },
+      required: ["name", "command"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const name = requireString(args, "name");
+      const requested = requireString(args, "command");
+      const audit = (result: "ok" | "error", message: string) =>
+        writeAudit({ actorId: null, action: "apps.run_command", target: name, result, message });
+      try {
+        const command = approvedCommand(requested);
+        const accepted = await agent.apps.runCommand(name, command);
+        audit("ok", `${command}; task=${accepted.task_id}`);
+        return accepted;
+      } catch (e) {
+        audit("error", `${JSON.stringify(requested.slice(0, 200))}: ${e instanceof Error ? e.message : String(e)}`);
+        throw e;
+      }
+    },
   },
   {
     page: "Apps",

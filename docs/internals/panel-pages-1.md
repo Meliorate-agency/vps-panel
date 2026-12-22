@@ -61,6 +61,14 @@ The Connection tab on `/ai-agent`. Its key links are in-page `#mcp-keys` anchors
 
 - When `copyText` reports the text was not copied, nothing happens: the text is on screen for manual copy. On success the `copied` state shows for 1500 ms.
 
+## `src/app/(panel)/ai-agent/McpCommands.module.css`
+
+Styles for `McpCommandsForm`. Long commands wrap instead of being cut, so what is approved is always fully visible; while editing on a phone the input takes the whole row and the buttons go below it.
+
+## `src/app/(panel)/ai-agent/McpCommandsForm.tsx`
+
+The Commands tab of `/ai-agent`, anchor `#mcp-commands`: the commands AI agents may run. Add at the top, Edit and Remove per row, and Reset to defaults (asks first, shown only when the list differs). Every change is saved at once by its server action; errors come from there. Autocorrect and capitalisation are off on the inputs because phones would change the command.
+
 ## `src/app/(panel)/ai-agent/McpKeys.module.css`
 
 Styles for `McpKeysForm`: the key cards, the access-level segmented toggle, the per-page tool groups and the switch. The switch is a visually hidden `input[role=switch]` followed by a drawn track (`.switch`, `data-on`); keyboard focus on the input outlines the track. Tool rows are at least 44 px tall for touch, and a tool description is cut to one line with an ellipsis so narrow phones keep the switch in view.
@@ -115,7 +123,7 @@ The `/ai-agent` page (title "MCP").
 - `await requireSession()` is checked here, not only in the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - The token is stored only as a hash, so the config snippet carries a placeholder: `token` is `"<YOUR_MCP_TOKEN>"` when `getMcpTokenInfo()` resolves, else `null`.
 - The endpoint is `${scheme}://${host}/api/mcp`, with `host` = the server's domain, else its IP, else `<panel-host>`, and `scheme` `https` when `config.cookieSecure`.
-- Three tabs through `SettingsTabs`: Connection (`ConnectionInfo`), Keys (`McpKeysForm`, anchors `#mcp-keys` and the old `#mcp-token`) and Tools (`ToolPreview`). `keyGroups` is the tool list reduced to name, description and `readOnly` for `McpKeysForm`; `mcpKeys` is key metadata only (tokens are stored as hashes).
+- Four tabs through `SettingsTabs`: Connection (`ConnectionInfo`), Keys (`McpKeysForm`, anchors `#mcp-keys` and the old `#mcp-token`), Commands (`McpCommandsForm`, anchor `#mcp-commands`) and Tools (`ToolPreview`). `keyGroups` is the tool list reduced to name, description and `readOnly` for `McpKeysForm`; `mcpKeys` is key metadata only (tokens are stored as hashes).
 
 ## `src/app/(panel)/apps/AppFolderSection.module.css`
 

@@ -341,6 +341,38 @@ where
     for (k, v) in envs {
         command.env(k, v);
     }
+    stream_group(command, limit, grace, &mut on_line).await
+}
+
+pub async fn run_streaming_as_user<F>(
+    argv: &[String],
+    envs: &[(String, String)],
+    dir: &std::path::Path,
+    (uid, gid): (u32, u32),
+    limit: Duration,
+    mut on_line: F,
+) -> AgentResult<Ended>
+where
+    F: FnMut(&str) + Send,
+{
+    let mut command = command("/bin/sh", ["-c", r#"umask 022; exec "$@""#, "sh"]);
+    command.args(argv).current_dir(dir).env_clear().envs(envs.iter().map(|(k, v)| (k, v)));
+    #[cfg(unix)]
+    command.uid(uid).gid(gid);
+    #[cfg(not(unix))]
+    let _ = (uid, gid);
+    stream_group(command, limit, GROUP_KILL_GRACE, &mut on_line).await
+}
+
+async fn stream_group<F>(
+    mut command: Command,
+    limit: Duration,
+    grace: Duration,
+    on_line: &mut F,
+) -> AgentResult<Ended>
+where
+    F: FnMut(&str) + Send,
+{
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
@@ -352,7 +384,7 @@ where
     let mut group = ProcessGroup { pgid: child.id(), grace };
 
     {
-        let streamed = stream_child(&mut child, &mut on_line);
+        let streamed = stream_child(&mut child, on_line);
         tokio::pin!(streamed);
         if let Ok(status) = tokio::time::timeout(limit, &mut streamed).await {
             let status = status?;
@@ -382,8 +414,30 @@ fn take_line(buf: &mut Vec<u8>) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{run, run_envs, run_streaming, run_streaming_group, run_streaming_limited, run_with_input, Ended};
+    use super::{run, run_envs, run_streaming, run_streaming_as_user, run_streaming_group, run_streaming_limited, run_with_input, Ended};
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn as_user_drops_root_and_sees_only_the_given_env() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let argv = ["sh", "-c", "id -u; id -G; umask; env | sort; echo $1", "x", "a b;$HOME"].map(String::from);
+        let envs = [("PATH", "/usr/bin:/bin"), ("SECRET", "s")].map(|(k, v)| (k.to_string(), v.to_string()));
+        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut lines = Vec::new();
+        let ended = run_streaming_as_user(&argv, &envs, dir.path(), (65534, 65534), Duration::from_secs(20), |l| {
+            lines.push(l.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(ended, Ended::Exited(0));
+        assert_eq!(&lines[..3], ["65534", "65534", "0022"]);
+        assert_eq!(lines.last().unwrap(), "a b;$HOME");
+        assert!(lines.contains(&"SECRET=s".to_string()));
+        assert!(!lines.iter().any(|l| l.starts_with("HOME=") || l.starts_with("CARGO")));
+    }
 
     #[tokio::test]
     async fn run_returns_when_a_background_child_keeps_the_pipes() {

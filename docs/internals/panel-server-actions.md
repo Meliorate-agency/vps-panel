@@ -480,6 +480,10 @@ One mail domain: follow the server default, or a protocol of its own. Same 409 /
 
 Live checks, slow because of DNS lookups: `mailIpCheckAction` checks both protocols server-wide (reverse DNS and so on); `mailDomainDnsCheckAction` checks one mail domain's DNS records for both protocols.
 
+## `src/server-actions/mcpCommands.ts`
+
+The approved command list on the MCP page (Commands tab). All admin-only; each change writes an `mcp.commands.update` audit row saying what was added, changed or removed, and revalidates `/ai-agent`. `add`, `edit` and `remove` work on the current list by the command's text, so two open tabs do not overwrite each other. At most 50 commands, no duplicates.
+
 ## `src/server-actions/mcpToken.ts`
 
 MCP keys on the MCP page (`/ai-agent`, Keys tab). All admin-only; every change revalidates `/settings` and `/ai-agent` (`refresh`) and writes an audit row naming the key by id and name.

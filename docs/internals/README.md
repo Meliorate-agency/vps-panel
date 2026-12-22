@@ -6,7 +6,7 @@ When you change a file, update its section in the same change. A new file gets a
 
 ## Docs
 
-- [agent-core-and-apps.md](agent-core-and-apps.md): 9 files, from `agent/src/auth.rs` to `agent/src/handlers/apps.rs`
+- [agent-core-and-apps.md](agent-core-and-apps.md): 10 files, from `agent/src/auth.rs` to `agent/src/handlers/apps.rs`
 - [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md): 6 files, from `agent/src/handlers/backups.rs` to `agent/src/handlers/dns_check.rs`
 - [agent-docker-files-firewall-network.md](agent-docker-files-firewall-network.md): 6 files, from `agent/src/handlers/docker_apps.rs` to `agent/src/handlers/logs.rs`
 - [agent-mail.md](agent-mail.md): 3 files, from `agent/src/handlers/mail.rs` to `agent/src/handlers/mail_check.rs`
@@ -16,15 +16,15 @@ When you change a file, update its section in the same change. A new file gets a
 - [agent-ssh-ssl-swap-system.md](agent-ssh-ssl-swap-system.md): 4 files, from `agent/src/handlers/ssh.rs` to `agent/src/handlers/system.rs`
 - [agent-services-and-runtime.md](agent-services-and-runtime.md): 9 files, from `agent/src/handlers/systemd.rs` to `agent/src/server_ip.rs`
 - [agent-snapshots.md](agent-snapshots.md): 12 files, from `agent/src/snapshot/archive.rs` to `agent/src/validate.rs`
-- [panel-pages-1.md](panel-pages-1.md): 66 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
+- [panel-pages-1.md](panel-pages-1.md): 68 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
 - [panel-pages-2.md](panel-pages-2.md): 87 files, from `src/app/(panel)/domains/[domain]/NginxCustomCard.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
 - [panel-pages-3-and-components.md](panel-pages-3-and-components.md): 60 files, from `src/app/(panel)/tasks/[id]/LiveTaskLog.tsx` to `src/components/StatusBadge/StatusBadge.module.css`
 - [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 42 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
-- [panel-lib-2.md](panel-lib-2.md): 36 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
+- [panel-lib-2.md](panel-lib-2.md): 37 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
 - [server-reset.md](server-reset.md): 6 files, the server reset feature (agent handler, uninstall and backup helpers, panel lib, action and section)
 - [server-transfer.md](server-transfer.md): 4 files, the server transfer engine in the agent (`agent/src/transfer/`)
 - [panel-transfer.md](panel-transfer.md): 13 files, the server transfer screens, peer routes, background driver and MCP tools
-- [panel-server-actions.md](panel-server-actions.md): 32 files, from `src/server-actions/apps.ts` to `src/server-actions/users.ts`
+- [panel-server-actions.md](panel-server-actions.md): 33 files, from `src/server-actions/apps.ts` to `src/server-actions/users.ts`
 
 ## Source file to doc
 
@@ -36,6 +36,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/exec.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/fs_atomic.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/agent_env.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
+| `agent/src/handlers/app_command.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/app_git.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/app_update_queue.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/apps.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
@@ -102,6 +103,8 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(auth)/login/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(auth)/totp/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/ConnectionInfo.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/ai-agent/McpCommands.module.css` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/ai-agent/McpCommandsForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/McpKeys.module.css` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/McpKeysForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/ai-agent/ToolPreview.tsx` | [panel-pages-1.md](panel-pages-1.md) |
@@ -374,6 +377,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/mcp/tools/ssh.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/transfers.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/mcp/types.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
+| `src/lib/mcpCommands.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/mcpToken.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/networks/dns.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/networks/geo.ts` | [panel-lib-2.md](panel-lib-2.md) |
@@ -427,6 +431,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/server-actions/hostname.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/ipv6.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/mail.ts` | [panel-server-actions.md](panel-server-actions.md) |
+| `src/server-actions/mcpCommands.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/mcpToken.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/networks.ts` | [panel-server-actions.md](panel-server-actions.md) |
 | `src/server-actions/notifications.ts` | [panel-server-actions.md](panel-server-actions.md) |
