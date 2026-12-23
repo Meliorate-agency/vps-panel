@@ -49,7 +49,7 @@ pub async fn start(state: AppState, req: ExportReq) -> AgentResult<String> {
     format::check_passphrase(&req.passphrase).map_err(AgentError::Invalid)?;
     refuse_overlap(&state)?;
     ensure_private_dir(Path::new(format::SNAPSHOT_DIR)).await?;
-    let task = state.tasks.create("snapshots.export");
+    let task = state.tasks.create_alone("snapshots.export", &["backups.", "snapshots."])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();

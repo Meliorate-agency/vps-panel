@@ -25,8 +25,9 @@ Adversaries we explicitly do NOT defend against:
 
 ### App isolation (defense against #2 - tenant app RCE)
 - Each deployed Node app runs as the unprivileged `apps` user with a hardened systemd unit: `ProtectSystem=strict`, `PrivateTmp=true`, `NoNewPrivileges=true`, `ReadWritePaths` limited to its source dir and a per-app data dir.
-- Apps cannot read `/etc/vps-panel`, `/var/lib/vps-panel`, the agent socket, or other apps' env files.
-- Each app's env file is mode `0640 root:apps` and contains only that app's secrets.
+- An app's start command is one plain command: nothing in front of the program, one line, no second command (`clean_exec_start` in `agent/src/validate.rs`). This holds for new apps, a changed start command, redeploys, server transfers and snapshot imports, so an app's service always runs as `apps` in that sandbox.
+- Apps cannot use the agent socket or read the panel's own secrets and database in `/etc/vps-panel` and `/var/lib/vps-panel`.
+- **Node apps are not isolated from each other.** They all run as the same `apps` user, so a compromised Node app can read the source folders, project `.env` files and running environment of the other Node apps, and so their secrets. The separate env files keep apps from getting each other's variables by accident; they are not a barrier against hostile code. Run code you do not trust as a Docker app, or on another server. A Linux user per app would close this and is not built yet.
 - A Docker app runs its image in a container with `no-new-privileges`, a process limit, and memory and CPU limits by default. The image runs as its publisher built it (often root inside the container), so deploying an image means trusting its publisher. The panel accepts only an image name, a port, env, folders and limits, never raw `docker` flags: privileged mode, the host network, the Docker socket and host paths cannot be asked for. Kept folders are named volumes, not host paths.
 - A Docker app built from Git runs `docker build` on its own checkout: the Dockerfile's `RUN` steps run in build containers, not on the host, and the build folder and Dockerfile must resolve inside the checkout (a symlink pointing out of it is refused, since the docker CLI runs as root). Build variables are stored in the image, so secrets belong in the runtime environment.
 - A Docker app's port is published on `127.0.0.1` only and reaches the internet through nginx. Docker's own port publishing bypasses UFW, so a `0.0.0.0` publish would be public whatever the firewall says; the agent never writes one.
@@ -58,6 +59,7 @@ Adversaries we explicitly do NOT defend against:
   - Values may not hold a line break, carriage return or null byte (which could smuggle in a second variable). Values are never returned or logged; the audit log gets the tool name with `app:NAME`. The agent copies the file to `/etc/vps-panel/apps/env-backups/` (root-only, newest 20 per app) before every write, and nothing is restarted. `apps.create` refuses `env` for an app that already exists.
   - This bounds what the tools do, not what deployed code can do: a full-access agent can still deploy code that reads its own app's env.
 - `apps.run_command` runs a command only when it equals an entry of the list an admin keeps on the MCP page (Commands tab); no tool can change that list. No shell is involved, and shell syntax cannot be put on the list. It runs in a Node app's folder as the unprivileged `apps` user, never as root, with the app's own env and none of the agent's, for at most 30 minutes, and env values are replaced by their names in its log (best effort). It needs a full-access key and can be turned off per key. An entry such as `npm run db:migrate` runs whatever the app's `package.json` says, so approving it trusts that app's code, which already runs on the server. Unlike the app's service, a command is not in a systemd sandbox, the same as install and build steps.
+- An admin can set one of those approved commands to run before the restart of an app's update (the app's page, Before restart). No tool can read, choose or change it; `apps.update` only causes it to run, as the same user and with the same limits.
 - Custom nginx directives (`sites.set_nginx_custom`, and the same card on the Domains page) cannot name files nginx would open as root: `include`, `load_module`, temp and cache paths, certificate and key files, Lua/Perl/njs, and log paths outside `/var/log/nginx/` are refused before `nginx -t` runs (`agent/src/handlers/nginx_custom.rs`). Before this, `access_log /etc/ld.so.preload;` was enough to turn a full-access key into root.
 - Every tool call, refused ones included, writes an audit-log row (`mcp.call`) with the tool, the result, the client address, the key name and its scope.
 
@@ -91,8 +93,13 @@ ADMIN_EMAIL=...                    # seeds the first admin only
 ADMIN_INITIAL_PASSWORD=...         # seeds the first admin only - never read again once an admin exists
 ```
 
+### Server transfers
+- Accepting a transfer trusts the sending server: its app code, site settings, databases and login keys are installed as sent. Accept only from a server you fully trust.
+- The receiving agent still writes the app services itself (only the start command comes from the sender, and it is checked), checks Docker settings like a new app's, and adds only plain host settings for a deploy key.
+
 ## Known issues
 
+- **Node apps share one user (open).** See App isolation above.
 - **Local processes can reach the panel port directly (open).** The panel listens on `127.0.0.1:10000`, and nginx is the only intended client. A Node app running as `apps` on the same server can connect to that port too, skip the Settings > Panel access allowlist (enforced by nginx) and set its own `X-Real-IP`, which spreads its login attempts over made-up addresses. The per-account limit (10 failures in 15 minutes) and the password still hold. Planned fix: a firewall rule that refuses loopback connections to port 10000 from the `apps` user (`meta skuid`), or a secret header that only nginx sends.
 - Fixed 2026-12-17: custom nginx directives could write root-owned files anywhere (see MCP server above); a Repository URL of the form `file:///...@x:`, `ext::...@x:` or `--upload-pack=...@x:` passed `is_safe_git_url` and reached root's `git clone`; `getSetupState` and `getFail2banPolicy` answered without a session; 21 RustSec advisories in agent dependencies (rustls, rustls-webpki, h2, openssl, serde_json, zstd, url, libz-sys, crossbeam-epoch, and SQLite through rusqlite 0.44), and a semver ReDoS in the panel's npm tree.
 - Not fixed: RUSTSEC-2026-0620 in `curve25519-dalek` 4.1.3 (through `age`); it affects the AVX-512 backend, which is not built by default, and needs an `age` release on curve25519-dalek 5.

@@ -84,6 +84,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(snapshot::export::startup_cleanup());
     tokio::spawn(handlers::files::purge_loop());
     tokio::spawn(notify::monitor_loop(state.panel_db.clone()));
+    tokio::spawn(handlers::backups::age_loop(state.clone()));
     let tasks = state.tasks.clone();
     tokio::spawn(async move {
         loop {

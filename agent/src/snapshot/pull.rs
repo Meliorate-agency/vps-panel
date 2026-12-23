@@ -80,7 +80,7 @@ pub async fn start(state: AppState, req: PullReq) -> AgentResult<String> {
     super::export::refuse_overlap(&state)?;
     super::export::ensure_private_dir(Path::new(format::SNAPSHOT_DIR)).await?;
     super::export::ensure_private_dir(Path::new(format::INCOMING_DIR)).await?;
-    let task = state.tasks.create("snapshots.pull");
+    let task = state.tasks.create_alone("snapshots.pull", &["backups.", "snapshots."])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();

@@ -7,6 +7,7 @@ use crate::snapshot::archive;
 use crate::snapshot::format::{self as sformat, Index};
 use crate::snapshot::pull::{Dest, PullReq};
 use crate::state::AppState;
+use askama::Template;
 use axum::extract::{Path as AxPath, State};
 use axum::Json;
 use mysql_async::prelude::*;
@@ -422,7 +423,7 @@ pub async fn pull(State(state): State<AppState>, Json(req): Json<PullBody>) -> A
     super::source::refuse_overlap(&state)?;
     crate::snapshot::export::ensure_private_dir(Path::new(OUT_DIR)).await?;
     crate::snapshot::export::ensure_private_dir(Path::new(IN_DIR)).await?;
-    let task = state.tasks.create(&format!("transfers.pull:{}", req.id));
+    let task = state.tasks.create_alone(&format!("transfers.pull:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -596,7 +597,7 @@ pub async fn import(State(state): State<AppState>, Json(req): Json<ImportBody>) 
         j.done.push("checks".into());
     }
     save_journal(&j).await?;
-    let task = state.tasks.create(&format!("transfers.import:{}", req.id));
+    let task = state.tasks.create_alone(&format!("transfers.import:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -861,6 +862,92 @@ async fn place(path: &Path, j: &mut Journal) -> AgentResult<bool> {
     Ok(true)
 }
 
+fn own_unit(a: &AppItem, sent_unit: &str) -> AgentResult<String> {
+    let command = crate::handlers::apps::start_command_of(sent_unit)
+        .ok_or_else(|| AgentError::Invalid("its service file has no start command".into()))?;
+    let command = crate::validate::clean_exec_start(&command)?;
+    if a.source_dir.is_empty() || !crate::validate::is_unit_path(&a.source_dir) {
+        return Err(AgentError::Invalid(format!("its folder {:?} cannot be used in a service", a.source_dir)));
+    }
+    crate::systemd_template::AppServiceTemplate {
+        name: &a.name,
+        working_dir: &a.source_dir,
+        exec_start: &command,
+        user: "apps",
+        env_file: &format!("{APPS_ETC}/{}.env", a.name),
+        port: a.port,
+    }
+    .render()
+    .map_err(|e| AgentError::Other(anyhow::anyhow!("service file: {e}")))
+}
+
+fn own_docker_spec(sent: &str) -> AgentResult<crate::handlers::docker_apps::DockerSpec> {
+    let spec = serde_json::from_str(sent)
+        .map_err(|_| AgentError::Invalid("its Docker settings are not readable".into()))?;
+    let spec = crate::handlers::docker_apps::normalize_spec(spec);
+    crate::handlers::docker_apps::validate_spec(&spec)?;
+    Ok(spec)
+}
+
+async fn staged_text(fs_root: &Path, path: &str) -> AgentResult<Option<String>> {
+    let staged = fs_root.join(path.trim_start_matches('/'));
+    match tokio::fs::symlink_metadata(&staged).await {
+        Ok(m) if m.is_file() => Ok(Some(tokio::fs::read_to_string(&staged).await?)),
+        Ok(_) => Err(AgentError::Invalid(format!("{path} is not a plain file in the transfer"))),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn write_own_unit(fs_root: &Path, a: &AppItem, placed: &[String]) -> AgentResult<()> {
+    let unit = format!("{UNIT_DIR}/vps-app-{}.service", a.name);
+    if placed.contains(&unit) {
+        return Ok(());
+    }
+    let sent = staged_text(fs_root, &unit)
+        .await?
+        .ok_or_else(|| AgentError::Invalid("its service file is missing from the transfer".into()))?;
+    let body = if a.runtime == "docker" {
+        let sent = staged_text(fs_root, &format!("{APPS_ETC}/{}.docker.json", a.name))
+            .await?
+            .ok_or_else(|| AgentError::Invalid("its Docker settings are missing from the transfer".into()))?;
+        crate::handlers::docker_apps::unit_text(&a.name, a.port, &own_docker_spec(&sent)?)?
+    } else {
+        own_unit(a, &sent)?
+    };
+    crate::fs_atomic::write(&fs_root.join(unit.trim_start_matches('/')), body.as_bytes(), 0o644).await
+}
+
+fn own_host_block(name: &str, sent: &str) -> Option<String> {
+    let mut lines = sent.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let first: Vec<&str> = lines.next()?.split_whitespace().collect();
+    if !matches!(first.as_slice(), [host, alias] if host.eq_ignore_ascii_case("host") && *alias == name) {
+        return None;
+    }
+    let word = |v: &str, extra: &str| {
+        v.starts_with(|c: char| c.is_ascii_alphanumeric()) && v.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    let mut out = format!("Host {name}\n");
+    for line in lines {
+        let [keyword, value] = line.split_whitespace().collect::<Vec<_>>()[..] else { return None };
+        let (keyword, ok) = match keyword.to_ascii_lowercase().as_str() {
+            "hostname" => ("HostName", word(value, ".-")),
+            "user" => ("User", word(value, "._-")),
+            "port" => ("Port", value.parse::<u16>().is_ok_and(|p| p > 0)),
+            "identitiesonly" => ("IdentitiesOnly", matches!(value, "yes" | "no")),
+            "identityfile" => (
+                "IdentityFile",
+                value == format!("~/.ssh/{name}") || value == format!("{ROOT_SSH}/{name}"),
+            ),
+            _ => return None,
+        };
+        if !ok {
+            return None;
+        }
+        out.push_str(&format!("  {keyword} {value}\n"));
+    }
+    Some(out)
+}
+
 async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     for s in &m.sites {
         if skipped(j, "site", &s.domain) {
@@ -919,13 +1006,20 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         let has_block = crate::snapshot::import::host_blocks(&cfg).iter().any(|b| {
             b.lines().next().is_some_and(|l| l.split_whitespace().skip(1).collect::<Vec<_>>() == [k.name.as_str()])
         });
-        if !has_block && k.host_block.lines().next().is_some_and(|l| l.trim_start().to_ascii_lowercase().starts_with("host ")) {
+        let block = own_host_block(&k.name, &k.host_block);
+        if !has_block && block.is_none() && !k.host_block.trim().is_empty() {
+            j.notes.push(format!(
+                "deploy key {}: its SSH settings hold more than a host, user, port and this key, so they were not copied. Add them to {ROOT_SSH}/config by hand if its apps have to update from Git.",
+                k.name
+            ));
+        }
+        if let (false, Some(block)) = (has_block, block) {
             let mut body = cfg.clone();
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
             body.push('\n');
-            body.push_str(k.host_block.trim_end());
+            body.push_str(block.trim_end());
             body.push('\n');
             crate::fs_atomic::write(&cfg_path, body.as_bytes(), 0o600).await?;
             j.ssh_config_added.push(k.name.clone());
@@ -962,9 +1056,20 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         if skipped(j, "app", &a.name) {
             continue;
         }
+        if let Err(e) = write_own_unit(&stage(&j.id).join("fs"), a, &j.placed).await {
+            task.log(format!("app {}: {e}", a.name));
+            j.skipped.insert(key("app", &a.name), e.to_string());
+            continue;
+        }
+        if a.unit_dropin {
+            j.notes.push(format!(
+                "app {}: the old server had extra service settings for it, which are not copied. Set them here again if it needs them.",
+                a.name
+            ));
+        }
         let mut failed = None;
         for p in app_paths(a) {
-            if p.starts_with(VOLUMES) {
+            if p.starts_with(VOLUMES) || p.extension().is_some_and(|x| x == "d") && p.starts_with(UNIT_DIR) {
                 continue;
             }
             if let Err(e) = place(&p, j).await {
@@ -1238,12 +1343,14 @@ async fn step_panel(state: &AppState, m: &Manifest, j: &mut Journal) -> AgentRes
                 row.insert("repo_url".into(), Value::from(a.repo_url.clone()));
             }
         }
+        row.insert("name".into(), Value::from(a.name.clone()));
+        row.insert("source_dir".into(), Value::from(a.source_dir.clone()));
         row.insert("port".into(), Value::from(*j.ports.get(&a.name).unwrap_or(&a.port)));
         row.insert("folder_id".into(), a.folder.as_ref().and_then(|f| folder_ids.get(f)).map(|id| Value::from(*id)).unwrap_or(Value::Null));
         let comment = a.comment.clone();
         let name = a.name.clone();
         state.panel_db.with(|c| {
-            insert_row(c, "apps", &row, &[])?;
+            insert_row(c, "apps", &row, &["pre_restart_command"])?;
             if let Some(text) = &comment {
                 c.execute("INSERT OR REPLACE INTO app_comments (name, comment) VALUES (?1, ?2)", rusqlite::params![name, text])?;
             }
@@ -1807,4 +1914,99 @@ async fn undo(state: &AppState, j: &mut Journal) -> Vec<String> {
         let _ = exec::run("systemctl", ["reload", "nginx"]).await;
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SENT: &str = "[Service]\nUser=other\nWorkingDirectory=/elsewhere\nExecStartPre=/usr/bin/id\nExecStart=/usr/bin/npm start\nNoNewPrivileges=false\n";
+
+    fn shop(runtime: &str) -> AppItem {
+        AppItem {
+            name: "shop".into(),
+            source_dir: "/srv/apps/shop".into(),
+            port: 3001,
+            runtime: runtime.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_moved_app_gets_this_servers_unit_with_only_its_start_command() {
+        let unit = own_unit(&shop("node"), SENT).unwrap();
+        for line in [
+            "User=apps",
+            "Group=apps",
+            "WorkingDirectory=/srv/apps/shop",
+            "EnvironmentFile=/etc/vps-panel/apps/shop.env",
+            "Environment=PORT=3001",
+            "ExecStart=/usr/bin/npm start",
+            "NoNewPrivileges=true",
+        ] {
+            assert!(unit.lines().any(|l| l == line), "{line}");
+        }
+        assert!(!unit.contains("ExecStartPre") && !unit.contains("other") && !unit.contains("elsewhere"));
+    }
+
+    #[test]
+    fn a_moved_app_with_a_start_command_this_panel_refuses_is_not_installed() {
+        assert!(own_unit(&shop("node"), "[Service]\nExecStart=+/usr/bin/npm start\n").is_err());
+        assert!(own_unit(&shop("node"), "[Service]\nUser=apps\n").is_err());
+        let nowhere = AppItem { source_dir: String::new(), ..shop("node") };
+        assert!(own_unit(&nowhere, SENT).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_unit_is_rewritten_before_it_is_put_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("etc/systemd/system/vps-app-shop.service");
+        assert!(write_own_unit(dir.path(), &shop("node"), &[]).await.is_err());
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, SENT).unwrap();
+        write_own_unit(dir.path(), &shop("node"), &[]).await.unwrap();
+        let body = std::fs::read_to_string(&unit).unwrap();
+        assert!(body.contains("User=apps") && !body.contains("User=other"));
+
+        std::fs::write(&unit, SENT).unwrap();
+        assert!(write_own_unit(dir.path(), &shop("docker"), &[]).await.is_err());
+        let placed = ["/etc/systemd/system/vps-app-shop.service".to_string()];
+        std::fs::remove_file(&unit).unwrap();
+        write_own_unit(dir.path(), &shop("node"), &placed).await.unwrap();
+    }
+
+    #[test]
+    fn docker_settings_are_checked_like_a_new_apps() {
+        assert!(own_docker_spec("{\"image\":\"louislam/uptime-kuma:1\",\"container_port\":3001}").is_ok());
+        assert!(own_docker_spec("not json").is_err());
+        assert!(own_docker_spec("{\"image\":\"a b\",\"container_port\":3001}").is_err());
+    }
+
+    #[test]
+    fn a_deploy_key_brings_only_its_own_plain_host_settings() {
+        let ours = "Host github-shop\n  HostName github.com\n  User git\n  IdentityFile ~/.ssh/github-shop\n  IdentitiesOnly yes\n";
+        assert_eq!(own_host_block("github-shop", ours).as_deref(), Some(ours));
+        assert_eq!(own_host_block("github-shop", &format!("# note\n{ours}\n")).as_deref(), Some(ours));
+        for other in [
+            "",
+            "Host *\n  User git\n",
+            "Host github-shop other\n  User git\n",
+            "Host github-shop\n  IdentityFile ~/.ssh/another\n",
+            "Host github-shop\n  HostName github.com extra\n",
+            "Host github-shop\n  ForwardAgent yes\n",
+            "Host github-shop\nHost github-other\n  User git\n",
+        ] {
+            assert_eq!(own_host_block("github-shop", other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_command_before_restart_is_not_taken_from_another_server() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE apps (name TEXT, port INTEGER, pre_restart_command TEXT);").unwrap();
+        let row = serde_json::json!({"name": "shop", "port": 3001, "pre_restart_command": "npm run migrate"});
+        insert_row(&c, "apps", row.as_object().unwrap(), &["pre_restart_command"]).unwrap();
+        let kept: Option<String> = c.query_row("SELECT pre_restart_command FROM apps", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, None);
+    }
 }

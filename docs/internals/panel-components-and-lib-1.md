@@ -678,6 +678,8 @@ Adds `users.totp_last_step` (default 0): the last accepted TOTP time step, so a 
 - `repo_url`: existing installs predate the GitHub-pull flow; the column lets the `/apps` page fetch upstream status per app.
 - `folder_id`: the `/apps` folder-grouping feature. Nullable: apps without a folder render under "Ungrouped". There is no foreign key (and so no `ON DELETE` cascade or set-null) because SQLite `ALTER TABLE` cannot add a foreign-key constraint retroactively; the cleanup is handled in `deleteAppFolderAction` (it sets `folder_id` back to NULL before dropping the folder row).
 
+- `pre_restart_command`: the approved command an update runs before the restart; NULL means off.
+
 ### `migrateSitesSchema`
 
 Adds `mode` (default `'port'`), `folder_path` and `force_www_redirect` (default 0) when missing. When `upstream_port` is still `NOT NULL` (older schema; folder sites have no port), the table is rebuilt as `sites_new` with a nullable `upstream_port`, rows copied over (`COALESCE` for the new columns), the old table dropped and the new one renamed, all in one transaction that rolls back and rethrows on failure.

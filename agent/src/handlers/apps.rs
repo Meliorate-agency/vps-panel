@@ -8,7 +8,7 @@ use crate::ipc::{OkResponse, TaskAccepted};
 use crate::nginx_template::AppVhostTemplate;
 use crate::state::AppState;
 use crate::systemd_template::AppServiceTemplate;
-use crate::validate::{is_safe_subdomain, validate_name};
+use crate::validate::{clean_exec_start, is_safe_subdomain, is_unit_path, validate_name};
 use askama::Template;
 use axum::{
     extract::{Path, Query, State},
@@ -500,20 +500,16 @@ pub async fn create(
         return Err(AgentError::Invalid("port must be in 1024..65535".into()));
     }
     validate_source_dir(&req.source_dir)?;
-    if let Some(exec_start) = &req.exec_start {
-        if exec_start.chars().any(|c| c.is_control()) {
-            return Err(AgentError::Invalid(
-                "exec_start must be a single line with no control characters".into(),
-            ));
-        }
-        if exec_start.trim().is_empty() {
-            return Err(AgentError::Invalid("exec_start must not be empty".into()));
-        }
+    if !is_unit_path(&req.source_dir) {
+        return Err(AgentError::Invalid(
+            "source_dir must not contain spaces, quotes, backslashes or %".into(),
+        ));
     }
     if let Some(env) = &req.env {
         validate_env_keys(env)?;
     }
     let mut req = req;
+    req.exec_start = req.exec_start.as_deref().map(clean_exec_start).transpose()?;
     if resolve_runtime(&req).await? == "docker" {
         req.runtime = Some("docker".into());
         match req.docker.take() {
@@ -629,15 +625,27 @@ async fn run_deploy(
         )));
     }
 
-    if do_pull {
-        pull_source(cfg, &req.name, &req.source_dir, req.repo_url.as_deref(), step == "pull", task).await?;
-    }
-
-    let snapshot = if (do_install || do_build) && PathBuf::from(&req.source_dir).is_dir() {
+    let mut snapshot = if (do_install || do_build) && PathBuf::from(&req.source_dir).is_dir() {
         Some(ArtifactSnapshot::take(&req.name, &req.source_dir, task).await)
     } else {
         None
     };
+    if do_pull {
+        if let Some(snapshot) = &mut snapshot {
+            normalize_checkout_owner(cfg, &req.source_dir).await;
+            snapshot.hold_commit(app_git::head_commit(&req.source_dir).await).await;
+        }
+        let pulled = pull_source(cfg, &req.name, &req.source_dir, req.repo_url.as_deref(), step == "pull", task).await;
+        if let (Err(_), Some(snapshot)) = (&pulled, &snapshot) {
+            snapshot.discard().await;
+        }
+        pulled?;
+    }
+    if let Some(snapshot) = &snapshot {
+        if !(do_install && has_lockfile(&req.source_dir)) {
+            snapshot.separate_modules(task).await;
+        }
+    }
     let staged: AgentResult<()> = async {
         if do_install {
             let src = PathBuf::from(&req.source_dir);
@@ -764,6 +772,7 @@ async fn run_deploy(
             .await
             .unwrap_or_else(|| "/usr/bin/npm start".to_string()),
     };
+    let exec_start = clean_exec_start(&exec_start)?;
 
     let unit_existed = unit_path.exists();
     task.log(format!("writing systemd unit {}", unit_path.display()));
@@ -1351,11 +1360,102 @@ const RUNTIME_ARTIFACT_DIRS: &[&str] = &["node_modules", ".next", ".output", "di
 const BUILD_SNAPSHOT_BASE: &str = "/var/lib/vps-panel/build-snapshots";
 
 const SNAPSHOT_COMPLETE: &str = ".complete";
+const SNAPSHOT_COMMIT: &str = ".commit";
+const SNAPSHOT_RESTARTED: &str = ".restarted";
+const LINKED_ARTIFACT: &str = "node_modules";
+const DISK_HEADROOM: u64 = 512 * 1024 * 1024;
 
 pub(crate) struct ArtifactSnapshot {
     source_dir: PathBuf,
     dir: PathBuf,
     names: Vec<&'static str>,
+    commit: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Restored {
+    build: bool,
+    checkout: app_git::Rollback,
+}
+
+impl Restored {
+    fn complete(&self) -> bool {
+        self.build && self.checkout != app_git::Rollback::Stuck
+    }
+}
+
+fn has_lockfile(source_dir: &str) -> bool {
+    std::path::Path::new(source_dir).join("package-lock.json").is_file()
+}
+
+async fn artifact_parts(dir: &std::path::Path) -> AgentResult<Option<Vec<PathBuf>>> {
+    if !dir.ends_with(".next") {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_name() != "cache" {
+            parts.push(entry.path());
+        }
+    }
+    Ok(Some(parts))
+}
+
+async fn fits_on_disk(paths: &[PathBuf], target: &std::path::Path) -> bool {
+    let mut args = vec![std::ffi::OsString::from("-skc"), "--".into()];
+    args.extend(paths.iter().map(|p| p.clone().into_os_string()));
+    let Ok(out) = exec::run("du", &args).await else {
+        return true;
+    };
+    let kib = out
+        .stdout
+        .lines()
+        .last()
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    crate::handlers::files::available_bytes(target).is_none_or(|free| free >= kib * 1024 + DISK_HEADROOM)
+}
+
+async fn copy_artifact(live: &std::path::Path, saved: &std::path::Path) -> AgentResult<bool> {
+    let parts = artifact_parts(live).await?;
+    let sources = parts.clone().unwrap_or_else(|| vec![live.to_path_buf()]);
+    let room = saved.parent().unwrap_or(saved);
+    if !sources.is_empty() && !fits_on_disk(&sources, room).await {
+        return Ok(false);
+    }
+    let mut args: Vec<std::ffi::OsString> = vec!["-a".into(), "--reflink=auto".into()];
+    if parts.is_none() {
+        args.push("-T".into());
+        args.push("--".into());
+        args.push(live.into());
+        args.push(saved.into());
+    } else {
+        tokio::fs::create_dir(saved).await?;
+        let meta = tokio::fs::metadata(live).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::os::unix::fs::chown(saved, Some(meta.uid()), Some(meta.gid()))?;
+        }
+        tokio::fs::set_permissions(saved, meta.permissions()).await?;
+        if sources.is_empty() {
+            return Ok(true);
+        }
+        args.push("-t".into());
+        args.push(saved.into());
+        args.push("--".into());
+        args.extend(sources.into_iter().map(PathBuf::into_os_string));
+    }
+    exec::run("cp", &args).await?;
+    Ok(true)
+}
+
+async fn link_artifact(live: &std::path::Path, saved: &std::path::Path) -> AgentResult<()> {
+    exec::run("cp", [std::ffi::OsStr::new("-al"), live.as_os_str(), saved.as_os_str()])
+        .await
+        .map(|_| ())
 }
 
 impl ArtifactSnapshot {
@@ -1369,6 +1469,7 @@ impl ArtifactSnapshot {
             source_dir: PathBuf::from(source_dir),
             dir: dir.clone(),
             names: Vec::new(),
+            commit: None,
         };
         snap.recover_interrupted(task).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1385,8 +1486,8 @@ impl ArtifactSnapshot {
             if !is_dir {
                 continue;
             }
-            match exec::run("cp", [std::ffi::OsStr::new("-al"), live.as_os_str(), dir.join(name).as_os_str()]).await {
-                Ok(_) => snap.names.push(name),
+            match Self::save_artifact(name, &live, &dir.join(name), task).await {
+                Ok(()) => snap.names.push(name),
                 Err(e) => {
                     let _ = tokio::fs::remove_dir_all(dir.join(name)).await;
                     task.log(format!(
@@ -1406,10 +1507,79 @@ impl ArtifactSnapshot {
         snap
     }
 
-    async fn recover_interrupted(&mut self, task: &crate::ipc::tasks::TaskHandle) {
-        if !self.dir.join(SNAPSHOT_COMPLETE).is_file() {
+    async fn save_artifact(
+        name: &str,
+        live: &std::path::Path,
+        saved: &std::path::Path,
+        task: &crate::ipc::tasks::TaskHandle,
+    ) -> AgentResult<()> {
+        if name == LINKED_ARTIFACT && link_artifact(live, saved).await.is_ok() {
+            return Ok(());
+        }
+        let _ = tokio::fs::remove_dir_all(saved).await;
+        if copy_artifact(live, saved).await? {
+            return Ok(());
+        }
+        link_artifact(live, saved).await?;
+        task.log(format!(
+            "not enough free disk space for a separate copy of {name}: it is saved as links, which a build that rewrites files in place also changes"
+        ));
+        Ok(())
+    }
+
+    pub(crate) async fn separate_modules(&self, task: &crate::ipc::tasks::TaskHandle) {
+        if !self.names.contains(&LINKED_ARTIFACT) {
             return;
         }
+        let saved = self.dir.join(LINKED_ARTIFACT);
+        let own = self.dir.join(".modules-copy");
+        let linked = self.dir.join(".modules-linked");
+        let separated = async {
+            if !copy_artifact(&saved, &own).await? {
+                return Ok(false);
+            }
+            tokio::fs::rename(&saved, &linked).await?;
+            tokio::fs::rename(&own, &saved).await?;
+            AgentResult::Ok(true)
+        }
+        .await;
+        let _ = tokio::fs::remove_dir_all(&linked).await;
+        let _ = tokio::fs::remove_dir_all(&own).await;
+        match separated {
+            Ok(true) => {}
+            Ok(false) => task.log(format!(
+                "not enough free disk space for a separate copy of {LINKED_ARTIFACT}: packages changed in place cannot be undone"
+            )),
+            Err(e) => task.log(format!("could not make a separate copy of {LINKED_ARTIFACT}: {e}")),
+        }
+    }
+
+    pub(crate) async fn hold_commit(&mut self, commit: Option<String>) {
+        if let Some(c) = &commit {
+            let _ = tokio::fs::write(self.dir.join(SNAPSHOT_COMMIT), c.as_bytes()).await;
+        }
+        self.commit = commit;
+    }
+
+    async fn mark_restarted(&self) {
+        let _ = tokio::fs::write(self.dir.join(SNAPSHOT_RESTARTED), b"").await;
+    }
+
+    async fn checkout_moved(&self) -> bool {
+        self.commit.is_some() && app_git::head_commit(&self.source_dir.to_string_lossy()).await != self.commit
+    }
+
+    async fn held_commit(dir: &std::path::Path) -> Option<String> {
+        let text = tokio::fs::read_to_string(dir.join(SNAPSHOT_COMMIT)).await.ok()?;
+        let commit = text.trim();
+        app_git::is_commit(commit).then(|| commit.to_string())
+    }
+
+    async fn recover_interrupted(&mut self, task: &crate::ipc::tasks::TaskHandle) {
+        if !self.dir.join(SNAPSHOT_COMPLETE).is_file() || self.dir.join(SNAPSHOT_RESTARTED).is_file() {
+            return;
+        }
+        self.commit = Self::held_commit(&self.dir).await;
         for name in RUNTIME_ARTIFACT_DIRS {
             let saved = tokio::fs::symlink_metadata(self.dir.join(name))
                 .await
@@ -1419,15 +1589,18 @@ impl ArtifactSnapshot {
                 self.names.push(name);
             }
         }
-        if !self.names.is_empty() {
+        if !self.names.is_empty() || self.commit.is_some() {
             task.log("the last install or build was interrupted: putting back the build saved before it");
             self.restore(task).await;
         }
         self.names.clear();
+        self.commit = None;
     }
 
-    pub(crate) async fn restore(&self, task: &crate::ipc::tasks::TaskHandle) -> bool {
+    pub(crate) async fn restore(&self, task: &crate::ipc::tasks::TaskHandle) -> Restored {
+        let _ = tokio::fs::remove_file(self.dir.join(SNAPSHOT_RESTARTED)).await;
         let mut ok = true;
+        let mut cleared = Vec::new();
         for name in &self.names {
             let live = self.source_dir.join(name);
             if tokio::fs::symlink_metadata(&live).await.is_ok() {
@@ -1437,12 +1610,23 @@ impl ArtifactSnapshot {
                     continue;
                 }
             }
-            if let Err(e) = tokio::fs::rename(self.dir.join(name), &live).await {
-                task.log(format!("could not restore {}: {e}", live.display()));
+            cleared.push(name);
+        }
+        let checkout =
+            app_git::roll_back(&self.source_dir.to_string_lossy(), self.commit.as_deref(), task).await;
+        for name in cleared {
+            let (saved, live) = (self.dir.join(name), self.source_dir.join(name));
+            let shown = live.display().to_string();
+            let _ = tokio::fs::remove_dir_all(&live).await;
+            let moved = tokio::task::spawn_blocking(move || crate::snapshot::import::move_path(&saved, &live)).await;
+            if let Err(e) = moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+                task.log(format!("could not restore {shown}: {e}"));
                 ok = false;
             }
         }
-        let _ = tokio::fs::remove_dir_all(&self.dir).await;
+        if ok {
+            let _ = tokio::fs::remove_dir_all(&self.dir).await;
+        }
         if !self.names.is_empty() {
             task.log(if ok {
                 format!("restored the previous {}", self.names.join(", "))
@@ -1450,7 +1634,7 @@ impl ArtifactSnapshot {
                 "restoring the previous build was incomplete, see above".to_string()
             });
         }
-        ok
+        Restored { build: ok, checkout }
     }
 
     pub(crate) async fn discard(&self) {
@@ -1463,10 +1647,11 @@ impl ArtifactSnapshot {
         }
         let mut snap = ArtifactSnapshot {
             source_dir: PathBuf::from(source_dir),
+            commit: Self::held_commit(&dir).await,
             dir,
             names: Vec::new(),
         };
-        let mut broken = false;
+        let mut broken = !snap.dir.join(SNAPSHOT_RESTARTED).is_file() && snap.checkout_moved().await;
         for name in RUNTIME_ARTIFACT_DIRS {
             let saved = snap.dir.join(name);
             if !is_real_dir(&saved).await {
@@ -1531,10 +1716,9 @@ pub async fn recover_interrupted_builds(state: AppState) {
         task.start();
         task.log(format!(
             "an install or build of {name} was interrupted when the agent stopped: \
-             putting back the build saved before it ({}) in {source_dir}",
-            snapshot.names.join(", ")
+             putting back what was saved before it in {source_dir}"
         ));
-        let restored = snapshot.restore(&task).await;
+        let restored = snapshot.restore(&task).await.complete();
         tracing::info!(app = %name, complete = restored, "put back the build saved before an interrupted install or build");
         if restored {
             restart_on_restored_build(&state, &name, &task).await;
@@ -1709,7 +1893,13 @@ pub(crate) struct UpdateJob {
     name: String,
     slot_port: Option<u16>,
     repo_url: Option<String>,
-    node: Option<(String, String)>,
+    node: Option<NodeJob>,
+}
+
+struct NodeJob {
+    source_dir: String,
+    unit: String,
+    before_restart: Option<super::app_command::BeforeRestart>,
 }
 
 pub(crate) async fn prepare_update(state: &AppState, name: &str) -> AgentResult<UpdateJob> {
@@ -1741,8 +1931,16 @@ pub(crate) async fn prepare_update(state: &AppState, name: &str) -> AgentResult<
     if let Some(url) = job.repo_url.as_deref() {
         check_repo_url(url)?;
     }
+    let before_restart = match stored_before_restart(&state.panel_db, name)? {
+        Some(command) => Some(super::app_command::BeforeRestart::new(&state.config, &command)?),
+        None => None,
+    };
     refuse_if_app_task_running(state, name)?;
-    job.node = Some((source_dir, format!("{VPS_APP_PREFIX}{name}.service")));
+    job.node = Some(NodeJob {
+        source_dir,
+        unit: format!("{VPS_APP_PREFIX}{name}.service"),
+        before_restart,
+    });
     Ok(job)
 }
 
@@ -1760,13 +1958,12 @@ impl UpdateJob {
                 ))
                 .await
             }
-            Some((source_dir, unit)) => {
+            Some(node) => {
                 Box::pin(run_app_update(
                     &self.cfg,
                     &self.name,
-                    source_dir,
+                    node,
                     self.repo_url.as_deref(),
-                    unit,
                     self.slot_port,
                     &task,
                 ))
@@ -1811,21 +2008,28 @@ pub(crate) fn running_app_task(state: &AppState, name: &str) -> Option<(&'static
 async fn run_app_update(
     cfg: &crate::config::Config,
     name: &str,
-    source_dir: &str,
+    job: &NodeJob,
     repo_url: Option<&str>,
-    unit: &str,
     slot_port: Option<u16>,
     task: &crate::ipc::tasks::TaskHandle,
 ) -> AgentResult<()> {
+    let (source_dir, unit) = (job.source_dir.as_str(), job.unit.as_str());
     let was_active = unit_prop(unit, "ActiveState").await == "active";
 
-    pull_checkout(cfg, name, source_dir, repo_url, task).await?;
-
-    let snapshot = ArtifactSnapshot::take(name, source_dir, task).await;
+    let mut snapshot = ArtifactSnapshot::take(name, source_dir, task).await;
+    normalize_checkout_owner(cfg, source_dir).await;
+    snapshot.hold_commit(app_git::head_commit(source_dir).await).await;
+    if let Err(e) = pull_checkout(cfg, name, source_dir, repo_url, task).await {
+        snapshot.discard().await;
+        return Err(e);
+    }
+    if !has_lockfile(source_dir) {
+        snapshot.separate_modules(task).await;
+    }
     let build_env = build_env_for(name).await;
     if let Err(e) = install_and_build(cfg, source_dir, &build_env, task).await {
         task.log(format!("install/build failed: {e}"));
-        snapshot.restore(task).await;
+        let restored = snapshot.restore(task).await;
         if slot_port.is_some() && was_active {
             match app_systemctl(&["restart"], unit).await {
                 Ok(()) => task.log(format!("restarted {unit} on the previous build")),
@@ -1833,8 +2037,20 @@ async fn run_app_update(
             }
         }
         return Err(AgentError::Other(anyhow::anyhow!(
-            "update failed and was rolled back to the previous build: {e}"
+            "update failed and was rolled back to the previous build: {e}{}",
+            restored.checkout.sentence()
         )));
+    }
+
+    if let Some(command) = &job.before_restart {
+        if let Err(e) = command.run(name, source_dir, task).await {
+            task.log(format!("the command to run before restart failed: {e}"));
+            let restored = snapshot.restore(task).await;
+            return Err(AgentError::Other(anyhow::anyhow!(
+                "the command to run before restart failed, so the previous build was put back and the app was not restarted: {e}{}",
+                restored.checkout.sentence()
+            )));
+        }
     }
 
     let Some(port) = slot_port else {
@@ -1843,11 +2059,17 @@ async fn run_app_update(
         return Ok(());
     };
     task.log(format!("restarting {unit}"));
-    app_systemctl(&["restart"], unit).await?;
-    task.log(format!(
-        "waiting for port {port}, then {APP_STABLE_SECS}s to confirm the new version stays up"
-    ));
-    match verify_app_up(unit, port, Duration::from_secs(45)).await {
+    snapshot.mark_restarted().await;
+    let up = match app_systemctl(&["restart"], unit).await {
+        Ok(()) => {
+            task.log(format!(
+                "waiting for port {port}, then {APP_STABLE_SECS}s to confirm the new version stays up"
+            ));
+            verify_app_up(unit, port, Duration::from_secs(45)).await
+        }
+        Err(e) => Err(format!("{unit} could not be restarted: {e}")),
+    };
+    match up {
         Ok(()) => {
             snapshot.discard().await;
             task.log("restarted; the new version is up");
@@ -1856,20 +2078,22 @@ async fn run_app_update(
         Err(reason) => {
             task.log(format!("=== {reason} ==="));
             log_journal_tail(unit, 60, task).await;
-            if snapshot.names.is_empty() {
+            if snapshot.names.is_empty() && !snapshot.checkout_moved().await {
+                snapshot.discard().await;
                 return Err(AgentError::Other(anyhow::anyhow!(
                     "{reason}; there was no previous build to roll back to"
                 )));
             }
             task.log("rolling back to the previous build");
-            snapshot.restore(task).await;
+            let restored = snapshot.restore(task).await;
             let _ = app_systemctl(&["restart"], unit).await;
             let rollback = match verify_app_up(unit, port, Duration::from_secs(45)).await {
                 Ok(()) => "the previous build is running again".to_string(),
                 Err(e) => format!("the previous build did not come back up either: {e}"),
             };
             Err(AgentError::Other(anyhow::anyhow!(
-                "the new version did not stay up ({reason}); {rollback}. The checkout stays on the new commit - fix it and run Update again"
+                "the new version did not stay up ({reason}); {rollback}{}",
+                restored.checkout.sentence()
             )))
         }
     }
@@ -2178,15 +2402,7 @@ pub async fn set_entrypoint(
             "a Docker app runs its image's own command - change the image instead".into(),
         ));
     }
-    let exec = req.exec_start.trim();
-    if exec.is_empty() {
-        return Err(AgentError::Invalid("exec_start must not be empty".into()));
-    }
-    if exec.chars().any(|c| c.is_control()) {
-        return Err(AgentError::Invalid(
-            "exec_start must be a single line with no control characters".into(),
-        ));
-    }
+    let exec = clean_exec_start(&req.exec_start)?;
 
     let unit = format!("{VPS_APP_PREFIX}{name}.service");
     let unit_path = PathBuf::from(format!("/etc/systemd/system/{unit}"));
@@ -2767,7 +2983,11 @@ pub(crate) async fn build_env_for(name: &str) -> Vec<(String, String)> {
 
 async fn existing_exec_start(unit_path: &std::path::Path) -> Option<String> {
     let body = tokio::fs::read_to_string(unit_path).await.ok()?;
-    body.lines()
+    start_command_of(&body)
+}
+
+pub(crate) fn start_command_of(unit: &str) -> Option<String> {
+    unit.lines()
         .find_map(|l| l.strip_prefix("ExecStart="))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -2840,6 +3060,22 @@ pub(crate) fn stored_repo_url(state: &AppState, name: &str) -> Option<String> {
         .flatten()
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty())
+}
+
+fn stored_before_restart(db: &crate::db::PanelDb, name: &str) -> AgentResult<Option<String>> {
+    let stored = db.with(|conn| {
+        conn.query_row(
+            "SELECT pre_restart_command FROM apps WHERE name = ?1",
+            rusqlite::params![name],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e if e.to_string().contains("no such column") => Ok(None),
+            e => Err(e),
+        })
+    })?;
+    Ok(stored.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()))
 }
 
 pub(crate) async fn normalize_checkout_owner(cfg: &crate::config::Config, dir: &str) {
@@ -3042,7 +3278,7 @@ ExecStart=/usr/bin/npm start
         assert!(!src.join("node_modules/half").exists());
         assert_eq!(next.names, ["node_modules"]);
         std::fs::remove_dir_all(src.join("node_modules")).unwrap();
-        assert!(next.restore(&task).await);
+        assert!(next.restore(&task).await.complete());
         assert_eq!(std::fs::read_to_string(&module).unwrap(), "good");
         assert!(!snaps.exists());
 
@@ -3089,7 +3325,7 @@ ExecStart=/usr/bin/npm start
         std::fs::create_dir_all(src.join("node_modules/half")).unwrap();
         let left = ArtifactSnapshot::left_by_interrupted_run(snaps.clone(), source_dir).await.unwrap();
         assert_eq!(left.names, ["node_modules", ".next"]);
-        assert!(left.restore(&task).await);
+        assert!(left.restore(&task).await.complete());
         assert_eq!(std::fs::read_to_string(&module).unwrap(), "good");
         assert!(!src.join("node_modules/half").exists());
         assert_eq!(std::fs::read_to_string(&page).unwrap(), "good");
@@ -3101,7 +3337,7 @@ ExecStart=/usr/bin/npm start
         std::fs::remove_file(&module).unwrap();
         std::fs::write(&module, "new").unwrap();
         let left = ArtifactSnapshot::left_by_interrupted_run(snaps.clone(), source_dir).await.unwrap();
-        assert!(left.restore(&task).await);
+        assert!(left.restore(&task).await.complete());
         assert_eq!(std::fs::read_to_string(&page).unwrap(), "good");
         assert_eq!(std::fs::read_to_string(&module).unwrap(), "good");
 
@@ -3118,6 +3354,114 @@ ExecStart=/usr/bin/npm start
         assert_eq!(snapshot_source_dir(&snaps).await, None);
         std::fs::remove_file(snaps.join(SNAPSHOT_COMPLETE)).unwrap();
         assert!(ArtifactSnapshot::left_by_interrupted_run(snaps.clone(), source_dir).await.is_none());
+        task.finish(true);
+    }
+
+    #[test]
+    fn the_command_before_restart_is_off_until_it_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::PanelDb::open(&dir.path().join("panel.db")).unwrap();
+        assert!(stored_before_restart(&db, "web").is_err());
+        db.with(|c| c.execute_batch("CREATE TABLE apps (name TEXT PRIMARY KEY); INSERT INTO apps VALUES ('web');")).unwrap();
+        assert_eq!(stored_before_restart(&db, "web").unwrap(), None);
+        db.with(|c| c.execute_batch("ALTER TABLE apps ADD COLUMN pre_restart_command TEXT;")).unwrap();
+        assert_eq!(stored_before_restart(&db, "web").unwrap(), None);
+        assert_eq!(stored_before_restart(&db, "gone").unwrap(), None);
+        db.with(|c| c.execute("UPDATE apps SET pre_restart_command = ' npm run db:migrate '", [])).unwrap();
+        assert_eq!(stored_before_restart(&db, "web").unwrap().as_deref(), Some("npm run db:migrate"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_saved_build_does_not_change_when_files_are_rewritten_in_place() {
+        let (_db, tasks) = tracker();
+        let task = tasks.create("apps.update:web");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("web");
+        let snaps = dir.path().join("snapshots/web");
+        built_app(&src, "good");
+        std::fs::create_dir_all(src.join(".next/cache")).unwrap();
+        std::fs::write(src.join(".next/cache/big"), "cache").unwrap();
+        std::fs::create_dir_all(src.join("dist")).unwrap();
+        std::fs::write(src.join("dist/main.js"), "good").unwrap();
+        let module = src.join("node_modules/pkg/index.js");
+
+        let snap = ArtifactSnapshot::take_in(snaps.clone(), src.to_str().unwrap(), &task).await;
+        assert!(!snaps.join(".next/cache").exists());
+        snap.separate_modules(&task).await;
+        assert!(snaps.join("node_modules/pkg/index.js").exists());
+        for file in [src.join("dist/main.js"), src.join(".next/server/app.js"), module.clone()] {
+            std::fs::write(&file, "rewritten").unwrap();
+        }
+        assert!(snap.restore(&task).await.complete());
+        for file in [src.join("dist/main.js"), src.join(".next/server/app.js"), module] {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "good", "{}", file.display());
+        }
+        assert!(!snaps.exists());
+        task.finish(true);
+    }
+
+    #[cfg(unix)]
+    fn commit_app(src: &std::path::Path, body: &str) -> String {
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(src)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        std::fs::create_dir_all(src).unwrap();
+        std::fs::write(src.join(".gitignore"), "node_modules\n.next\n.env\n").unwrap();
+        std::fs::write(src.join("app.js"), body).unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", body]);
+        git(&["rev-parse", "HEAD"])
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_interrupted_update_puts_the_checkout_back_with_its_build() {
+        let (_db, tasks) = tracker();
+        let task = tasks.create("apps.update:web");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("web");
+        let snaps = dir.path().join("snapshots/web");
+        let source_dir = src.to_str().unwrap();
+        let first = commit_app(&src, "one");
+        std::fs::write(src.join(".env"), "SECRET=1").unwrap();
+        built_app(&src, "good");
+
+        let mut snap = ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await;
+        snap.hold_commit(app_git::head_commit(source_dir).await).await;
+        assert_eq!(snap.commit.as_deref(), Some(first.as_str()));
+        assert!(ArtifactSnapshot::left_by_interrupted_run(snaps.clone(), source_dir).await.is_none());
+        let second = commit_app(&src, "two");
+        drop(snap);
+
+        let left = ArtifactSnapshot::left_by_interrupted_run(snaps.clone(), source_dir).await.unwrap();
+        let restored = left.restore(&task).await;
+        assert_eq!(restored, Restored { build: true, checkout: app_git::Rollback::PutBack });
+        assert_eq!(app_git::head_commit(source_dir).await.as_deref(), Some(first.as_str()));
+        assert_eq!(std::fs::read_to_string(src.join("app.js")).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(src.join(".env")).unwrap(), "SECRET=1");
+        assert_eq!(std::fs::read_to_string(src.join(".next/server/app.js")).unwrap(), "good");
+
+        let mut snap = ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await;
+        snap.hold_commit(app_git::head_commit(source_dir).await).await;
+        let third = commit_app(&src, "three");
+        assert_ne!(third, second);
+        snap.mark_restarted().await;
+        drop(snap);
+        assert!(
+            ArtifactSnapshot::left_by_interrupted_run(snaps.clone(), source_dir).await.is_none(),
+            "the new version was already started"
+        );
+        ArtifactSnapshot::take_in(snaps.clone(), source_dir, &task).await.discard().await;
+        assert_eq!(app_git::head_commit(source_dir).await.as_deref(), Some(third.as_str()));
         task.finish(true);
     }
 

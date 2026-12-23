@@ -75,6 +75,30 @@ pub async fn run(
     Ok(Json(TaskAccepted { task_id }))
 }
 
+pub(crate) struct BeforeRestart {
+    argv: Vec<String>,
+    run_as: RunAs,
+}
+
+impl BeforeRestart {
+    pub(crate) fn new(cfg: &crate::config::Config, command: &str) -> AgentResult<Self> {
+        let refused = |e: AgentError| {
+            AgentError::Invalid(format!(
+                "the command to run before restart cannot be run ({e}): choose another one on the app's page"
+            ))
+        };
+        Ok(BeforeRestart {
+            argv: parse_command(command).map_err(refused)?,
+            run_as: apps_user(cfg.apps_uid, cfg.apps_gid).map_err(refused)?,
+        })
+    }
+
+    pub(crate) async fn run(&self, name: &str, source_dir: &str, task: &TaskHandle) -> AgentResult<()> {
+        task.log("the build is ready; next is the command set to run before the restart");
+        execute(name, source_dir, &self.argv, &self.run_as, task).await
+    }
+}
+
 fn parse_command(command: &str) -> AgentResult<Vec<String>> {
     if command.len() > MAX_COMMAND_LEN {
         return Err(AgentError::Invalid(format!("command is too long (at most {MAX_COMMAND_LEN} characters)")));
@@ -107,6 +131,15 @@ fn is_install(argv: &[String]) -> bool {
         Some(verb) => INSTALL_VERBS.contains(&verb.as_str()),
         None => program == "yarn",
     }
+}
+
+fn starts_clean(argv: &[String]) -> bool {
+    argv.first().is_some_and(|p| p == "npm")
+        && argv
+            .iter()
+            .skip(1)
+            .find(|a| !a.starts_with('-'))
+            .is_some_and(|verb| verb == "ci" || verb == "clean-install")
 }
 
 fn replaces_build(argv: &[String]) -> bool {
@@ -159,6 +192,30 @@ async fn run_in_app(
     run_as: &RunAs,
     task: &TaskHandle,
 ) -> AgentResult<()> {
+    if !replaces_build(argv) {
+        return execute(name, source_dir, argv, run_as, task).await;
+    }
+    let snapshot = ArtifactSnapshot::take(name, source_dir, task).await;
+    if !starts_clean(argv) {
+        snapshot.separate_modules(task).await;
+    }
+    let done = execute(name, source_dir, argv, run_as, task).await;
+    if done.is_ok() {
+        snapshot.discard().await;
+        task.log("the app was not restarted: a running app picks this up at its next restart");
+    } else {
+        snapshot.restore(task).await;
+    }
+    done
+}
+
+async fn execute(
+    name: &str,
+    source_dir: &str,
+    argv: &[String],
+    run_as: &RunAs,
+    task: &TaskHandle,
+) -> AgentResult<()> {
     let app_env = build_env_for(name).await;
     let hidden = hidden_values(&app_env);
     let mut envs = vec![
@@ -176,11 +233,6 @@ async fn run_in_app(
     envs.push(("LOGNAME".to_string(), run_as.name.clone()));
 
     let shown = argv.join(" ");
-    let snapshot = if replaces_build(argv) {
-        Some(ArtifactSnapshot::take(name, source_dir, task).await)
-    } else {
-        None
-    };
     task.log(format!("running {shown} in {source_dir} as {}", run_as.name));
     let ended = exec::run_streaming_as_user(
         argv,
@@ -192,13 +244,7 @@ async fn run_in_app(
     )
     .await;
     let failure = match ended {
-        Ok(exec::Ended::Exited(0)) => {
-            if let Some(s) = &snapshot {
-                s.discard().await;
-                task.log("the app was not restarted: a running app picks this up at its next restart");
-            }
-            return Ok(());
-        }
+        Ok(exec::Ended::Exited(0)) => return Ok(()),
         Ok(exec::Ended::Exited(code)) => format!("{shown} exited with code {code}"),
         Ok(exec::Ended::TimedOut) => format!(
             "{shown} was still running after {} minutes and was stopped",
@@ -206,9 +252,6 @@ async fn run_in_app(
         ),
         Err(e) => format!("{shown} could not be run: {e}"),
     };
-    if let Some(s) = &snapshot {
-        s.restore(task).await;
-    }
     Err(AgentError::Other(anyhow::anyhow!("{failure}")))
 }
 
@@ -269,6 +312,45 @@ mod tests {
             hide("production 3000 postgres://u:abcdefgh@db/x abcdefgh second-line-2", &hidden),
             "production 3000 [DATABASE_URL] [SECRET] [KEY]"
         );
+    }
+
+    #[test]
+    fn only_a_clean_install_leaves_saved_packages_alone() {
+        for c in ["npm ci", "npm --no-audit ci", "npm clean-install"] {
+            assert!(starts_clean(&argv(c)), "{c}");
+        }
+        for c in ["npm install", "npm run build", "pnpm install", "yarn", "npm run ci"] {
+            assert!(!starts_clean(&argv(c)), "{c}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_command_before_restart_reports_a_failure() {
+        let nobody = nix::unistd::User::from_name("nobody").ok().flatten();
+        let (true, Some(user)) = (nix::unistd::getuid().is_root(), nobody) else { return };
+        let db = tempfile::tempdir().unwrap();
+        let panel = crate::db::PanelDb::open(&db.path().join("panel.db")).unwrap();
+        panel
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TABLE tasks (id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
+                     started_at TEXT NOT NULL, finished_at TEXT, log_blob TEXT NOT NULL DEFAULT '');",
+                )
+            })
+            .unwrap();
+        let task = crate::ipc::tasks::TaskTracker::new(panel).create("apps.update:web");
+        let app = tempfile::tempdir().unwrap();
+        std::os::unix::fs::chown(app.path(), Some(user.uid.as_raw()), Some(user.gid.as_raw())).unwrap();
+        let dir = app.path().to_str().unwrap();
+        let step = |command: &str| BeforeRestart {
+            argv: argv(command),
+            run_as: apps_user(user.uid.as_raw(), user.gid.as_raw()).unwrap(),
+        };
+        step("touch migrated").run("no-such-app-here", dir, &task).await.unwrap();
+        assert!(app.path().join("migrated").exists());
+        assert!(step("false").run("no-such-app-here", dir, &task).await.is_err());
+        assert!(step("no-such-program-here").run("no-such-app-here", dir, &task).await.is_err());
+        task.finish(true);
     }
 
     #[test]

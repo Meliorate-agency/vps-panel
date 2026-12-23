@@ -70,7 +70,7 @@ Stops both services, removes systemd units, the panel's nginx vhost, the agent b
 
 ## Backups
 
-On the Backups page. The restic repository is `/var/backups/vps-panel`, on the same server: copy it somewhere else yourself until off-server destinations are supported.
+On the Backups page. The restic repository is `/var/backups/vps-panel`, on the same server: copy it somewhere else yourself until off-server destinations are supported. Backups run only when you start one; the page and the notifications say when the newest one is 3 days old or more. When a database dump fails, the backup ends as failed and no older backup is removed.
 
 ## Manual recovery
 

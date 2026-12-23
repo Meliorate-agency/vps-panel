@@ -432,8 +432,12 @@ fn docker_bin() -> AgentResult<&'static str> {
         })
 }
 
+pub fn unit_text(name: &str, port: u16, spec: &DockerSpec) -> AgentResult<String> {
+    Ok(render_unit(name, port, spec, docker_bin()?))
+}
+
 pub async fn write_unit(name: &str, port: u16, spec: &DockerSpec) -> AgentResult<()> {
-    let body = render_unit(name, port, spec, docker_bin()?);
+    let body = unit_text(name, port, spec)?;
     let path = PathBuf::from(format!("/etc/systemd/system/{}", unit_name(name)));
     fs_atomic::write(&path, body.as_bytes(), 0o644).await
 }
@@ -569,8 +573,12 @@ pub async fn run_deploy(
         (Some(build), "build") => Box::pin(build_image(name, build, task)).await.map(|_| ()),
         (Some(_), "deploy") => Box::pin(deploy(cfg, acme_email, req, &spec, &build_tag(name), task)).await,
         (Some(build), "all") => {
+            let before = app_git::head_commit(&src).await;
             Box::pin(apps::pull_source(cfg, name, &src, repo_url, false, task)).await?;
-            Box::pin(build_image(name, build, task)).await?;
+            if let Err(e) = Box::pin(build_image(name, build, task)).await {
+                app_git::roll_back(&src, before.as_deref(), task).await;
+                return Err(e);
+            }
             Box::pin(deploy(cfg, acme_email, req, &spec, &build_tag(name), task)).await
         }
         (_, other) => Err(AgentError::Invalid(format!(
@@ -699,19 +707,6 @@ fn resolve_build_paths(src: &str, build: &BuildSpec) -> AgentResult<(PathBuf, Pa
     Ok((context, dockerfile))
 }
 
-async fn head_commit(src: &str) -> Option<String> {
-    let owner = app_git::owner_of(std::path::Path::new(src)).ok()?;
-    app_git::owner_git(owner.as_ref(), Some(src), None, &["rev-parse", "HEAD"])
-        .await
-        .ok()
-        .map(|o| o.stdout.trim().to_string())
-        .filter(|c| c.len() >= 7)
-}
-
-fn short_commit(c: &str) -> &str {
-    &c[..c.len().min(7)]
-}
-
 async fn image_label(reference: &str, label: &str) -> Option<String> {
     let format = format!("{{{{index .Config.Labels \"{label}\"}}}}");
     exec::run("docker", ["image", "inspect", "--format", &format, reference])
@@ -743,7 +738,7 @@ async fn ensure_buildkit(task: &TaskHandle) -> bool {
 async fn build_image(name: &str, build: &BuildSpec, task: &TaskHandle) -> AgentResult<String> {
     let src = source_dir(name);
     let (context, dockerfile) = resolve_build_paths(&src, build)?;
-    let commit = head_commit(&src).await;
+    let commit = app_git::head_commit(&src).await;
     let buildkit = ensure_buildkit(task).await;
     let mut args: Vec<String> = vec!["build".into()];
     if buildkit {
@@ -788,7 +783,7 @@ async fn build_image(name: &str, build: &BuildSpec, task: &TaskHandle) -> AgentR
     task.log(format!(
         "built {} from commit {}",
         short_id(&id),
-        commit.as_deref().map(short_commit).unwrap_or("(unknown)")
+        commit.as_deref().map(app_git::short_commit).unwrap_or("(unknown)")
     ));
     Ok(id)
 }
@@ -813,20 +808,30 @@ pub async fn run_update(
         return Box::pin(swap_in(name, &spec.image, &spec.image, slot_port, task)).await;
     };
     let src = source_dir(name);
+    apps::normalize_checkout_owner(cfg, &src).await;
+    let before = app_git::head_commit(&src).await;
     Box::pin(apps::pull_checkout(cfg, name, &src, repo_url, task)).await?;
-    let head = head_commit(&src).await;
+    let head = app_git::head_commit(&src).await;
     if head.is_some() && head == image_label(&current_tag(name), COMMIT_LABEL).await {
         task.log(format!(
             "already running commit {}",
-            head.as_deref().map(short_commit).unwrap_or_default()
+            head.as_deref().map(app_git::short_commit).unwrap_or_default()
         ));
         return Ok(());
     }
     if let Err(e) = Box::pin(build_image(name, build, task)).await {
-        return Err(AgentError::Other(anyhow::anyhow!("{e}. The app keeps running the current build.")));
+        let checkout = app_git::roll_back(&src, before.as_deref(), task).await;
+        return Err(AgentError::Other(anyhow::anyhow!(
+            "{e}. The app keeps running the current build{}",
+            checkout.sentence()
+        )));
     }
-    let what = format!("commit {}", head.as_deref().map(short_commit).unwrap_or("(unknown)"));
-    Box::pin(swap_in(name, &build_tag(name), &what, slot_port, task)).await
+    let what = format!("commit {}", head.as_deref().map(app_git::short_commit).unwrap_or("(unknown)"));
+    if let Err(e) = Box::pin(swap_in(name, &build_tag(name), &what, slot_port, task)).await {
+        let checkout = app_git::roll_back(&src, before.as_deref(), task).await;
+        return Err(AgentError::Other(anyhow::anyhow!("{e}{}", checkout.sentence())));
+    }
+    Ok(())
 }
 
 async fn swap_in(

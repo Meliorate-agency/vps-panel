@@ -425,6 +425,10 @@ A live task's state with `log` from `BoundedLog::lines`, else the stored row, el
 
 The log so far and every line from here on. The snapshot is what `get` and the stored row hold (`BoundedLog::lines`); the lines that follow are the ones `log` keeps, cut the same way (`cap_line`). Only for live tasks.
 
+### `TaskTracker::create_alone`
+
+Creates a task only when no live task's kind starts with one of the given prefixes, else a `Conflict`. The look and the creation happen under one lock, so of two requests that arrive together only one starts. Used by backups, restores, server snapshots, SQL imports and transfers; their handlers still check earlier for a message that names what is running. Test: `of_two_tasks_that_exclude_each_other_only_one_starts`.
+
 ### Lookup helpers
 
 - `live_task_id(kind)`: the id of a still-running task of exactly this kind.
@@ -515,6 +519,7 @@ Order at startup:
    - `handlers::privacy::ensure_at_startup`: Settings > Privacy, log format and log retention as stored.
    - `snapshot::export::startup_cleanup`: a server snapshot the last agent died writing; its half-written file and staging are removed, and the containers it paused run again.
    - `handlers::files::purge_loop`: collects `/files` trash entries past their 30-day retention.
+   - `backups::age_loop`: reports a newest backup that is several days old; never starts one.
    - `notify::monitor_loop`: failed and stopped services, full disks, a stuck mail queue and the OOM killer, for `/notifications`.
    - A loop running `tasks.prune_old()` every 86,400 s (daily): task rows keep whole build logs, so they are dropped after the retention window.
 6. `bind_and_serve`.
@@ -752,6 +757,7 @@ A panel update that `update.sh` reported failed, once the agent it restarted has
 These are one-line calls in their handlers.
 
 - `cert_expiry` (renewal loop, `handlers/ssl.rs`): a certificate in use is reported (`ssl.fail`, key `cert.expiry:<domain>`) when it is 14 days from expiry or closer (or expired, "expired N days ago"), and resolved again only when a renewal brought it back to 30 days or more. The body says browsers and mail clients warn once expired, the last SSL task on the Tasks page says why renewal failed, and Renew on the Domains page tries again.
+- `backup_stale` (`backups::age_loop`, daily): the newest backup is 3 days old or more; `backup.fail`, reported once until a newer backup exists.
 - `cert_cannot_start` / `cert_started` (`handlers/ssl.rs`): the renewal loop could not start the order of a mail certificate for `mail.<tenant>` (the web server setup it needs failed); reported once (`cert.start:<tenant>`), until it starts. The panel tries again every day.
 - `privacy_applied` (`handlers/privacy.rs`, at agent start and daily): the result of applying Settings > Privacy (log format and how long logs are kept); what is not in effect is reported once (`task.fail`, key `privacy`), an empty list resolves it.
 - `mail_settings_failed` / `mail_settings_applied` (`handlers/mail_ip.rs`): Postfix could not be brought in line with the outgoing mail IP settings at agent start; the change was undone, mail goes out as before (`mail.fail`, key `mail.settings`).

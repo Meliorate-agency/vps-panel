@@ -254,7 +254,9 @@ Same lock, env-file and backup steps (`read_env`, `backup_then_write`). The name
 - Refused: an unknown app (404), a Docker app, an app with no source folder, a server without an `apps` user (`apps_user`: uid or gid 0), and an app with a deploy, update, command or build recovery running (`refuse_if_app_task_running`).
 - Runs as task `apps.command:<name>` (`COMMAND_TASK_PREFIX`), stopped after `COMMAND_LIMIT` (30 minutes, as builds). A failure sends the `deploy.fail` notification like any other `apps.` task.
 - Environment: built from nothing (`exec::run_streaming_as_user`), so no agent secret reaches it. `PATH`, `LANG`, `TERM`, `NO_COLOR`, then the app's env file (it may override those), then `HOME`, `USER`, `LOGNAME`. An install (`is_install`) does not get the app's env file, as in a deploy: `NODE_ENV=production` would make npm skip the devDependencies the build needs. `npm_config_yes=false` makes `npx` fail when the package is not installed, instead of downloading its newest version.
-- `replaces_build` (an install, or an argument containing `build`): `ArtifactSnapshot` saves `node_modules` and the build first; a failed command puts them back, a successful one drops the copy. Nothing is restarted.
+- `replaces_build` (an install, or an argument containing `build`): `ArtifactSnapshot` saves `node_modules` and the build first; a failed command puts them back, a successful one drops the copy. Nothing is restarted. Unless the command starts from an empty `node_modules` (`starts_clean`: `npm ci`), the saved packages are made a real copy first (`separate_modules`), since an install or a generator can rewrite a package file in place.
+- `run_in_app` is that snapshot around `execute`, which runs the command and turns anything but exit 0 into an error.
+- `BeforeRestart`: the command an admin set to run in an update between the build and the restart (`run_app_update`). `new` checks it with `parse_command` and `apps_user` before the update starts; `run` is `execute`, so it has the same user, environment, time limit and log hiding. It takes no snapshot of its own: the update already holds one.
 - `hidden_values`, `hide`: env values of 8 or more characters (each line of a multi-line one, longest first, `NODE_ENV` excepted) are replaced by `[NAME]` in the log, since MCP never returns env values. Best effort: a program can still print part of a value or an encoded one.
 
 ## `agent/src/handlers/app_git.rs`
@@ -348,8 +350,26 @@ Points the checkout's `origin` at the mirror, as the checkout's owner, after `tr
 
 Removes the app's mirror under `mirror_lock`.
 
+### `head_commit`, `is_commit`, `short_commit`
+
+The full commit a checkout is on (`git rev-parse --verify HEAD`, as its owner), only when it is 40 to 64 hex characters (`is_commit`); `None` otherwise. `short_commit` is the first 7.
+
+### `roll_back`, `put_back`, `Rollback`
+
+Puts a checkout back on the commit it was on before a failed update. `Unmoved`: no commit was remembered, or HEAD is still on it. `PutBack`: it is back. `Stuck`: it could not be done, the log says why and the checkout stays on the new commit. `sentence()` is what the update's error adds for each. Because HEAD is back, the app is behind its repository again, so the update stays offered and Update all does not skip it; and the restored build finds the files of its own commit (for example its list of database migrations).
+
+`put_back` runs everything as the checkout's owner:
+
+1. A file the old commit has and the new one removed must not exist now: one written since is not git's, and it is not overwritten. The rollback is refused (`Stuck`).
+2. Files the update changed and the install or build then rewrote (a lockfile, say) are first put back to the new commit's version. Paths go literally (`--literal-pathspecs`), 200 per call.
+3. `git reset --keep <commit>`: moves the branch, changes only the files that differ between the two commits, and stops rather than lose a local modification.
+
+Files git does not hold (`.env`, uploads, build output) are never listed, moved or deleted, and a tracked file changed on the server that the update did not touch keeps its change, as with `pull --ff-only`.
+
 ### Tests
 
+- `a_rolled_back_checkout_is_on_the_old_commit_and_keeps_what_is_not_in_git`: a real upstream and clone. After the rollback the old files are back (also one the new commit removed), the new migration file is gone, a lockfile the install rewrote is the old commit's, `.env`, an upload and a local change stay, the branch is still checked out, the checkout is 1 behind, and pulling again works.
+- `a_checkout_that_did_not_move_is_left_alone`, `a_rollback_never_overwrites_a_file_git_does_not_hold` (nothing changes when it is refused, nor for a commit that does not exist), `only_a_full_commit_id_is_a_commit`.
 - `an_unknown_host_alias_points_at_roots_ssh_config`: Generate keypair writes `Host <name>` into the chosen account's `~/.ssh/config`; pick any account but root and the mirror clone, which runs as root, never sees it, and ssh looks the alias up in DNS instead. The hint must say so (mentions `/root/.ssh/config`, the alias and "deploy key") rather than leave a name resolution error. A real host name that does not resolve (`githbu.com`) is a different problem: it gets "did not resolve" and no `/root/.ssh/config`.
 - `the_unresolved_name_is_read_out_of_ssh_s_message`.
 - `owner_commands_drop_to_the_owner`: pins the exact `runuser ... env -i ...` argv, that `-i` sits at index 4 so the agent's own environment (its `.env`) does not reach the owner, that a root checkout is plain `git -C`, and that `safe.directory=*` never appears.
@@ -566,7 +586,7 @@ One app:
 
 - `name` via `validate_name`; `subdomain` via `is_safe_subdomain`; `port` in `1024..65535` (65535 itself excluded).
 - `source_dir` via `validate_source_dir`: it is rendered verbatim into `WorkingDirectory=` and `ReadWritePaths=` (the same injection risk as `exec_start`) and handed to `chown -R` as root.
-- SECURITY, `exec_start`: rendered verbatim into the unit's `ExecStart=` line (`AppServiceTemplate` uses askama `escape="none"`). A newline or CR in the value would let a caller append extra `[Service]` directives, for example `User=root` (systemd applies last-wins, overriding the template's `User=apps`) plus an `ExecStartPre=` payload, turning a deploy into RCE as root the moment the unit is enabled. Any control character is rejected before the value can reach the template, and an empty one is refused. The endpoint is reachable through the public MCP `apps.create` tool and any panel session, so the agent is the enforcement point.
+- SECURITY, `exec_start` passes `validate::clean_exec_start` (one plain command, see there), here and again in `run_deploy` for the one kept from an existing unit, and `source_dir` must also be `validate::is_unit_path`. It is rendered verbatim into the unit's `ExecStart=` line (`AppServiceTemplate` uses askama `escape="none"`). A newline or CR in the value would let a caller append extra `[Service]` directives, for example `User=root` (systemd applies last-wins, overriding the template's `User=apps`) plus an `ExecStartPre=` payload, turning a deploy into RCE as root the moment the unit is enabled. Any control character is rejected before the value can reach the template, and an empty one is refused. The endpoint is reachable through the public MCP `apps.create` tool and any panel session, so the agent is the enforcement point.
 - `env` keys via `validate_env_keys`: keys become lines of a systemd EnvironmentFile, and a newline or `=` in a key would inject extra variables.
 - Docker (`resolve_runtime` says docker): a given spec is normalized and validated (`docker_apps::normalize_spec`, `validate_spec`), and must have a port for the `deploy` and `all` steps (`require_port`); an existing Docker app may omit it; a new one without it is `a new Docker app needs its image and container port`.
 - `refuse_if_app_task_running` before the task is created. The task resolves the ACME email (`ssl::resolve_acme_email`), logs `done` or `error: <e>`.
@@ -586,7 +606,7 @@ The deploy task. Docker requests go to `docker_apps::run_deploy`, boxed: the Doc
 1. Steps. `step` `None` or `"all"` runs everything, matching the behaviour before stages existed; each stage can be invoked on its own from the panel's four-button UI. Anything else is `unknown step '<step>' - expected pull / install / build / deploy / all`.
 2. When deploying, `port_held_by_other` is checked first, so the deploy fails before pull, install or build touch the tree, not after them.
 3. Pull (`do_pull`): `pull_source` (git clone or pull through the mirror, then chown to the `apps` user). A URL is required only when the step is `pull` on its own.
-4. Snapshot: install and build replace the `node_modules` and build output the running app starts from. They are saved first (`ArtifactSnapshot::take`, only when the source dir exists) and put back if either stage fails, so a registry blip or a broken commit never leaves the app unstartable. Success discards the snapshot.
+4. Snapshot: install and build replace the `node_modules` and build output the running app starts from. They are saved first (`ArtifactSnapshot::take`, only when the source dir exists; before the pull, so the commit of an existing checkout is remembered too) and put back with the checkout if either stage fails, so a registry blip or a broken commit never leaves the app unstartable. A failed pull changed nothing and discards the snapshot; so does success.
 5. Install (`do_install`): needs the source dir (`source_dir does not exist: <dir> - run Pull first`). The tree is made apps-owned BEFORE npm runs (`run_npm` drops to the `apps` user) so install lifecycle scripts can still write `node_modules`; the chown after the stage is a backstop. `npm ci --no-audit --no-fund` with a `package-lock.json`, else `npm install --no-audit --no-fund` with a `package.json`, else skipped. The chowns run only when `apps_uid != 0`.
 6. Build (`do_build`): `npm run build` only if `package.json` defines `scripts.build`, chowned before and after. The app's variables reach the build, since `NEXT_PUBLIC_*` and anything `next.config` reads are baked in at build time: the request's `env` when it carries one, else the env file already on disk (`build_env_for`).
 7. Everything after this is the DEPLOY stage; the lighter stages return here, so the unit and vhost are not validated when the operator just wanted Pull, Install or Build.
@@ -717,13 +737,23 @@ What a running Node app needs from install and build: `node_modules`, `.next`, `
 
 ### `ArtifactSnapshot`
 
-The app's runtime artifacts as they were before an install or build (`source_dir`, snapshot `dir`, saved `names`), so a failure can put them back.
+The app's runtime artifacts as they were before an install or build (`source_dir`, snapshot `dir`, saved `names`), and the `commit` the checkout was on (`hold_commit`, kept in the snapshot's `.commit`), so a failure can put them back.
 
-- `take` / `take_in`: hard-link copies (`cp -al`): fast and free on disk. Safe because npm and the build tools delete and recreate files instead of rewriting them in place. A directory that cannot be linked (different filesystem) is logged and left unprotected (`could not save ... a failed build cannot restore it`), and a partial copy of it is removed, since it must never be taken for a saved build. If the snapshot directory cannot be created the log says a failed build cannot be undone. Before saving, `recover_interrupted` runs: a snapshot still present was neither discarded nor restored, meaning the agent was restarted in the middle of that install or build (a panel update does this). What that run left in the source tree is half written and the snapshot is the last build that worked. It used to be deleted here, and the app could not start again until a build succeeded. Only a snapshot that got as far as writing `SNAPSHOT_COMPLETE` is put back by `recover_interrupted`; the marker also names the tree it was taken from, for the agent start that finds it (`recover_interrupted_builds`).
+- `take` / `take_in`: build output (`.next`, `.output`, `dist`, `build`, `out`) is saved as a real copy, because compilers such as tsc rewrite their files in place and a hard link would change with them. `node_modules` is saved as hard links (`cp -al`), fast and free on disk, and made separate when the next step may write into it (`separate_modules`). Without room for a copy the directory is saved as links and the log says what that means. A directory that cannot be saved at all is logged and left unprotected (`could not save ... a failed build cannot restore it`), and a partial copy of it is removed, since it must never be taken for a saved build. If the snapshot directory cannot be created the log says a failed build cannot be undone. Before saving, `recover_interrupted` runs: a snapshot still present was neither discarded nor restored, meaning the agent was restarted in the middle of that install or build (a panel update does this). What that run left in the source tree is half written and the snapshot is the last build that worked. Only a snapshot that got as far as writing `SNAPSHOT_COMPLETE` is put back; the marker also names the tree it was taken from, for the agent start that finds it (`recover_interrupted_builds`).
 - `recover_interrupted`: puts back a complete snapshot an interrupted run left in `dir`. One the agent was stopped in the middle of saving (no marker) is not used: the live build it was copying is still whole.
-- `restore`: puts the saved artifacts back (remove the live directory, rename the saved one into place) in place of whatever the failed run left, removes the snapshot directory, and returns whether every step worked (`restoring the previous build was incomplete, see above` otherwise).
+- `restore`: removes the live directories, puts the checkout back on the remembered commit (`app_git::roll_back`), moves the saved directories into place, removes the snapshot directory, and returns `Restored` (`restoring the previous build was incomplete, see above` in the log otherwise).
+- `separate_modules`: replaces the hard links of the saved `node_modules` with a real copy. Called whenever what follows may write into the existing packages (`npm install`, a build or command on its own, no lockfile); `npm ci` deletes `node_modules` first, so the links are safe there.
+- `mark_restarted`: writes `.restarted` just before the app is restarted on the new build. From then on an agent restart must not take the new version away (`left_by_interrupted_run`, `recover_interrupted`), whatever the checkout says.
 - `discard`: removes the snapshot directory.
-- `left_by_interrupted_run`: the complete snapshot an interrupted run left in `dir`, when the build it saved is no longer whole in `source_dir` (`artifact_is_broken` for any saved directory). `None` when there is no such snapshot, or everything it saved looks finished in the live tree: the agent was stopped after the build was done, or the operator has built by hand since, and the newer build stays.
+- `left_by_interrupted_run`: the complete snapshot an interrupted run left in `dir`, when the build it saved is no longer whole in `source_dir` (`artifact_is_broken` for any saved directory), or the checkout has moved off the remembered commit and the restart was not reached. `None` when there is no such snapshot, or everything it saved looks finished in the live tree: the agent was stopped after the build was done, or the operator has built by hand since, and the newer build stays.
+
+### `Restored`
+
+What `restore` managed: `build`, and `checkout` (`app_git::Rollback`). `complete()` is both.
+
+### `artifact_parts`, `fits_on_disk`, `copy_artifact`, `link_artifact`
+
+How one directory is saved. `.next` is copied without its `cache`, which can be gigabytes and is rebuilt. A copy needs its size (`du`) plus `DISK_HEADROOM` (512 MiB) free; `cp -a --reflink=auto` shares the blocks where the filesystem can.
 
 ### `is_real_dir`
 
@@ -795,7 +825,7 @@ While Update all works through its queue, this update waits its turn in it (`app
 
 `UpdateJob` is an app update that passed its checks, ready to run as a task: the single Update button and the Update all queue both run it. `slot_port`: `None` means the app has no routing slot (port 0), so it is built, not restarted. `repo_url` is `stored_repo_url`. `node`: a Node app's checkout and unit; `None` for a Docker app.
 
-`prepare_update` requires the app (`NotFound`); a Docker app only needs no running task; a Node app needs a recorded source dir (`app has no recorded source_dir`) that is a git checkout (`... is not a git checkout - nothing to pull`), a saved URL that passes `check_repo_url`, and no running task.
+`prepare_update` requires the app (`NotFound`); a Docker app only needs no running task; a Node app's command before restart (`stored_before_restart`: `apps.pre_restart_command`; no such column or an empty value means off) must be one `BeforeRestart::new` accepts; a Node app needs a recorded source dir (`app has no recorded source_dir`) that is a git checkout (`... is not a git checkout - nothing to pull`), a saved URL that passes `check_repo_url`, and no running task.
 
 `UpdateJob::run` runs the update as `task` and finishes it, returning true when it worked: `docker_apps::run_update` or `run_app_update` (both boxed), then `done` or `error: <e>` in the log. `app_update_queue::run_one` reads that `error: ` line back as the failure reason.
 
@@ -807,9 +837,12 @@ One deploy stage or update per app at a time: two runs in the same checkout corr
 
 `slot_port` is `None` for an app with no routing slot: it is built but not restarted (see `set_routing`).
 
-1. Fetch into the app's mirror as root, `pull --ff-only` in the checkout as its owner (`pull_checkout`, `app_git.rs`).
-2. and 3. Install and build replace the `node_modules` and build output the running app starts from, so they are saved first (`ArtifactSnapshot::take`): a failed install or build puts them back, and so does a new version that will not stay up. The build gets `build_env_for`. On an install/build failure the snapshot is restored and, if the app has a slot and was active, the unit is restarted on the restored artifacts: the build tools deleted files under the running process, so it is restarted to be consistent again. The error says `update failed and was rolled back to the previous build`.
-4. Restart the unit so the new code is picked up. An app with no slot stays down (see `set_routing`); the build is still useful, it just waits for a domain (`app has no domain assigned - skipping restart`). Then `verify_app_up` with 45s (45 seconds) to bind. Up: discard the snapshot. Not up: log the reason and 60 journal lines; with no saved artifacts there is nothing to roll back to; otherwise restore, restart and verify again, and fail with `the new version did not stay up (...); <the previous build is running again | did not come back up either>. The checkout stays on the new commit - fix it and run Update again`.
+1. Save the build and the commit (`ArtifactSnapshot::take`, `hold_commit`), then fetch into the app's mirror as root and `pull --ff-only` in the checkout as its owner (`pull_checkout`, `app_git.rs`). A failed pull moved nothing and discards the snapshot.
+2. Install and build (`install_and_build`, `build_env_for`). Without a lockfile the saved packages are separated first.
+3. The command before restart, when the admin set one (`BeforeRestart::run`). The previous version still runs and serves meanwhile. It also runs for an app without a slot, so the next start finds its database ready.
+4. `mark_restarted`, then restart the unit so the new code is picked up. An app with no slot stays down (see `set_routing`); the build is still useful, it just waits for a domain (`app has no domain assigned - skipping restart`). Then `verify_app_up` with 45s (45 seconds) to bind. Up: discard the snapshot.
+
+A failure in 2 to 4 restores the build, the packages and the checkout. After a failed install or build the app, if it has a slot and was active, is restarted on the restored artifacts, because the build tools replaced files under the running process. After a failed command it is NOT restarted: the running process is left alone. After a failed restart or start check it is restarted and verified again. The error says what failed and ends with `Rollback::sentence()`: normally that the checkout is back on the previous commit too, so the update is still offered. What the command changed in a database is not undone, which is why a migration has to work with the previous version as well.
 
 ### `pull_checkout`
 
@@ -845,7 +878,7 @@ Deletes a `.env*` file from the app's source dir, then optionally restarts. `pat
 
 ### `set_entrypoint`
 
-Rewrites the `ExecStart=` line of a panel-managed app's systemd unit, then `daemon-reload` and restart so the new entrypoint takes effect. Only the `ExecStart` line is touched; every other directive (WorkingDirectory, User, EnvironmentFile, sandboxing) is preserved verbatim. Refused for a Docker app (it runs its image's own command; change the image instead). The value gets the same guard the deploy path uses (no control characters, not empty): a control character could inject extra unit directives (e.g. a newline followed by `User=root`). A unit with no `ExecStart` line is `Invalid`; no unit file is `NotFound`. An app with no slot must not be started on its stale port (see `ensure_has_slot`): the new command is then saved for its next start and `restarted` is false.
+Rewrites the `ExecStart=` line of a panel-managed app's systemd unit, then `daemon-reload` and restart so the new entrypoint takes effect. Only the `ExecStart` line is touched; every other directive (WorkingDirectory, User, EnvironmentFile, sandboxing) is preserved verbatim. Refused for a Docker app (it runs its image's own command; change the image instead). The value gets the same guard the deploy path uses (`validate::clean_exec_start`): one plain command on one line that starts with its program. A unit with no `ExecStart` line is `Invalid`; no unit file is `NotFound`. An app with no slot must not be started on its stale port (see `ensure_has_slot`): the new command is then saved for its next start and `restarted` is false.
 
 ### `SetRouting`, `SetRoutingResp`, `ROUTING_BIND_WAIT_SECS`
 
@@ -932,9 +965,9 @@ One value as systemd's EnvironmentFile parser takes it: as is when nothing in it
 
 The app's EnvironmentFile as `(key, value)` pairs for a build (parsed with the systemd rules), so variables read at build time (`NEXT_PUBLIC_*`, anything `next.config` reads) reach it with the values the running app gets. Empty when the file does not exist yet.
 
-### `existing_exec_start`
+### `existing_exec_start`, `start_command_of`
 
-The `ExecStart` of an existing unit file, for a re-deploy that did not send one.
+The `ExecStart` of an existing unit file, for a re-deploy that did not send one. `start_command_of` reads it from a unit's text; a server transfer uses it too.
 
 ### `render_env_file`
 
@@ -981,5 +1014,8 @@ For a checkout under `/srv/apps/` when the `apps` user exists: if the top direct
 - `a_build_cut_short_by_an_agent_restart_gets_its_saved_artifacts_back`: an update saves the build, `npm ci` empties `node_modules`, and the agent is restarted, so nothing discards or restores the snapshot. The next run puts the saved build back before it saves again, and a build that fails after it still has that build to go back to. A snapshot the agent was stopped in the middle of saving (no marker) is partial while the live build is whole: it is not put back.
 - `built_app()`: a tree with an installed and built app in it (`node_modules/.package-lock.json`, `.next/BUILD_ID`, `.next/prerender-manifest.json`, a module and a page).
 - `an_agent_start_puts_back_the_build_an_interrupted_run_left_saved`: no leftover snapshot, nothing to do. Stopped while `npm ci` had unpacked half of the new `node_modules`: both saved directories go back. Stopped during `next build` (output emptied, no `BUILD_ID` yet, the install before it had finished): the module file was replaced, not rewritten, since the snapshot is hard links to the old files; both directories go back, because the old build output belongs to the old `node_modules`. Stopped after the build had finished (the new version was being started): the new build is whole and stays, and the snapshot waits for the next build. A snapshot from before the marker named its tree (empty marker) is left to the next Install, Build or Update, and so is one still being saved (no marker).
+- `a_saved_build_does_not_change_when_files_are_rewritten_in_place`: `.next`, `dist` and (after `separate_modules`) a package file are overwritten in place, and the restore still brings the old content; `.next/cache` is not saved.
+- `an_interrupted_update_puts_the_checkout_back_with_its_build`: the checkout moved and the build is whole, but the restart was not reached: build and commit both go back, `.env` stays. Once `.restarted` is there, neither the agent start nor the next run takes the new version away.
+- `the_command_before_restart_is_off_until_it_is_set`: no column, no value and no row are all off; a database that cannot be read is an error, not off.
 - `an_env_file_saved_before_a_first_docker_deploy_is_rewritten_for_docker`: what `patch_env` writes while the app is not known to be a Docker app is systemd-quoted; docker reads every line as it is, so the quoting would reach the container. `unit_env_to_docker` gives the exact Docker rendering; a file with nothing systemd-specific is the same in both; a real newline is stored escaped, as a Docker app's values are.
 - `npm_steps_are_named_without_their_options`, `app_units_are_recognised_by_name`, `only_a_folder_of_its_own_under_srv_apps_is_wiped`, `source_dirs_that_would_reach_the_unit_file`, `repository_urls_root_may_fetch`: see `npm_step_name`, `app_name_of_unit`, `is_wipeable_app_dir`, `validate_source_dir` and `check_repo_url` above.

@@ -14,6 +14,8 @@ import {
   updateAppRepoUrlAction,
   getAppEntrypoint,
   updateAppEntrypointAction,
+  getAppBeforeRestart,
+  updateAppBeforeRestartAction,
   deployAppAction,
   updateAppAction,
   checkAppSourceStateAction,
@@ -22,12 +24,14 @@ import {
   dockerBuildInfoAction,
   refreshImageStatusAction,
 } from "@/server-actions/apps";
+import { listMcpCommands } from "@/lib/mcpCommands";
 import { freeSlotsFor, listRoutingSlots, slotUnavailableReason } from "@/lib/appSlots";
 import AppServiceControls from "./AppServiceControls";
 import EnvFilesEditor from "./EnvFilesEditor";
 import DeleteAppButton from "./DeleteAppButton";
 import RepoUrlForm from "./RepoUrlForm";
 import EntrypointForm from "./EntrypointForm";
+import BeforeRestartForm from "./BeforeRestartForm";
 import DomainForm from "./DomainForm";
 import DeployForm from "../new/DeployForm";
 import UpdatesPanel from "./UpdatesPanel";
@@ -64,6 +68,8 @@ export default async function AppDetailPage({
     : savedRepoUrl.replace(/^(https?:\/\/)[^/@]*@/i, "$1");
   const updateEntrypoint = updateAppEntrypointAction.bind(null, name);
   const initialEntrypoint = await getAppEntrypoint(name);
+  const updateBeforeRestart = updateAppBeforeRestartAction.bind(null, name);
+  const beforeRestart = await getAppBeforeRestart(name);
   const sourceMissing =
     app.source_dir_state === "missing" || app.source_dir_state === "empty";
   const isExternal = app.kind === "external";
@@ -523,6 +529,22 @@ export default async function AppDetailPage({
           action={updateEntrypoint}
         />
       </div>
+
+      {isAdmin && (
+        <div className={styles.section}>
+          <h2 className={styles.sectionTitle}>Before restart</h2>
+          <p className={styles.muted} style={{ marginBottom: 10 }}>
+            A command that Update and Update all run after a successful build and before
+            the app restarts, usually its database migrations. It runs as the user the
+            apps run as, with this app&apos;s variables.
+          </p>
+          <BeforeRestartForm
+            initialValue={beforeRestart}
+            commands={listMcpCommands()}
+            action={updateBeforeRestart}
+          />
+        </div>
+      )}
 
       <div className={styles.section}>
         <h2 className={styles.sectionTitle}>Project env files</h2>

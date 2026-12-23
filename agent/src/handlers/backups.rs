@@ -160,7 +160,7 @@ pub async fn run(
             "a server snapshot is being made, pulled or imported; wait for it to finish".into(),
         ));
     }
-    let task = state.tasks.create("backups.run");
+    let task = state.tasks.create_alone("backups.run", &["backups.", "snapshots."])?;
     let task_id = task.id.clone();
     let cfg = state.config.clone();
     let panel_db = state.panel_db.clone();
@@ -219,10 +219,13 @@ pub async fn run(
                 "removed {OLD_DUMP_ROOT}: database dumps are written to {DUMP_ROOT} now"
             ));
         }
-        task.log(format!("restic forget {} --prune", RETENTION.join(" ")));
-        let mut forget: Vec<&str> = vec!["forget"];
-        forget.extend_from_slice(RETENTION);
-        forget.push("--prune");
+        let Some(forget) = prune_args(dumps_ok) else {
+            task.log("old backups are all kept: this one has no complete database dump");
+            task.log(format!("backup finished with problems: {}", problems.join("; ")));
+            task.finish(false);
+            return;
+        };
+        task.log(format!("restic {}", forget.join(" ")));
         let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let prune_code = exec::run_streaming_envs("restic", forget, env_refs, |line| {
             task.log(line.to_string());
@@ -265,6 +268,10 @@ impl StatusThrottle {
 const RETENTION: &[&str] = &[
     "--group-by", "host", "--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "6",
 ];
+
+fn prune_args(dumps_ok: bool) -> Option<Vec<&'static str>> {
+    dumps_ok.then(|| [&["forget"], RETENTION, &["--prune"]].concat())
+}
 
 const BACKUP_EXCLUDES: &[&str] = &[
     "node_modules",
@@ -377,7 +384,7 @@ pub async fn restore(
         ));
     }
     crate::fs_atomic::ensure_dir(std::path::Path::new(RESTORE_ROOT), 0o700).await?;
-    let task = state.tasks.create(&format!("backups.restore:{}", req.snapshot));
+    let task = state.tasks.create_alone(&format!("backups.restore:{}", req.snapshot), &["backups.", "snapshots."])?;
     let task_id = task.id.clone();
     let cfg = state.config.clone();
     tokio::spawn(async move {
@@ -406,9 +413,56 @@ pub async fn restore(
 
 async fn is_repo_initialized(state: &AppState) -> AgentResult<bool> {
     let env = repo_env(state);
-    match exec::run_envs("restic", ["snapshots", "--no-lock", "--last", "--json"], env).await {
+    repo_exists(
+        exec::run_envs("restic", ["snapshots", "--no-lock", "--latest", "1", "--json"], env).await,
+        &state.config.restic_repository,
+    )
+}
+
+fn repo_exists(read: AgentResult<exec::ExecOutput>, repository: &str) -> AgentResult<bool> {
+    match read {
         Ok(_) => Ok(true),
-        Err(_) => Ok(false),
+        Err(e) if repo_is_missing(&e, repository) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+const STALE_AFTER_DAYS: i64 = 3;
+const AGE_KEY: &str = "backup.age";
+const AGE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+const AGE_CHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+fn newest_backup(snapshots: &[Snapshot]) -> Option<chrono::DateTime<chrono::Utc>> {
+    snapshots
+        .iter()
+        .filter_map(|s| chrono::DateTime::parse_from_rfc3339(&s.time).ok())
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .max()
+}
+
+fn stale_days(newest: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    let days = (now - newest).num_days();
+    (days >= STALE_AFTER_DAYS).then_some(days)
+}
+
+pub async fn age_loop(state: AppState) {
+    tokio::time::sleep(AGE_CHECK_FIRST).await;
+    loop {
+        if let Ok(Json(snapshots)) = list(State(state.clone())).await {
+            report_age(&state.panel_db, newest_backup(&snapshots), chrono::Utc::now());
+        }
+        tokio::time::sleep(AGE_CHECK_EVERY).await;
+    }
+}
+
+fn report_age(
+    db: &crate::db::PanelDb,
+    newest: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    match newest.and_then(|t| stale_days(t, now)) {
+        Some(days) => crate::notify::backup_stale(db, AGE_KEY, days),
+        None => crate::notify::resolved(db, AGE_KEY),
     }
 }
 
@@ -501,6 +555,7 @@ fn repo_env_from_cfg(cfg: &crate::config::Config) -> Vec<(&'static str, String)>
 #[cfg(test)]
 mod tests {
     use super::{
+        exec, newest_backup, prune_args, repo_exists, report_age, stale_days, Snapshot,
         adopt_old_dump_root, default_backup_paths_where, ensure_repo_at, repo_is_missing, restored_dump_dirs,
         validate_backup_path, validate_restore, StatusThrottle, BACKUP_EXCLUDES, DKIM_KEYS, DUMP_ROOT,
         OLD_DUMP_ROOT, RESTORE_ROOT, RETENTION, STATUS_EVERY, WEBSITES,
@@ -568,6 +623,60 @@ mod tests {
         assert!(t.keep("plain text from restic", start + STATUS_EVERY / 2));
         assert!(t.keep(status, start + STATUS_EVERY));
         assert!(!t.keep(status, start + STATUS_EVERY + STATUS_EVERY / 2));
+    }
+
+    #[test]
+    fn old_backups_are_only_pruned_after_complete_database_dumps() {
+        assert_eq!(prune_args(false), None);
+        let args = prune_args(true).unwrap();
+        assert_eq!((args[0], args[args.len() - 1]), ("forget", "--prune"));
+        assert!(args.contains(&"--keep-daily"));
+    }
+
+    #[test]
+    fn a_repository_that_cannot_be_read_is_an_error_and_not_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let repo = repo.to_str().unwrap();
+        let read = |r| repo_exists(r, repo);
+        assert!(read(Ok(exec::ExecOutput::default())).unwrap());
+        assert!(!read(Err(restic_failed(10, "Fatal: repository does not exist\n"))).unwrap());
+        assert!(read(Err(restic_failed(12, "Fatal: wrong password or no key found\n"))).is_err());
+        assert!(read(Err(AgentError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))).is_err());
+    }
+
+    #[test]
+    fn the_newest_backup_decides_whether_backups_are_old() {
+        let at = |time: &str| Snapshot { id: "a".into(), time: time.into(), paths: vec![], hostname: "h".into() };
+        let newest = newest_backup(&[
+            at("2026-01-02T03:04:05.123456789+02:00"),
+            at("2026-01-05T00:00:00Z"),
+            at("not a time"),
+            at("2026-01-01T00:00:00Z"),
+        ])
+        .unwrap();
+        assert_eq!(newest.to_rfc3339(), "2026-01-05T00:00:00+00:00");
+        assert_eq!(newest_backup(&[]), None);
+        assert_eq!(stale_days(newest, newest + chrono::Duration::hours(71)), None);
+        assert_eq!(stale_days(newest, newest + chrono::Duration::hours(72)), Some(3));
+    }
+
+    #[test]
+    fn an_old_backup_is_reported_once_until_there_is_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::PanelDb::open(&dir.path().join("panel.db")).unwrap();
+        crate::notify::ensure_schema(&db).unwrap();
+        let marked = || -> i64 {
+            db.with(|c| c.query_row("SELECT count(*) FROM notify_state", [], |r| r.get(0))).unwrap()
+        };
+        let now = chrono::Utc::now();
+        report_age(&db, None, now);
+        assert_eq!(marked(), 0, "a server without backups is not reported");
+        report_age(&db, Some(now - chrono::Duration::days(9)), now);
+        report_age(&db, Some(now - chrono::Duration::days(10)), now);
+        assert_eq!(marked(), 1);
+        report_age(&db, Some(now), now);
+        assert_eq!(marked(), 0);
     }
 
     #[test]

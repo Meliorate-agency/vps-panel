@@ -25,6 +25,15 @@ import { requireSession } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
+const NOTE = {
+  marginTop: 12,
+  padding: "10px 12px",
+  background: "rgba(255, 196, 0, 0.08)",
+  border: "1px solid rgba(255, 196, 0, 0.28)",
+  borderRadius: 6,
+  fontSize: 13,
+};
+
 export default async function FirewallPage() {
   await requireSession();
   const [status, jails, fail2banPolicy] = await Promise.all([
@@ -63,6 +72,11 @@ export default async function FirewallPage() {
             UFW is inactive — added rules below are queued but will not take effect until you enable it. Enabling auto-allows the port SSH listens on.
           </div>
         )}
+        {(status?.warnings ?? []).map((w) => (
+          <div key={w.port} role="status" className={w.reachable ? styles.error : undefined} style={w.reachable ? { marginTop: 12 } : NOTE}>
+            {w.message}
+          </div>
+        ))}
         <RulesByProto rules={status?.rules ?? []} />
         {!status ? (
           <div className={styles.error} style={{ marginTop: 12 }}>

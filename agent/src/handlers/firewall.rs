@@ -16,6 +16,16 @@ pub struct FirewallStatus {
     pub rules: Vec<String>,
     pub listening_ports: Vec<ListeningPort>,
     pub fail2ban_active: bool,
+    pub warnings: Vec<OpenDatabase>,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct OpenDatabase {
+    pub port: u16,
+    pub service: &'static str,
+    pub rule: String,
+    pub reachable: bool,
+    pub message: String,
 }
 
 #[derive(Serialize)]
@@ -78,7 +88,9 @@ pub async fn status() -> AgentResult<Json<FirewallStatus>> {
     let listening_ports = list_listening_ports().await;
 
     let active = exec::run("systemctl", ["is-active", "fail2ban"]).await.is_ok();
+    let warnings = open_databases(&rules, &listening_ports);
     Ok(Json(FirewallStatus {
+        warnings,
         ufw_enabled,
         rules,
         listening_ports,
@@ -146,8 +158,115 @@ fn extract_process_name(s: &str) -> String {
     rest[..end].to_string()
 }
 
+const DATABASE_PORTS: &[(u16, &str, &str)] = &[
+    (3306, "tcp", "MariaDB / MySQL"),
+    (5432, "tcp", "PostgreSQL"),
+    (6379, "tcp", "Redis"),
+    (9200, "tcp", "Elasticsearch"),
+    (11211, "tcp", "Memcached"),
+    (11211, "udp", "Memcached"),
+    (27017, "tcp", "MongoDB"),
+];
+
+const PRIVATE_INTERFACES: &[&str] = &["lo", "docker", "br-", "tailscale", "wg", "veth", "virbr"];
+
+fn database_on(port: u16, proto: &str) -> Option<&'static str> {
+    DATABASE_PORTS
+        .iter()
+        .find(|(p, pr, _)| *p == port && *pr == proto)
+        .map(|(_, _, service)| *service)
+}
+
+struct PublicRule {
+    opens: bool,
+    ports: Vec<(u16, u16)>,
+    proto: Option<String>,
+}
+
+fn public_rule(rule: &str) -> Option<PublicRule> {
+    let rule = rule.split(" comment ").next().unwrap_or(rule);
+    let words: Vec<&str> = rule.split_whitespace().skip_while(|w| *w == "ufw" || *w == "route").collect();
+    let opens = match *words.first()? {
+        "allow" | "limit" => true,
+        "deny" | "reject" => false,
+        _ => return None,
+    };
+    if rule.contains(" route ") || words.get(1) == Some(&"out") {
+        return None;
+    }
+    let after = |key: &str| words.iter().position(|w| *w == key).and_then(|i| words.get(i + 1)).copied();
+    if after("on").is_some_and(|i| PRIVATE_INTERFACES.iter().any(|p| i.starts_with(p))) {
+        return None;
+    }
+    if after("from").is_some_and(|a| !matches!(a, "any" | "0.0.0.0/0" | "::/0")) {
+        return None;
+    }
+    let to = words.iter().position(|w| *w == "to");
+    let spec = match to {
+        Some(at) => words[at..].iter().position(|w| *w == "port").and_then(|i| words.get(at + i + 1)).copied(),
+        None => words[1..].iter().copied().find(|w| w.starts_with(|c: char| c.is_ascii_digit())),
+    };
+    let (list, inline) = match spec {
+        Some(s) => s.split_once('/').map_or((s, None), |(l, p)| (l, Some(p))),
+        None if after("from").is_some() || to.is_some() => ("0:65535", None),
+        None => return None,
+    };
+    let ports = list
+        .split(',')
+        .filter_map(|p| {
+            let (from, to) = p.split_once(':').unwrap_or((p, p));
+            Some((from.parse().ok()?, to.parse().ok()?))
+        })
+        .collect();
+    Some(PublicRule {
+        opens,
+        ports,
+        proto: inline.or_else(|| after("proto")).filter(|p| *p != "any").map(str::to_string),
+    })
+}
+
+fn open_databases(rules: &[String], listening: &[ListeningPort]) -> Vec<OpenDatabase> {
+    let mut out: Vec<OpenDatabase> = Vec::new();
+    for (port, proto, service) in DATABASE_PORTS {
+        let first = rules.iter().find_map(|text| {
+            let rule = public_rule(text)?;
+            let covers = rule.ports.iter().any(|(from, to)| (from..=to).contains(&port))
+                && rule.proto.as_deref().is_none_or(|p| p == *proto);
+            covers.then_some((rule.opens, text))
+        });
+        let Some((true, rule)) = first else { continue };
+        if out.iter().any(|w| w.port == *port) {
+            continue;
+        }
+        let reachable = listening.iter().any(|l| {
+            l.port == *port && l.proto == *proto && !l.address.starts_with("127.") && l.address != "::1"
+        });
+        let now = if reachable {
+            "It listens on a public address now, so anyone on the internet can try to log in."
+        } else {
+            "Nothing listens there on a public address now, but the port is open the moment something does."
+        };
+        out.push(OpenDatabase {
+            port: *port,
+            service,
+            rule: rule.clone(),
+            reachable,
+            message: format!(
+                "Port {port} ({service}) is allowed from anywhere. {now} Block it here; apps on this server do not need the rule."
+            ),
+        });
+    }
+    out
+}
+
 pub async fn allow(Json(req): Json<PortReq>) -> AgentResult<Json<OkResponse>> {
     validate_proto(&req.proto)?;
+    if let (Some(service), false) = (database_on(req.port, &req.proto), req.force) {
+        return Err(AgentError::Conflict(format!(
+            "port {}/{} is the {service} port. Allowing it lets anyone on the internet try to log in to the database; apps on this server do not need it.",
+            req.port, req.proto
+        )));
+    }
     exec::run("ufw", ["allow", &format!("{}/{}", req.port, req.proto)]).await?;
     Ok(Json(OkResponse::default()))
 }
@@ -486,11 +605,63 @@ fn parse_field_int(content: &str, key: &str) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_field_int, parse_field_list};
+    use super::{
+        allow, database_on, open_databases, parse_field_int, parse_field_list, AgentError, Json, ListeningPort, PortReq,
+    };
+
+    #[test]
+    fn database_ports_allowed_from_anywhere_are_reported() {
+        let listen = |address: &str, port| ListeningPort {
+            proto: "tcp".into(),
+            address: address.into(),
+            port,
+            process: String::new(),
+        };
+        let ports = |rules: &[&str]| -> Vec<u16> {
+            let rules: Vec<String> = rules.iter().map(|r| r.to_string()).collect();
+            open_databases(&rules, &[]).iter().map(|w| w.port).collect()
+        };
+        assert_eq!(ports(&["ufw allow 22/tcp", "ufw allow 443/tcp", "ufw allow 3307/tcp"]), [0u16; 0]);
+        assert_eq!(ports(&["ufw allow 3306/tcp"]), [3306]);
+        assert_eq!(ports(&["ufw allow 5432"]), [5432]);
+        assert_eq!(ports(&["ufw limit 6379/tcp comment 'cache'"]), [6379]);
+        assert_eq!(ports(&["ufw allow 3306,5432/tcp"]), [3306, 5432]);
+        assert_eq!(ports(&["ufw allow 9000:9300/tcp"]), [9200]);
+        assert_eq!(ports(&["ufw allow from any to any port 27017 proto tcp"]), [27017]);
+        assert_eq!(ports(&["ufw allow in on eth0 to any port 3306 proto tcp"]), [3306]);
+        assert_eq!(ports(&["ufw allow 11211/udp"]), [11211]);
+        assert_eq!(ports(&["ufw allow 3306/udp"]), [0u16; 0]);
+
+        for private in [
+            "ufw allow in on docker0 to any port 3306 proto tcp",
+            "ufw allow in on tailscale0 to any port 5432",
+            "ufw allow from 10.0.0.0/8 to any port 3306 proto tcp",
+            "ufw allow from 203.0.113.7 to any port 5432",
+            "ufw allow from 203.0.113.7",
+            "ufw allow out 3306/tcp",
+            "ufw deny 3306/tcp",
+        ] {
+            assert_eq!(ports(&[private]), [0u16; 0], "{private}");
+        }
+        assert_eq!(ports(&["ufw deny 3306/tcp", "ufw allow 3306"]), [0u16; 0]);
+        assert_eq!(ports(&["ufw allow 3306", "ufw deny 3306/tcp"]), [3306]);
+
+        let rules = vec!["ufw allow 3306/tcp".to_string()];
+        assert!(!open_databases(&rules, &[listen("127.0.0.1", 3306)])[0].reachable);
+        assert!(open_databases(&rules, &[listen("0.0.0.0", 3306)])[0].reachable);
+    }
+
+    #[tokio::test]
+    async fn a_database_port_is_not_opened_to_everyone_without_a_confirmation() {
+        let req = PortReq { port: 3306, proto: "tcp".into(), force: false };
+        assert!(matches!(allow(Json(req)).await, Err(AgentError::Conflict(_))));
+        assert_eq!(database_on(8080, "tcp"), None);
+        assert_eq!(database_on(3306, "udp"), None);
+    }
 
     #[test]
     fn denying_the_ssh_or_web_ports_needs_force() {
-        use super::{deny_lockout, PortReq};
+        use super::deny_lockout;
         let ssh = [2222];
         assert!(deny_lockout(2222, "tcp", &ssh).unwrap().contains("SSH"));
         assert!(deny_lockout(22, "tcp", &ssh).is_none());

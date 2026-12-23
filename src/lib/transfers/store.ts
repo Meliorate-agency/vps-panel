@@ -212,7 +212,8 @@ export const EMPTY_CUTOVER: CutoverState = {
 
 export function parseCutover(row: TransferRow): CutoverState {
   try {
-    return { ...EMPTY_CUTOVER, ...(JSON.parse(row.cutover_json ?? "{}") as Partial<CutoverState>) };
+    const c = { ...EMPTY_CUTOVER, ...(JSON.parse(row.cutover_json ?? "{}") as Partial<CutoverState>) };
+    return c.removeState === "failed" ? { ...c, removedAt: null } : c;
   } catch {
     return { ...EMPTY_CUTOVER };
   }

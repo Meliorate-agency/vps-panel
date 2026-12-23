@@ -356,6 +356,9 @@ function migrateAppsSchema(handle: Database.Database) {
   if (!byName.has("folder_id")) {
     handle.exec("ALTER TABLE apps ADD COLUMN folder_id INTEGER");
   }
+  if (!byName.has("pre_restart_command")) {
+    handle.exec("ALTER TABLE apps ADD COLUMN pre_restart_command TEXT");
+  }
 }
 
 type ColumnInfo = {

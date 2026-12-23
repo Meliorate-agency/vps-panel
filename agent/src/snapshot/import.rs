@@ -361,7 +361,7 @@ pub async fn start(State(state): State<AppState>, Json(req): Json<ImportReq>) ->
     crate::fs_atomic::chmod(Path::new(IMPORT_DIR), 0o700).await?;
     crate::fs_atomic::chown_blocking(Path::new(IMPORT_DIR), 0, 0)?;
     crate::fs_atomic::ensure_dir(&staging(&req.name), 0o700).await?;
-    let task = state.tasks.create("snapshots.import");
+    let task = state.tasks.create_alone("snapshots.import", &["backups.", "snapshots."])?;
     let task_id = task.id.clone();
     let mut journal = journal.unwrap_or_else(|| Journal {
         snapshot: req.name.clone(),
@@ -919,9 +919,34 @@ fn remap_owners(root: &Path, uids: &HashMap<u32, u32>, gids: &HashMap<u32, u32>)
     changed
 }
 
+fn leave_out_refused_units(fs_root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(units) = std::fs::read_dir(fs_root.join("etc/systemd/system")) else { return out };
+    for e in units.flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let Some(name) = file.strip_prefix("vps-app-").and_then(|n| n.strip_suffix(".service")) else { continue };
+        let Ok(body) = std::fs::read_to_string(e.path()) else { continue };
+        let refused = body
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("ExecStart="))
+            .any(|c| crate::validate::clean_exec_start(c).is_err());
+        if refused && std::fs::remove_file(e.path()).is_ok() {
+            out.push(name.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
 async fn step_files(state: &AppState, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let fs_root = stage.join("fs");
     let own_host = crate::server_ip::panel_host_now(&state.config.panel_host).await.to_lowercase();
+    for name in leave_out_refused_units(&fs_root) {
+        task.log(format!("app {name}: its start command is not accepted, its service is left out"));
+        j.notes.push(format!(
+            "app {name}: its service was not installed, because its start command is not one the panel accepts. Deploy it again here."
+        ));
+    }
     let fs2 = fs_root.clone();
     let host2 = own_host.clone();
     let aside = stage.join("replaced");
@@ -2022,6 +2047,24 @@ fn mariadb_left(j: &Journal) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_service_with_a_refused_start_command_is_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let units = tmp.path().join("etc/systemd/system");
+        std::fs::create_dir_all(&units).unwrap();
+        for (file, start) in [
+            ("vps-app-shop.service", "/usr/bin/npm start"),
+            ("vps-app-old.service", "-/usr/bin/npm start"),
+            ("mariadb.service", "-/usr/sbin/mariadbd"),
+        ] {
+            std::fs::write(units.join(file), format!("[Service]\nExecStartPre=-/usr/bin/true\nExecStart={start}\n")).unwrap();
+        }
+        assert_eq!(leave_out_refused_units(tmp.path()), ["old"]);
+        assert!(units.join("vps-app-shop.service").exists() && units.join("mariadb.service").exists());
+        assert!(!units.join("vps-app-old.service").exists());
+        assert!(leave_out_refused_units(&tmp.path().join("none")).is_empty());
+    }
 
     #[test]
     fn placement_keeps_this_servers_own_configuration() {

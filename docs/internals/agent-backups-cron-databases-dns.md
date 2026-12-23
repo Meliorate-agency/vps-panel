@@ -66,7 +66,7 @@ Validates every explicit path with `validate_backup_path`, refuses while any `ba
 4. `restic backup --json` with one `--exclude=` per `BACKUP_EXCLUDES` entry over the requested paths or `default_backup_paths()`; output goes through `StatusThrottle`.
 5. Exit code 3 means the snapshot was made, but some files could not be read (`/srv/apps` and Docker volumes are copied live, and files there change or vanish meanwhile). It still counts as a problem ("restic could not read some files, so this snapshot is incomplete"), but the run continues: ending there used to skip forget/prune, so on a server where this happens every run no snapshot was ever removed. Any other non-zero exit fails the task immediately.
 6. When the dumps all succeeded and `DUMP_ROOT` was among the backed-up paths, the dumps of this run are in a snapshot from their new folder, so what an earlier version left in the old one (where it could not be moved) can go: `remove_old_dump_root`.
-7. `restic forget <RETENTION> --prune`. The repository lives on the same disk by default: without pruning, every snapshot was kept forever until the disk filled. A failed prune is a problem ("old snapshots were kept").
+7. `restic forget <RETENTION> --prune` (`prune_args`), only when every dump succeeded. With a failed dump nothing is removed and the task ends as failed: this snapshot has no complete database dump, so it must not push out an older one that has. The repository lives on the same disk by default: without pruning, every snapshot was kept forever until the disk filled. A failed prune is a problem ("old snapshots were kept").
 8. The task succeeds only when `problems` is empty; otherwise it logs "backup finished with problems: ..." and fails.
 
 ### `STATUS_EVERY` / `StatusThrottle`
@@ -129,7 +129,11 @@ Validates with `validate_restore`, refuses while a `backups.` or `snapshots.` ta
 
 ### `is_repo_initialized`
 
-`restic snapshots --no-lock --last --json`; any failure reads as "not initialized". `--no-lock`: reading the list needs none, and with a lock the page showed "No snapshots yet" for as long as a prune held its exclusive lock.
+`restic snapshots --no-lock --latest 1 --json`, read by `repo_exists`: only `repo_is_missing` means there is no repository. Any other failure (a wrong password, a store that cannot be reached) is returned as an error, so the page and `backups.list` never show it as "no backups yet". `--no-lock`: reading the list needs none, and with a lock the page showed "No snapshots yet" for as long as a prune held its exclusive lock.
+
+### `age_loop`, `report_age`, `newest_backup`, `stale_days`
+
+Started by `main.rs`: 15 minutes after the agent starts and then once a day it lists the snapshots (read-only, no lock) and reports the newest one when it is `STALE_AFTER_DAYS` (3) days old or more (`notify::backup_stale`), once until a newer backup exists. A server without any backup, or a repository that cannot be read, is not reported here. It never starts a backup: there is no backup schedule.
 
 ### `remove_stale_locks`
 
@@ -163,6 +167,7 @@ The restic environment: `RESTIC_PASSWORD` and `RESTIC_REPOSITORY` from the agent
 - `static_websites_and_dkim_keys_are_backed_up_when_the_box_has_them`: pins `WEBSITES` and `DKIM_KEYS` values; a box without mail has no DKIM folder (restic would fail on it), so it is left out while `/var/www` stays; with every folder present both are in; the always-there roots (e.g. `/var/vmail`) do not depend on the check, and with no optional folder neither `WEBSITES` nor `DUMP_ROOT` is in. An explicit run may name either root or a site or key inside it, but not the rest of rspamd's state (`/var/lib/rspamd`, `bayes.sqlite`) or a look-alike of either root (`/var/wwwx`, `/var/lib/rspamd/dkim-old`). The ACME webroot under `/var/www` (`/var/www/vps-panel-acme`, equal to `ACME_WEBROOT`) is excluded because it holds only challenge files.
 - `restores_only_into_a_new_folder_under_the_restore_root`: `/`, `/etc`, the root itself, `..` and `//` targets are refused; a trailing slash is trimmed; an empty target gets `<root>/<snapshot>-...`; a non-hex snapshot is refused.
 - `restic_progress_lines_are_thinned_out_and_nothing_else`: status lines are kept once per `STATUS_EVERY`; error, summary and plain lines are always kept.
+- `old_backups_are_only_pruned_after_complete_database_dumps`, `a_repository_that_cannot_be_read_is_an_error_and_not_an_empty_list`, `the_newest_backup_decides_whether_backups_are_old`, `an_old_backup_is_reported_once_until_there_is_a_new_one` (and never without a backup).
 - `docker_volumes_are_a_backup_root_but_not_the_rest_of_docker`: volumes and paths inside them are allowed; `/var/lib/docker`, `/var/lib/docker/image`, a `..` escape and `/etc/shadow` are refused.
 - `dumps_have_a_backup_root_of_their_own_outside_the_repository`: pins `DUMP_ROOT`; the repository itself (`/var/backups/vps-panel`), the rest of `/var/backups` and a look-alike are refused. The old place is still inside a backup root, because snapshots made before the move restore their dumps under it; pins both `restored_dump_dirs` paths. One retention for all of this host's snapshots, whatever paths they were made with (`RETENTION` starts with `--group-by host`).
 - `the_old_dump_folder_moves_to_the_new_place_once`: nothing to move returns false; a real folder moves with its contents; never over what is already at the new place, and never a link (a symlink at the old place is left alone and nothing appears at the new one).

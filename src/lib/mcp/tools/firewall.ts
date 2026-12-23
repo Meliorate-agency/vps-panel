@@ -7,7 +7,7 @@ export const TOOLS: Tool[] = [
     page: "Firewall & bans",
     name: "firewall.status",
     description:
-      "UFW + fail2ban status snapshot: ufw_enabled flag, rules list, listening_ports (proto/address/port/process), fail2ban_active.",
+      "UFW + fail2ban status snapshot: ufw_enabled flag, rules list, listening_ports (proto/address/port/process), fail2ban_active, and warnings: one entry per database port (MariaDB, PostgreSQL, Redis, MongoDB, Elasticsearch, Memcached) that a rule allows from anywhere, with reachable=true when something listens there publicly now. Rules limited to an interface such as docker0 or to a source address are not warned about.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     call: async () => agent.firewall.status(),
   },
@@ -34,18 +34,28 @@ export const TOOLS: Tool[] = [
   {
     page: "Firewall & bans",
     name: "firewall.allow",
-    description: "Open a port in UFW (default proto tcp). Reversible via firewall.deny.",
+    description:
+      "Open a port in UFW to every address (default proto tcp). Reversible via firewall.deny. A database port (3306, 5432, 6379, 9200, 11211, 27017) is refused with a conflict; pass force=true only when the operator has decided to let anyone on the internet reach that database.",
     inputSchema: {
       type: "object",
       properties: {
         port: { type: "integer", description: "Port to allow.", minimum: 1, maximum: 65535 },
         proto: { type: "string", description: "Protocol. Default 'tcp'.", enum: ["tcp", "udp"], default: "tcp" },
+        force: {
+          type: "boolean",
+          description: "Open a database port to everyone although the agent warned.",
+          default: false,
+        },
       },
       required: ["port"],
       additionalProperties: false,
     },
     call: async (args) =>
-      agent.firewall.allow(requireNumber(args, "port"), optionalString(args, "proto") ?? "tcp"),
+      agent.firewall.allow(
+        requireNumber(args, "port"),
+        optionalString(args, "proto") ?? "tcp",
+        optionalBoolean(args, "force") === true,
+      ),
   },
   {
     page: "Firewall & bans",

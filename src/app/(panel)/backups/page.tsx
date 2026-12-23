@@ -8,9 +8,17 @@ import { requireSession } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
+const STALE_AFTER_DAYS = 3;
+
+function ageInDays(times: string[]): number | null {
+  const newest = Math.max(...times.map((t) => Date.parse(t)).filter((t) => Number.isFinite(t)));
+  return Number.isFinite(newest) ? Math.floor((Date.now() - newest) / 86_400_000) : null;
+}
+
 export default async function BackupsPage() {
   await requireSession();
-  const backups = await agent.backups.list().catch(() => []);
+  const backups = await agent.backups.list().catch(() => null);
+  const age = backups ? ageInDays(backups.map((b) => b.time)) : null;
   return (
     <div>
       <div className={styles.head}>
@@ -53,21 +61,46 @@ export default async function BackupsPage() {
         server: <span className={styles.code}>grep ^RESTIC_PASSWORD= /etc/vps-panel/.env</span>
       </div>
 
-      <Table
-        columns={[
-          { key: "id", label: "Backup" },
-          { key: "time", label: "When" },
-          { key: "paths", label: "Paths" },
-          { key: "host", label: "Host", width: "150px" },
-        ]}
-        rows={backups.map((s) => ({
-          id: <span className={styles.code}>{s.id}</span>,
-          time: <span className={styles.muted}>{s.time}</span>,
-          paths: <span className={styles.code}>{s.paths.join(", ")}</span>,
-          host: s.hostname,
-        }))}
-        empty="No backups yet. Click 'Run backup now' to make one."
-      />
+      {age !== null && age >= STALE_AFTER_DAYS && (
+        <div
+          role="status"
+          style={{
+            marginBottom: 16,
+            padding: "10px 12px",
+            background: "rgba(255, 196, 0, 0.08)",
+            border: "1px solid rgba(255, 196, 0, 0.28)",
+            borderRadius: 6,
+            fontSize: 13,
+          }}
+        >
+          <strong>The newest backup is {age} days old.</strong> Changes made since then are in no
+          backup. Backups are not made on a schedule: run one here when you need a fresh copy.
+        </div>
+      )}
+
+      {!backups ? (
+        <div role="alert" className={styles.error}>
+          The backups could not be read, so this page cannot say which ones exist. Reload it in a
+          moment. If this stays, check that the backup password in the panel&apos;s settings file is
+          the one the backups were made with.
+        </div>
+      ) : (
+        <Table
+          columns={[
+            { key: "id", label: "Backup" },
+            { key: "time", label: "When" },
+            { key: "paths", label: "Paths" },
+            { key: "host", label: "Host", width: "150px" },
+          ]}
+          rows={backups.map((s) => ({
+            id: <span className={styles.code}>{s.id}</span>,
+            time: <span className={styles.muted}>{s.time}</span>,
+            paths: <span className={styles.code}>{s.paths.join(", ")}</span>,
+            host: s.hostname,
+          }))}
+          empty="No backups yet. Click 'Run backup now' to make one."
+        />
+      )}
     </div>
   );
 }

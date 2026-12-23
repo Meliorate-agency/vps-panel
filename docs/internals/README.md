@@ -132,6 +132,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/apps/[name]/DeleteAppButton.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/[name]/DockerImagePanel.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/[name]/DomainForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/apps/[name]/BeforeRestartForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/[name]/EntrypointForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/[name]/EnvEditor.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/[name]/EnvFilesEditor.tsx` | [panel-pages-1.md](panel-pages-1.md) |

@@ -895,6 +895,24 @@ pub fn self_update_failed(db: &PanelDb, task_id: &str, log: &str) {
     );
 }
 
+pub fn backup_stale(db: &PanelDb, key: &str, days: i64) {
+    problem(
+        db,
+        key,
+        Message::new(
+            "backup.fail",
+            format!("The newest backup is {days} days old"),
+            format!(
+                "The newest backup of {} is {days} days old, and no newer one was made. \
+                 Run a backup on the Backups page if this server's files and databases have to be \
+                 recoverable. You hear about this again only after a newer backup has also aged.",
+                host()
+            ),
+        )
+        .look("Backups", "/backups"),
+    );
+}
+
 pub fn cert_expiry(db: &PanelDb, domain: &str, days: i64) {
     let key = format!("cert.expiry:{domain}");
     if days >= 30 {

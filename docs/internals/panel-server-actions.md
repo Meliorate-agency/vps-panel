@@ -74,6 +74,10 @@ Why root's git would refuse this Repository URL, or null. It is the same rule as
 
 Validates with `repoUrlProblem`. An empty value stores null (the operator wants to disconnect); a non-empty one is kept as is. Audit `apps.repo_url.update`, message the URL or `(cleared)`.
 
+### `getAppBeforeRestart`, `updateAppBeforeRestartAction`
+
+The command an update runs before the restart (`apps.pre_restart_command`, empty means off). Admins only; the value must be on the approved list. Audit `apps.before_restart.update`.
+
 ### `getAppEntrypoint`
 
 The app's current ExecStart from panel.db. Falls back to the deploy-form default `/usr/bin/npm start` so the editor always has a sensible starting value.
@@ -351,7 +355,7 @@ UFW ports and fail2ban control.
 
 ### `PortActionResult`, `firewallPortAction`
 
-The port form's result. `needsForce`: the agent refused to block a port the server needs (sshd's port, 80 or 443); the operator may confirm and send it again with force.
+The port form's result. `needsForce`: the agent refused to block a port the server needs (sshd's port, 80 or 443) or to allow a database port to everyone, and `intent` says which; the operator may confirm and send it again with force.
 
 - Port must be 1..65535, `intent` `allow` or `deny`, `proto` defaults to `tcp`.
 - `force=1` is only sent by the form's "Block it anyway" button, and only counts for `deny`. A forced block is audited with message "blocked after confirming the agent's warning".
@@ -482,7 +486,7 @@ Live checks, slow because of DNS lookups: `mailIpCheckAction` checks both protoc
 
 ## `src/server-actions/mcpCommands.ts`
 
-The approved command list on the MCP page (Commands tab). All admin-only; each change writes an `mcp.commands.update` audit row saying what was added, changed or removed, and revalidates `/ai-agent`. `add`, `edit` and `remove` work on the current list by the command's text, so two open tabs do not overwrite each other. At most 50 commands, no duplicates.
+The approved command list on the MCP page (Commands tab). All admin-only; each change writes an `mcp.commands.update` audit row saying what was added, changed or removed, and revalidates `/ai-agent`. `add`, `edit` and `remove` work on the current list by the command's text, so two open tabs do not overwrite each other. At most 50 commands, no duplicates. A command that an app runs before its restart cannot be changed, removed or dropped by a reset until that app uses another one (`inUse`).
 
 ## `src/server-actions/mcpToken.ts`
 

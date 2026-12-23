@@ -141,7 +141,7 @@ export const TOOLS: Tool[] = [
         },
         exec_start: {
           type: "string",
-          description: "systemd ExecStart command line, run from inside source_dir. Omit to keep the app's current one on a re-deploy (a new app gets /usr/bin/npm start).",
+          description: "The start command, run from inside source_dir as the apps user: one plain command that begins with the program, e.g. /usr/bin/node dist/main. Characters in front of the program and a second command after ; are refused. Omit to keep the app's current one on a re-deploy (a new app gets /usr/bin/npm start).",
         },
         env: {
           type: "array",
@@ -320,7 +320,7 @@ export const TOOLS: Tool[] = [
     page: "Apps",
     name: "apps.update",
     description:
-      "Node apps: pull latest code, reinstall deps (npm ci or install), run build (if defined in package.json), then restart. Docker apps: pull the image tag again and, if it changed, restart on it (rolled back to the previous image if it does not come up). Returns a task_id; stream the log via tasks.get. While Update all (the /apps queue) runs, the app joins that queue instead of building next to it, and the task_id is the queue's: its log names the app's own update task when its turn comes.",
+      "Node apps: pull latest code, reinstall deps (npm ci or install), run build (if defined in package.json), run the command an admin set for this app to run before a restart (if any, usually database migrations), then restart. If a step fails or the new version does not stay up, the previous build and the previous commit are put back, so the update is still offered; a failed command leaves the running app untouched, and database changes are not undone. Docker apps: pull the image tag again and, if it changed, restart on it (rolled back to the previous image if it does not come up). Returns a task_id; stream the log via tasks.get. While Update all (the /apps queue) runs, the app joins that queue instead of building next to it, and the task_id is the queue's: its log names the app's own update task when its turn comes.",
     inputSchema: {
       type: "object",
       properties: { name: { type: "string", description: "App name." } },
@@ -333,7 +333,7 @@ export const TOOLS: Tool[] = [
     page: "Apps",
     name: "apps.update_queue",
     description:
-      "Queue apps for update in the exact order given, one at a time, never two builds at once (the same queue as Update all / Update selected on /apps). For each app the panel first checks for something new (new commits, or a newer image on its registry) and updates only the apps that have it; an app whose new version fails to build or does not come up is put back on its previous build and the queue goes on with the next. Omit names (or pass []) to queue every app the panel manages. If a queue is already running the apps join its end; an app already waiting or in progress is not queued twice. Returns { task_id, added } where task_id is the queue's task (follow it with apps.update_queue_status or tasks.get) and added lists the apps queued, in order.",
+      "Queue apps for update in the exact order given, one at a time, never two builds at once (the same queue as Update all / Update selected on /apps). For each app the panel first checks for something new (new commits, or a newer image on its registry) and updates only the apps that have it; an app whose new version fails to build or does not come up is put back on its previous build and commit and the queue goes on with the next. Omit names (or pass []) to queue every app the panel manages. If a queue is already running the apps join its end; an app already waiting or in progress is not queued twice. Returns { task_id, added } where task_id is the queue's task (follow it with apps.update_queue_status or tasks.get) and added lists the apps queued, in order.",
     inputSchema: {
       type: "object",
       properties: {

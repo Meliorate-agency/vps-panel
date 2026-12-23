@@ -404,6 +404,12 @@ Domain (routing slot) picker on `/apps/[name]`. Picking another slot moves the a
 - `selectRef` reset workaround: React 19 resets the form after a successful action; the `<select>` DOM snaps to its default option while React's value (unchanged between renders) is never re-written. The form's `reset` listener re-applies the value in a `queueMicrotask` once the reset has landed. Same workaround as `DeployForm`.
 - `showCurrentExtra`: the current binding may not be a site (an app deployed with its own vhost); it is kept selectable so the form can always show where the app is.
 
+## `src/app/(panel)/apps/[name]/BeforeRestartForm.tsx`
+
+### `BeforeRestartForm`
+
+Admin only, on a Node app's page. A select of Off and the approved commands (MCP page, Commands tab); the chosen one runs in Update and Update all after the build and before the restart. A deploy from the wizard or a single Install, Build or Rebuild stage does not run it. The text says that a failure keeps the previous version and that database changes are not undone.
+
 ## `src/app/(panel)/apps/[name]/EntrypointForm.tsx`
 
 ### `EntrypointForm`
@@ -634,6 +640,9 @@ Renders the Actor cell, with three states:
 ### `BackupsPage`
 
 Backups: restic copies of this server's files and databases, kept on this server for getting things back. Restic calls each copy a "snapshot"; the page says "backup" so it is never mistaken for a server snapshot (the move to another server, `/server-snapshots`).
+
+- A list that cannot be read shows an error; "No backups yet" appears only when the agent says there are none.
+- A banner shows when the newest backup is `STALE_AFTER_DAYS` (3, as in the agent's `backups.rs`) days old or more. The page never starts a backup by itself.
 
 - `await requireSession()` is checked here, not only in the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - The repository-password note says where the password lives (`install.sh` writes it; the agent reads `RESTIC_PASSWORD` from `.env`), never the key itself.

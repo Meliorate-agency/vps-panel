@@ -263,7 +263,7 @@ A jail's details are lazy-loaded on first expand (or re-loaded when the cached e
 ### `PortForm`
 
 - `dismissed`: the refusal the operator cancelled, or edited the port after; its confirmation no longer applies.
-- `refusal`: the agent refused to block a port the server needs (a 409, `needsForce === true`). Only the "Block it anyway" button sends `force`, and only for the port it refused.
+- `refusal`: the agent refused to block a port the server needs, or to open a database port to everyone (a 409, `needsForce === true`; `intent` says which). Only the "Block it anyway" or "Allow it anyway" button sends `force`, and only for the port it refused.
 - Enter in a field submits with the form's first submit button, which is "Block it anyway" while it is shown, so while a refusal is shown Enter in an input is intercepted (`preventDefault`) instead of forcing the block.
 
 ## `src/app/(panel)/firewall/page.tsx`
@@ -272,6 +272,7 @@ A jail's details are lazy-loaded on first expand (or re-loaded when the cached e
 
 - Checks the session itself (see the note at the top).
 - The UFW status line is a `div`, not a `p`: the Enable button inside it is a form, and a form inside a paragraph is invalid HTML that broke hydration of this page.
+- `status.warnings` (database ports allowed from anywhere) are shown above the rules, in red when something listens there publicly.
 - The status badge says `unknown` when there is no answer from the agent: no answer is not "inactive".
 - Open ports table (`scrollX="always"`, `maxRows={12}`): all columns get explicit widths (Port `90px`, Proto `80px`, Bound to `220px`, Exposure `110px`, Process `320px`) so the table has a real intrinsic width (about 870px) and triggers horizontal scroll inside its purple card on mobile instead of squeezing the bound-address and process strings.
 - The ports are sorted smallest port first; on the same port, tcp before udp, for a stable visual order across renders.

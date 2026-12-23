@@ -113,7 +113,10 @@ servers (from the agent's `ns-pair`); A keeps them in `cutover_json`.
   into `nsMoved` (audit `transfer.ns_moved`); the card shows "Waiting for registrar" or "Name servers changed" per
   zone. Nothing is changed automatically after that: removing the zone here stays with Remove from old server.
 - `removeFromOld`: sends `removalManifest` (the transferred items minus those B did not install; zones only when
-  ticked) to the agent's `/transfers/remove`. `tickCutover` (in the driver) records when it finished.
+  ticked) to the agent's `/transfers/remove`. `tickCutover` (in the driver) records how it
+  ended (`removalEnd`): `removedAt` is set only after a success. A failed or lost removal task leaves `removeState`
+  `failed` and can be run again (every removal step accepts that its item is gone already); while the agent does not
+  answer, it still counts as running. `parseCutover` clears the `removedAt` older versions stored for a failed one.
 - Audit lines: `transfer.point_dns`, `transfer.point_dns_back`, `transfer.mail_sync`, `transfer.remove_source`.
 
 ## `src/app/(panel)/networks/CutoverPanel.tsx`
@@ -122,7 +125,8 @@ The "Switch over to …" steps on a finished outgoing card: how to test on B bef
 --resolve` line), Point DNS at new server / Point again / Point back here with the records that changed, the automatic redirect's
 state and, per moved zone, whether the registrar points at B yet, Sync mail
 again with the last syncs, and Remove from old server: lists what goes, an optional tick for moved zones, password
-and 2FA code. Steps that make no sense after the removal are hidden.
+and 2FA code. After a failed removal the step says so and offers it again. Steps that make no sense after the removal
+are hidden.
 
 ## `src/app/api/peer/transfer/[action]/route.ts`
 
@@ -165,9 +169,10 @@ The footer stays at the bottom of the screen on phones (`sticky`).
 
 The Incoming and Outgoing lists on My Networks (unfinished and failed ones, and the rest for 7 days; at most 100). Each card shows the
 sender or receiver, network, size, state, the items with B's verdict (and the result per item once installed),
-notes and errors. Incoming: Accept ("Accept the N that fit" when some are blocked) and Decline while pending; Try
+notes and errors. A pending incoming card says to accept only from a server you
+fully trust, and what that trust covers. Incoming: Accept ("Accept the N that fit" when some are blocked) and Decline while pending; Try
 again and Discard after a failure (Discard asks first). A link to the task log when there is one. The page
-already refreshes itself every 10 s (`AutoRefresh`), so states move on without a reload.
+refreshes itself every 10 s (`AutoRefresh`), so states move on without a reload.
 
 ## `src/lib/mcp/tools/transfers.ts`
 

@@ -72,7 +72,7 @@ export const TOOLS: Tool[] = [
     page: "My Networks",
     name: "transfers.accept",
     description:
-      "Accept a pending incoming transfer request. This server checks every item again first and refuses when something is blocked. Then the sending server packs the items and this server downloads and installs them in the background (follow with transfers.list_incoming). Nothing on this server is overwritten: name clashes are refused, app ports are moved to free ones.",
+      "Accept a pending incoming transfer request. This server checks every item again first and refuses when something is blocked. Then the sending server packs the items and this server downloads and installs them in the background (follow with transfers.list_incoming). Nothing on this server is overwritten: name clashes are refused, app ports are moved to free ones. App services are written by this server, with only the start command taken from the sender. Accepting still trusts the sending server fully: its app code, site settings, databases and SSH login keys are installed here, so accept only when the operator knows and trusts it.",
     inputSchema: { type: "object", properties: { id: ID }, required: ["id"], additionalProperties: false },
     call: async (args) => {
       const id = requireString(args, "id");

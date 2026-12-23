@@ -633,7 +633,7 @@ pub async fn import_sql(
         ));
     }
 
-    let task = state.tasks.create(&format!("db:import:{db}"));
+    let task = state.tasks.create_alone(&format!("db:import:{db}"), &["db:import:"])?;
     let task_id = task.id.clone();
     tokio::spawn(run_import_task(
         task,

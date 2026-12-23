@@ -296,9 +296,14 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   with that mirror added to the owner's `safe.directory`, so root never runs git hooks or config from a
   folder an app user can write.
 - npm steps run as `apps` through `sudo -u apps -H` with `umask 022`, each bounded by `NPM_STEP_LIMIT`.
-- Before a build, the current build output is hard-link copied (`cp -al`) aside and restored if the
-  build fails. `recover_interrupted_builds` restores those copies at agent start when a build was cut
-  off.
+- Before an update or a build, `ArtifactSnapshot` saves the current build output as a real copy and
+  `node_modules` as hard links, and remembers the commit. When the pull, install, build, the command
+  before restart, the restart or the start check fails, all of it is put back: the build, the packages
+  and the checkout (`app_git::roll_back`), so the update stays offered. Files git does not hold (`.env`,
+  uploads) are never touched. `recover_interrupted_builds` does the same at agent start when an update
+  was cut off.
+- An admin can set one approved command per Node app to run before the restart of an update
+  (`apps.pre_restart_command`), usually its database migrations. No MCP tool reads or sets it.
 - After a start the app must stay up `APP_STABLE_SECS` (10 s) to count as healthy.
 - A Docker app must also answer an HTTP request with at least one byte, because the docker proxy
   accepts connections before the container is ready.

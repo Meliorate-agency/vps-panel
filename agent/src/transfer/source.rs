@@ -702,7 +702,7 @@ pub async fn export(State(state): State<AppState>, Json(req): Json<ExportReq>) -
     manifest.id = req.id.clone();
     check_manifest(&manifest).map_err(AgentError::Invalid)?;
     crate::snapshot::export::ensure_private_dir(Path::new(OUT_DIR)).await?;
-    let task = state.tasks.create(&format!("transfers.export:{}", req.id));
+    let task = state.tasks.create_alone(&format!("transfers.export:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();

@@ -7,6 +7,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::db::PanelDb;
+use crate::error::{AgentError, AgentResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -142,6 +143,7 @@ pub const TASK_RETENTION_DAYS: i64 = 30;
 pub struct TaskTracker {
     db: PanelDb,
     live: Arc<Mutex<HashMap<String, Arc<Mutex<LiveTask>>>>>,
+    exclusive: Arc<Mutex<()>>,
 }
 
 pub struct TaskHandle {
@@ -156,7 +158,18 @@ impl TaskTracker {
         TaskTracker {
             db,
             live: Arc::new(Mutex::new(HashMap::new())),
+            exclusive: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub fn create_alone(&self, kind: &str, never_beside: &[&str]) -> AgentResult<TaskHandle> {
+        let _one_at_a_time = self.exclusive.lock().unwrap();
+        if never_beside.iter().any(|prefix| self.any_live_with_prefix(prefix)) {
+            return Err(AgentError::Conflict(
+                "a task that cannot run at the same time has just started; wait for it to finish".into(),
+            ));
+        }
+        Ok(self.create(kind))
     }
 
     pub fn create(&self, kind: &str) -> TaskHandle {
@@ -627,6 +640,25 @@ mod tests {
         let id = task.id.clone();
         task.finish(true);
         assert_eq!(stored_log(&tasks, &id), "one\ntwo");
+    }
+
+    #[test]
+    fn of_two_tasks_that_exclude_each_other_only_one_starts() {
+        let (_dir, tasks) = tracker();
+        let started: Vec<_> = std::thread::scope(|s| {
+            let starts: Vec<_> = (0..8)
+                .map(|n| {
+                    let (tasks, kind) = (&tasks, if n % 2 == 0 { "backups.run" } else { "snapshots.export" });
+                    s.spawn(move || tasks.create_alone(kind, &["backups.", "snapshots."]).ok())
+                })
+                .collect();
+            starts.into_iter().filter_map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(started.len(), 1);
+        for t in started {
+            t.finish(true);
+        }
+        tasks.create_alone("backups.run", &["backups.", "snapshots."]).unwrap().finish(true);
     }
 
     #[test]

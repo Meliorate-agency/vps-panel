@@ -13,6 +13,7 @@ import {
   type GitStatusResp,
 } from "@/lib/agent";
 import { requireAdmin, requireSession } from "@/lib/auth";
+import { listMcpCommands } from "@/lib/mcpCommands";
 import { writeAudit } from "@/lib/audit";
 import { db } from "@/lib/db";
 import { getSetting, setSetting } from "@/lib/settings";
@@ -292,6 +293,41 @@ export async function updateAppRepoUrlAction(
   });
   revalidatePath(`/apps/${encodeURIComponent(name)}`);
   revalidatePath("/apps");
+  return { ok: true };
+}
+
+export async function getAppBeforeRestart(name: string): Promise<string> {
+  await requireSession();
+  const row = db()
+    .prepare(`SELECT pre_restart_command FROM apps WHERE name = ?`)
+    .get(name) as { pre_restart_command: string | null } | undefined;
+  return row?.pre_restart_command ?? "";
+}
+
+export async function updateAppBeforeRestartAction(
+  name: string,
+  _prev: ActionResult | null,
+  fd: FormData,
+): Promise<ActionResult> {
+  const s = await requireAdmin();
+  const command = String(fd.get("command") ?? "");
+  if (command && !listMcpCommands().includes(command)) {
+    return { ok: false, error: "That command is not approved any more. Reload the page and choose one from the list." };
+  }
+  const saved = db()
+    .prepare(`UPDATE apps SET pre_restart_command = ? WHERE name = ?`)
+    .run(command || null, name);
+  if (saved.changes === 0) {
+    return { ok: false, error: "The panel has no record of this app yet. Deploy it once first." };
+  }
+  writeAudit({
+    actorId: s.userId,
+    action: "apps.before_restart.update",
+    target: name,
+    result: "ok",
+    message: command || "(off)",
+  });
+  revalidatePath(`/apps/${encodeURIComponent(name)}`);
   return { ok: true };
 }
 

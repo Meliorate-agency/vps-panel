@@ -681,8 +681,12 @@ export const agent = {
 
   firewall: {
     status: () => agentRequest<FirewallStatus>({ method: "GET", path: "/firewall/status" }),
-    allow: (port: number, proto = "tcp") =>
-      agentRequest<Ok>({ method: "POST", path: "/firewall/allow", body: { port, proto } }),
+    allow: (port: number, proto = "tcp", force = false) =>
+      agentRequest<Ok>({
+        method: "POST",
+        path: "/firewall/allow",
+        body: { port, proto, ...(force ? { force: true } : {}) },
+      }),
     deny: (port: number, proto = "tcp", force = false) =>
       agentRequest<Ok>({
         method: "POST",
@@ -1743,6 +1747,7 @@ export type FirewallStatus = {
   rules: string[];
   listening_ports: ListeningPort[];
   fail2ban_active: boolean;
+  warnings?: { port: number; service: string; rule: string; reachable: boolean; message: string }[];
 };
 export type JailRow = { name: string; banned: string[]; total_failed: number };
 export type FailedByIp = { ip: string; attempts: number; last_seen: string };

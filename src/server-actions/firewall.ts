@@ -10,7 +10,7 @@ export type ActionResult = { ok: true } | { ok: false; error: string };
 
 export type PortActionResult =
   | { ok: true }
-  | { ok: false; error: string; needsForce?: boolean };
+  | { ok: false; error: string; needsForce?: boolean; intent?: "allow" | "deny" };
 
 export async function firewallPortAction(
   _prev: PortActionResult | null,
@@ -26,10 +26,10 @@ export async function firewallPortAction(
   if (intent !== "allow" && intent !== "deny") {
     return { ok: false, error: "intent must be allow or deny" };
   }
-  const forced = intent === "deny" && fd.get("force") === "1";
+  const forced = fd.get("force") === "1";
   try {
     if (intent === "allow") {
-      await agent.firewall.allow(port, proto);
+      await agent.firewall.allow(port, proto, forced);
     } else {
       await agent.firewall.deny(port, proto, forced);
     }
@@ -38,14 +38,14 @@ export async function firewallPortAction(
       action: `firewall.${intent}`,
       target: `${port}/${proto}`,
       result: "ok",
-      message: forced ? "blocked after confirming the agent's warning" : undefined,
+      message: forced ? "done after confirming the agent's warning" : undefined,
     });
     revalidatePath("/firewall");
     return { ok: true };
   } catch (e: unknown) {
     const error = agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
-    if (intent === "deny" && !forced && e instanceof AgentError && e.status === 409) {
-      return { ok: false, error, needsForce: true };
+    if (!forced && e instanceof AgentError && e.status === 409) {
+      return { ok: false, error, needsForce: true, intent };
     }
     return { ok: false, error };
   }

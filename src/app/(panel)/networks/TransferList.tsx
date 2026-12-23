@@ -234,6 +234,15 @@ function TransferCard({
         </div>
       )}
 
+      {open && accept && (
+        <div className={local.note}>
+          <strong>Accept only from a server you fully trust.</strong> Its apps run their own code here, its
+          sites bring their own web server settings, its databases and mail are loaded as sent, and its SSH
+          login keys can sign in to this server. The panel writes the app services itself and checks names and
+          folders, but it cannot judge what the sent code and settings do.
+        </div>
+      )}
+
       <div className={local.actions}>
         {t.taskId && (
           <Link className={styles.btnGhost} href={`/tasks/${encodeURIComponent(t.taskId)}`}>

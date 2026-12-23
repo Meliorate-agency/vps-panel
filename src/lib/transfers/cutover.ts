@@ -1,6 +1,6 @@
 import "server-only";
 import { Resolver } from "node:dns/promises";
-import { agent, type RecordRow } from "../agent";
+import { agent, AgentError, type RecordRow } from "../agent";
 import { writeAudit } from "../audit";
 import { TransferError, errText } from "./flow";
 import { ACTIVE_OUT, getTransfer, movedNames, parseCutover, parseManifest, parseResults, rowsInState, updateTransfer, type TransferRow } from "./store";
@@ -149,10 +149,16 @@ export function removalManifest(row: TransferRow, withZones: boolean): TransferM
   };
 }
 
+export function removalEnd(status: string): "done" | "failed" | null {
+  if (status === "succeeded") return "done";
+  return status === "failed" || status === "missing" ? "failed" : null;
+}
+
 export async function removeFromOld(id: string, withZones: boolean, actorId: number | null): Promise<string> {
   const row = doneRow(id);
   const c = parseCutover(row);
-  if (c.removedAt || c.removeState === "running") throw new TransferError("the removal ran already");
+  if (c.removedAt) throw new TransferError("the removal ran already");
+  if (c.removeState === "running") throw new TransferError("the removal is still running");
   const m = removalManifest(row, withZones);
   let taskId: string;
   try {
@@ -160,7 +166,7 @@ export async function removeFromOld(id: string, withZones: boolean, actorId: num
   } catch (e) {
     throw new TransferError(errText(e));
   }
-  save(row, { ...c, removeTaskId: taskId, removeState: "running" });
+  save(row, { ...c, removeTaskId: taskId, removeState: "running", removedAt: null });
   writeAudit({
     actorId,
     action: "transfer.remove_source",
@@ -270,9 +276,14 @@ export async function tickCutover(): Promise<void> {
       await watchNs(row, waiting);
     }
     if (c.removeState !== "running" || !c.removeTaskId) continue;
-    const t = await agent.tasks.get(c.removeTaskId).catch(() => null);
-    if (t && (t.status === "pending" || t.status === "running")) continue;
-    const ok = t?.status === "succeeded";
-    save(row, { ...c, removeState: t ? (ok ? "done" : "failed") : "failed", removedAt: Date.now() });
+    const end = removalEnd(
+      await agent.tasks.get(c.removeTaskId).then(
+        (t) => t.status,
+        (e) => (e instanceof AgentError && e.status === 404 ? "missing" : "unknown"),
+      ),
+    );
+    if (!end) continue;
+    const fresh = getTransfer(row.id, "out");
+    if (fresh) save(fresh, { ...parseCutover(fresh), removeState: end, removedAt: end === "done" ? Date.now() : null });
   }
 }

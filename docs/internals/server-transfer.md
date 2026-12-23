@@ -125,6 +125,18 @@ The receiving side.
 - Deploy keys: placed only when no key of that name is here, the private key is set `0600` and the public one
   `0644`; the `Host` block is appended to `/root/.ssh/config` unless one for that alias exists. A different key of
   the same name skips the apps that need it.
+- App services are written here, never installed as sent (`write_own_unit`, before `place`). For a Node app the unit
+  comes from this server's template (`own_unit`), so it runs as `apps` in the standard sandbox; only the start
+  command is taken from the sent unit, and it must pass `validate::clean_exec_start`. For a Docker app the settings
+  file must be readable and pass `validate_spec` (`own_docker_spec`), and the unit is rendered from it. An app that
+  fails this is skipped with the reason. Extra unit settings of the sender (`unit_dropin`) are not copied; the
+  import notes it.
+- The `Host` block of a deploy key is rebuilt by `own_host_block`: exactly one alias, the key's name, with HostName,
+  User, Port, IdentitiesOnly and that key as IdentityFile. Anything else is not added to `/root/.ssh/config` and the
+  import says so.
+- `apps.pre_restart_command` is not taken over: an admin chooses it again here, from this server's approved commands.
+- What is not judged: the apps' own code, the web server settings of moved sites and apps, database contents and login
+  keys. Accepting trusts the sending server with those, and the card and `transfers.accept` say so.
 - Ports: `apply_port` rewrites the unit, env file and vhost of an app that was given a new port.
 - `insert_row`: panel rows are inserted with only the columns both servers have. Folders are matched by name
   (created when missing); redirect ids are new.

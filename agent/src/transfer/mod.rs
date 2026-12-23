@@ -332,6 +332,9 @@ pub fn check_manifest(m: &Manifest) -> Result<(), String> {
         if !source_dir_ok(&a.source_dir) {
             return Err(format!("app {}: folder {} is outside the folders a transfer may write", a.name, a.source_dir));
         }
+        if !crate::validate::is_unit_path(&a.source_dir) {
+            return Err(format!("app {}: folder {} has a space or a character its service cannot use", a.name, a.source_dir));
+        }
         if !matches!(a.runtime.as_str(), "node" | "docker") {
             return Err(format!("app {}: unknown runtime {}", a.name, a.runtime));
         }

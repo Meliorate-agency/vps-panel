@@ -98,7 +98,7 @@ pub async fn mailsync_export(State(state): State<AppState>, Json(req): Json<Mail
         return Err(AgentError::Conflict("this sync was packed already".into()));
     }
     crate::snapshot::export::ensure_private_dir(Path::new(OUT_DIR)).await?;
-    let task = state.tasks.create(&format!("transfers.mailsync:{}", req.id));
+    let task = state.tasks.create_alone(&format!("transfers.mailsync:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -216,7 +216,7 @@ pub async fn mailsync_import(State(state): State<AppState>, Json(req): Json<Mail
         }
     }
     super::source::refuse_overlap(&state)?;
-    let task = state.tasks.create(&format!("transfers.mailsync-import:{}", req.id));
+    let task = state.tasks.create_alone(&format!("transfers.mailsync-import:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -367,7 +367,7 @@ pub async fn remove(State(state): State<AppState>, Json(m): Json<Manifest>) -> A
     if state.tasks.live_task_id(server_reset::TASK_KIND).is_some() || state.tasks.any_live_with_prefix("transfers.") {
         return Err(AgentError::Conflict("a reset or another transfer step is running; wait for it to finish".into()));
     }
-    let task = state.tasks.create(&format!("transfers.remove:{}", m.id));
+    let task = state.tasks.create_alone(&format!("transfers.remove:{}", m.id), &["transfers."])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();

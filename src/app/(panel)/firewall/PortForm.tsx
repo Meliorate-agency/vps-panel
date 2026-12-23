@@ -18,6 +18,7 @@ export default function PortForm({
   const refusal =
     state?.ok === false && state.needsForce === true && state !== dismissed ? state : null;
   const asking = refusal !== null;
+  const opening = refusal?.intent === "allow";
   const edit = () => {
     if (refusal) setDismissed(refusal);
   };
@@ -97,14 +98,18 @@ export default function PortForm({
       </div>
       {refusal && (
         <div style={{ marginTop: 10 }}>
-          <input type="hidden" name="intent" value="deny" />
+          <input type="hidden" name="intent" value={opening ? "allow" : "deny"} />
           <ForceConfirm
             message={refusal.error}
             busy={pending}
             submitName="force"
-            forceLabel="Block it anyway"
-            busyLabel="Blocking..."
-            note={`Nothing was changed. Blocking ${port}/${proto} anyway can cut off SSH to this server or take its websites offline.`}
+            forceLabel={opening ? "Allow it anyway" : "Block it anyway"}
+            busyLabel={opening ? "Allowing..." : "Blocking..."}
+            note={
+              opening
+                ? "Nothing was changed. To reach the database from your own computer, use an SSH tunnel instead of opening its port."
+                : `Nothing was changed. Blocking ${port}/${proto} anyway can cut off SSH to this server or take its websites offline.`
+            }
             onCancel={() => setDismissed(refusal)}
           />
         </div>

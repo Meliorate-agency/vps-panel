@@ -99,7 +99,7 @@ Backups are made with restic when you start one (Backups > Run backup now, or th
 
 Three things follow from how this works:
 
-- Old snapshots are only removed when a new backup runs. If backups stop, the last snapshots stay until you delete them.
+- Old snapshots are only removed when a new backup runs and all its database dumps worked. If backups stop, the last snapshots stay until you delete them.
 - restic counts days, weeks and months that have a snapshot. With irregular backups, a snapshot can be older than six months and still be one of the six "monthly" ones.
 - The database dumps are also left on disk in plain text, readable by root only, in `/var/backups/vps-panel-db-dumps/` (`mariadb/`, `postgres/`, `panel/`), until the next backup replaces them. A restored snapshot stays in `/srv/drive/restores/` until you delete it.
 

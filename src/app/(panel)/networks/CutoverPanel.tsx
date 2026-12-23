@@ -151,9 +151,12 @@ export default function CutoverPanel({ id, peer, c, act }: { id: string; peer: s
           {c.removeState === "running" ? (
             "Removing the transferred items from this server…"
           ) : c.removedAt ? (
-            c.removeState === "done" ? "The transferred items were removed from this server." : "The removal finished with problems; see its task log."
+            "The transferred items were removed from this server."
           ) : (
             <>
+              {c.removeState === "failed" && (
+                <>The last removal did not finish; its log says what stayed here. Run it again to remove the rest. </>
+              )}
               Deletes from this server what {peer} installed: {c.removable.length} item(s)
               {c.notInstalled > 0 ? ` (${c.notInstalled} that were not installed there stay here)` : ""}. Databases, mail and app folders are deleted for
               good. Do this only after {peer} works and DNS points at it.
@@ -169,7 +172,7 @@ export default function CutoverPanel({ id, peer, c, act }: { id: string; peer: s
           {!removed && !removing && c.removable.length > 0 && (
             <div className={local.actions}>
               <button type="button" className={styles.btnDanger} disabled={pending} onClick={() => setRemoving(true)}>
-                Remove from old server…
+                {c.removeState === "failed" ? "Try the removal again…" : "Remove from old server…"}
               </button>
             </div>
           )}

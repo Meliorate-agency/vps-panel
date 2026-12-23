@@ -181,9 +181,9 @@ Starts the app on `source_ref` (a registry image, or the app's `:build`). Order:
 
 The build folder and Dockerfile as real (canonicalized) paths, both required to be inside the checkout, the folder a directory and the Dockerfile a file. Checked on disk because the repo decides what they are: a symlinked Dockerfile pointing at `/etc/shadow` would otherwise be read by the docker CLI, which runs as root. A missing checkout says "does not exist yet: Pull first". Test `build_paths_stay_in_the_checkout` pins that a symlink out of the checkout, as the Dockerfile (`Evil` -> a file outside) or as the folder (`up` -> the parent), is refused, as are a missing file, a folder given as Dockerfile and a missing checkout.
 
-### `head_commit` / `short_commit` / `image_label`
+### `image_label`
 
-`head_commit` is the commit a checkout is on (`git rev-parse HEAD`), run as the checkout's owner (`app_git::owner_of` / `owner_git`); at least 7 characters or `None`. `short_commit` is the first 7. `image_label` returns one label of a local image, or `None` when empty or `<no value>`.
+(`head_commit` and `short_commit` are in `app_git.rs`.) `image_label` returns one label of a local image, or `None` when empty or `<no value>`.
 
 ### `ensure_buildkit`
 
@@ -198,7 +198,7 @@ Uses BuildKit (`docker buildx`) when it is there or can be installed (`apt-get i
 `POST /apps/:name/update` for a Docker app.
 
 - From a registry: an image pinned to a digest (`@`) has nothing newer to pull and returns Ok. Otherwise pull again; a failed pull says "The app keeps running the current image." Then `swap_in`.
-- Built from Git: pull the checkout (`apps::pull_checkout`); when HEAD equals the commit label of `:current`, log "already running commit" and stop. Otherwise build; a failed build says "The app keeps running the current build." Then `swap_in` from `:build`.
+- Built from Git: pull the checkout (`apps::pull_checkout`); when HEAD equals the commit label of `:current`, log "already running commit" and stop. Otherwise build; a failed build says "The app keeps running the current build." Then `swap_in` from `:build`. When the build or `swap_in` fails, the checkout goes back to the commit it was on before the pull (`app_git::roll_back`), so the update stays offered.
 
 Either way the app moves onto the new image only if it changed, and back to the previous one if it does not come up.
 
@@ -405,11 +405,15 @@ ufw and fail2ban: firewall status, opening and closing ports, fail2ban jails, ba
 
 ### `PortReq`
 
-`port`, `proto` (default `"tcp"`), and `force`: deny the port although closing it can cut the operator off (see `deny_lockout`).
+`port`, `proto` (default `"tcp"`), and `force`: deny the port although closing it can cut the operator off (see `deny_lockout`), or allow a database port to everyone.
 
 ### `status`
 
-`ufw_enabled` from `ufw status verbose` containing `Status: active`. The rules come from `ufw show added`, which lists every queued rule even when ufw is inactive, so a freshly added port always appears; `ufw status verbose` only shows rules when ufw is active. Only lines starting `ufw ` are kept. `fail2ban_active` is `systemctl is-active fail2ban` succeeding.
+`ufw_enabled` from `ufw status verbose` containing `Status: active`. The rules come from `ufw show added`, which lists every queued rule even when ufw is inactive, so a freshly added port always appears; `ufw status verbose` only shows rules when ufw is active. Only lines starting `ufw ` are kept. `fail2ban_active` is `systemctl is-active fail2ban` succeeding. `warnings` is `open_databases` over those rules and the listening ports.
+
+### `DATABASE_PORTS`, `public_rule`, `open_databases`
+
+One warning per database port (3306, 5432, 6379, 9200, 11211, 27017) that is allowed from anywhere. `public_rule` reads a `ufw show added` line: single ports, lists, ranges and "every port" rules, with or without a protocol. A rule limited to a source address or to a private interface (`PRIVATE_INTERFACES`: `docker0`, the tailnet and similar) is not public, nor are outgoing and `route` rules. The first rule that covers the port decides, as in ufw, so a deny before an allow means closed. `reachable` is true when something listens on that port on a non-loopback address now.
 
 ### `list_listening_ports` / `split_addr_port` / `extract_process_name`
 
@@ -417,7 +421,7 @@ Parses `ss -tulpnHl`: tcp/tcp6 -> `tcp`, udp/udp6 -> `udp`; the local address co
 
 ### `allow`
 
-`ufw allow <port>/<proto>`.
+`ufw allow <port>/<proto>`, which opens the port to every address. A port in `DATABASE_PORTS` needs `force`, otherwise 409 with the reason. Rules the panel makes itself for Docker networks do not go through here.
 
 ### `enable_ufw`
 
@@ -494,6 +498,8 @@ The entries of a stored `panel.ip_allowlist` (split on commas and whitespace) th
 
 ### Tests
 
+- `database_ports_allowed_from_anywhere_are_reported`: rule forms that open a database port and forms that do not, the order of a deny and an allow, and `reachable`.
+- `a_database_port_is_not_opened_to_everyone_without_a_confirmation`.
 - `denying_the_ssh_or_web_ports_needs_force`: sshd moved to 2222, so that port is guarded and 22 no longer is; 80 and 443 need force; nothing listens for these over udp, so udp is never guarded; `PortReq` defaults (`force` false, `proto` tcp).
 - `policy_only_takes_the_jails_the_panel_knows`: the only `[DEFAULT]` section is the thresholds and it never gets `enabled` (the string `[DEFAULT]` appears twice because the header comment names it; `enabled` appears exactly 3 times); `DEFAULT`, `INCLUDES`, `default`, `recidive`, an injected `sshd]\n[DEFAULT` and `""` are refused; a retired jail in an old saved policy is dropped, not refused.
 - `running_jails_from_the_status_output`: the names an unban must not be sent for (e.g. `logtarget`) are never in the parsed list; empty lists parse empty.

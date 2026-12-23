@@ -560,6 +560,7 @@ Gives every file under `root` this server's owner of the same name (`lchown`, so
 
 ### `step_files`
 
+- First `leave_out_refused_units`: a `vps-app-*.service` whose `ExecStart=` does not pass `validate::clean_exec_start` is taken out of the staging, with a note to deploy that app again (test `an_app_service_with_a_refused_start_command_is_left_out`).
 - Places every top-level entry of the staged `fs/` at `/<entry>` with `place_tree`, with `<staging>/replaced` as the aside folder and the current panel host (lowercased) as the own host.
 - What was moved before an error comes back with it: those trees still get this server's owners and go in the journal (`placed`, `replaced`, for Discard), since a resumed import will not find them in the staging again. The error is raised after the journal is saved.
 - Owners: `owner_maps` then `remap_owners` over every placed path; unknown owners give the journal note "owners unknown on this server, given to root: ...".
@@ -1109,6 +1110,14 @@ Input validators shared by the handlers. Apart from `is_safe_folder_path` its fu
 - `is_safe_subdomain`: dot-separated labels of lowercase letters, digits and inner hyphens, at least two labels, each label 1 to 63 characters.
 - `validate_acme_email`: needs `@`, a non-empty local part, a dot in the domain (Let's Encrypt rejects single-label domains) and no whitespace; the messages point at `ACME_EMAIL` in `/etc/vps-panel/.env` and `systemctl restart vps-panel-agent`.
 
+### `clean_exec_start`
+
+The start command of an app, as it may be written into a unit's `ExecStart=`. Every way to one goes through it: `apps::create`, `run_deploy` (also for the command kept from an existing unit), `set_entrypoint`, a received transfer (`transfer/target.rs`) and a server snapshot import. Trimmed, it must be one line without control characters, begin with the program itself (a letter, digit, `/`, `.` or `_`, optionally quoted), hold one command (no separate unquoted `;` word), close its quotes and not end with a backslash. systemd gives characters in front of the program a meaning of their own that can change how, and as whom, the command runs, and the panel promises that an app runs as `apps` inside its sandbox. Arguments are free: `;` inside a word or quotes, `--flags`, `$VAR`.
+
+### `is_unit_path`
+
+A folder that can stand unquoted in a unit file: no whitespace, control character, quote, backslash or `%`.
+
 ### `is_safe_folder_path`
 
 A folder a static site may serve from. The agent creates it and runs `chown -R www-data:www-data` on it, so it must be a folder of its own under `/var/www` or `/srv/drive`: any absolute path used to be accepted, and a folder site on `/etc` or `/` would have handed the system to www-data. Rules: non-empty, at most 256 bytes, starts with `/var/www/` or `/srv/drive/`, at least one path segment after that (trailing slashes ignored), no empty, `.` or `..` segments, only ASCII letters, digits, `/`, `.`, `_` and `-`.
@@ -1117,4 +1126,5 @@ The ACME webroot (`nginx_template::ACME_WEBROOT`) lives under `/var/www` too; a 
 
 ### Tests
 
+- `ordinary_start_commands_are_kept_as_typed`, `a_start_command_begins_with_the_program_itself`, `a_start_command_is_one_line_and_one_command`, `folders_written_into_a_unit_are_one_plain_word`.
 - `folder_sites_only_under_var_www_or_drive`: `/var/www/example.com`, `/var/www/example.com/public/` and `/srv/drive/sites/blog` pass; refused: `/`, `/etc`, `/var/www` with and without slash, `..`, a double slash, `/srv/apps/app`, `/var/lib/vps-panel`, the ACME webroot `/var/www/vps-panel-acme` and below it, a space, and a relative path.

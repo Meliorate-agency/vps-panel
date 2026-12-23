@@ -14,7 +14,7 @@
 
 - **Free and open source.** AGPL-3.0, no per-account licence, no telemetry ([what does leave the server](docs/PRIVACY.md#what-leaves-the-server)).
 - **Light.** nginx, a Rust agent and a Next.js UI. No Apache/PHP stack to babysit; a 2 GB VPS is enough.
-- **Git or Docker image to running app in one form.** Each app gets its own systemd service, an nginx vhost and a Let's Encrypt cert, with "update available" badges and one-click updates that roll back if the new version does not come up.
+- **Git or Docker image to running app in one form.** Each app gets its own systemd service, an nginx vhost and a Let's Encrypt cert, with "update available" badges and one-click updates that roll back the build and the checkout if the new version does not come up, with an optional migration command before the restart.
 - **Your own mail server, done right.** Postfix, Dovecot and Rspamd with DKIM, SPF and DMARC published for you, Roundcube webmail, forwarders, catch-alls and delivery tracking.
 - **AI-ready.** A built-in MCP server exposes 50+ tools to Claude Desktop, Cursor or your own agent, with read-only or full-access tokens and an audit log of every call.
 - **Safe by design.** The UI never runs as root: a small Rust agent does privileged work over a Unix socket. The installer hardens the OS (ufw, fail2ban, AppArmor, unattended-upgrades, SSH, sysctl).

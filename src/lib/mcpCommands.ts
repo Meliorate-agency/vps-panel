@@ -1,4 +1,5 @@
 import "server-only";
+import { db } from "./db";
 import { getSetting, setSetting } from "./settings";
 
 const KEY = "mcp.commands";
@@ -49,6 +50,13 @@ export function listMcpCommands(): string[] {
 
 export function saveMcpCommands(commands: string[]): void {
   setSetting(KEY, JSON.stringify(commands));
+}
+
+export function appsRunningBeforeRestart(command: string): string[] {
+  const rows = db()
+    .prepare(`SELECT name FROM apps WHERE pre_restart_command = ? ORDER BY name`)
+    .all(command) as { name: string }[];
+  return rows.map((r) => r.name);
 }
 
 export function approvedCommand(command: string): string {
