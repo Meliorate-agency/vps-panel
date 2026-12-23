@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useTransition } from "react";
+import { createPortal } from "react-dom";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import { copyText } from "@/lib/clipboard";
 import styles from "@/components/page.module.css";
@@ -24,6 +25,18 @@ type ModalKind =
       privateError?: string;
     }
   | { kind: "confirmDelete" };
+
+type MenuPosition = { right: number; top?: number; bottom?: number };
+
+const MENU_ROOM_PX = 110;
+
+function menuPosition(button: HTMLElement): MenuPosition {
+  const rect = button.getBoundingClientRect();
+  const right = Math.max(8, document.documentElement.clientWidth - rect.right);
+  return window.innerHeight - rect.bottom < MENU_ROOM_PX
+    ? { right, bottom: window.innerHeight - rect.top + 4 }
+    : { right, top: rect.bottom + 4 };
+}
 
 export default function KeyActionsMenu({
   user,
@@ -54,7 +67,8 @@ export default function KeyActionsMenu({
     purgeKeypair?: string,
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
 }) {
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<MenuPosition | null>(null);
+  const menuOpen = menuPos !== null;
   const [modal, setModal] = useState<ModalKind>({ kind: "none" });
   const [deletePending, startDelete] = useTransition();
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -62,23 +76,29 @@ export default function KeyActionsMenu({
   const [copiedField, setCopiedField] = useState<"public" | "private" | null>(
     null,
   );
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!menuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
+      const target = e.target as Node;
+      if (buttonRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setMenuPos(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMenuOpen(false);
+      if (e.key === "Escape") setMenuPos(null);
     };
+    const onMove = () => setMenuPos(null);
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onMove, true);
+    window.addEventListener("resize", onMove);
     return () => {
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onMove, true);
+      window.removeEventListener("resize", onMove);
     };
   }, [menuOpen]);
 
@@ -88,7 +108,7 @@ export default function KeyActionsMenu({
   }, [fingerprint]);
 
   const onViewKeypair = async () => {
-    setMenuOpen(false);
+    setMenuPos(null);
     setCopiedField(null);
     setModal({ kind: "viewKeypair", loading: true });
     const [pubResp, privResp] = await Promise.all([
@@ -112,7 +132,7 @@ export default function KeyActionsMenu({
   };
 
   const onAskDelete = () => {
-    setMenuOpen(false);
+    setMenuPos(null);
     setDeleteError(null);
     setPurgeFiles(false);
     setModal({ kind: "confirmDelete" });
@@ -151,13 +171,14 @@ export default function KeyActionsMenu({
   };
 
   return (
-    <div ref={wrapRef} style={{ position: "relative", display: "inline-block" }}>
+    <div style={{ display: "inline-block" }}>
       <button
+        ref={buttonRef}
         type="button"
         aria-label="Key actions"
         aria-haspopup="menu"
         aria-expanded={menuOpen}
-        onClick={() => setMenuOpen((v) => !v)}
+        onClick={(e) => setMenuPos(menuOpen ? null : menuPosition(e.currentTarget))}
         style={{
           background: "transparent",
           border: 0,
@@ -173,38 +194,39 @@ export default function KeyActionsMenu({
       >
         ⋯
       </button>
-      {menuOpen && (
-        <div
-          role="menu"
-          style={{
-            position: "absolute",
-            right: 0,
-            top: "100%",
-            marginTop: 4,
-            background: "var(--bg-elev)",
-            border: "1px solid var(--border)",
-            borderRadius: 6,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.4)",
-            zIndex: 50,
-            minWidth: 160,
-            padding: 4,
-            display: "flex",
-            flexDirection: "column",
-          }}
-        >
-          <MenuItem onClick={onViewKeypair}>View keypair</MenuItem>
+      {menuPos &&
+        createPortal(
           <div
+            ref={menuRef}
+            role="menu"
             style={{
-              height: 1,
-              background: "var(--border)",
-              margin: "4px 0",
+              position: "fixed",
+              ...menuPos,
+              background: "var(--bg-elev)",
+              border: "1px solid var(--border)",
+              borderRadius: 6,
+              boxShadow: "0 8px 24px rgba(0,0,0,0.4)",
+              zIndex: 50,
+              minWidth: 160,
+              padding: 4,
+              display: "flex",
+              flexDirection: "column",
             }}
-          />
-          <MenuItem onClick={onAskDelete} danger>
-            Delete
-          </MenuItem>
-        </div>
-      )}
+          >
+            <MenuItem onClick={onViewKeypair}>View keypair</MenuItem>
+            <div
+              style={{
+                height: 1,
+                background: "var(--border)",
+                margin: "4px 0",
+              }}
+            />
+            <MenuItem onClick={onAskDelete} danger>
+              Delete
+            </MenuItem>
+          </div>,
+          document.body,
+        )}
 
       <ConfirmDialog
         open={modal.kind === "viewKeypair"}
