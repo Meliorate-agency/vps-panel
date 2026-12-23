@@ -991,6 +991,7 @@ Paste an existing SSH public key and append it to a chosen Linux user's `authori
 
 - `name` is controlled so keystrokes can be sanitized (`sanitize`): uppercase and spaces are stripped and invalid characters rejected before they even reach the server validator.
 - `user` defaults to root first: the common reason to mint a key here is a private app repository, and app repositories are mirrored as root. A keypair made for another account puts its Host alias in that account's `~/.ssh/config`, where the deploy never looks. Falls back to the first user.
+- After a keypair is generated, "Copy public key" under the key copies it (trimmed) and reads "Copied!" for `1500` ms. When `copyText` fails nothing changes; the key is on screen to copy by hand.
 
 ## `src/app/(panel)/ssh-keys/KeyActionsMenu.tsx`
 
@@ -1003,7 +1004,7 @@ Paste an existing SSH public key and append it to a chosen Linux user's `authori
 ### `KeyActionsMenu`
 
 - `purgeFiles`: the opt-in "also delete the keypair files". Without it, removing a generated key leaves `~/.ssh/<name>` and `~/.ssh/<name>.pub` on disk and the name stays taken for future "Generate keypair" calls.
-- The menu closes on an outside click or ESC.
+- The menu is portaled to `document.body` with `position: fixed`, because the key table scrolls sideways inside its card (`scrollX="content"`) and would clip it. `menuPosition` places it under the button, or above it when less than `MENU_ROOM_PX` (`110`) is left below. It closes on an outside click, ESC, a resize or any scroll (captured, so the table's own scroll counts), since a fixed menu would otherwise drift away from its row.
 - `currentFp`: the current fingerprint can change after a public-key edit, so it is kept in state and later fetches and saves use the latest value, not the prop-frozen one. `onSavePublic` updates it from the save's returned `fingerprint`, so the next fetch or save resolves against the new line.
 - `copyToClipboard`: when the copy fails nothing is marked copied; the operator can still select and copy by hand.
 - View keypair: a single modal (`modal.kind === "viewKeypair"`) showing public + private as editable textareas, each with its own Save button. It is locked-dismiss so an accidental backdrop click or ESC does not throw away an in-progress edit; only the Close button at the bottom dismisses.
@@ -1045,6 +1046,6 @@ Always gives the operator at least root if the agent's `/system/users` probe fai
 
 ### `UserKeysSection`
 
-- One user's `authorized_keys` block: a header (with home, sudo badge and the raw-file editor buttons) and a table of keys with per-row actions.
+- One user's `authorized_keys` block: a header (with home, sudo badge and the raw-file editor buttons) and a table of keys with per-row actions. The cells do not wrap and the table uses `scrollX="content"`, so on a phone the rows scroll sideways inside their card instead of running past the screen edge.
 - `bare` drops the outer `.section` card so the block can be nested inside the collapsed "Other accounts" `<details>` without a card-in-card look.
 - A row for a keypair in `~/.ssh` that is not in `authorized_keys` (a deploy key, say) shows its comment (or keypair name) with a "can't log in" badge: nothing here makes it a login key.
