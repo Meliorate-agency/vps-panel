@@ -178,11 +178,11 @@ export const agent = {
         method: "POST",
         path: `/apps/${encodeURIComponent(name)}/update`,
       }),
-    runCommand: (name: string, command: string) =>
+    runCommand: (name: string, command: string, shell: boolean) =>
       agentRequest<TaskAccepted>({
         method: "POST",
         path: `/apps/${encodeURIComponent(name)}/command`,
-        body: { command },
+        body: { command, shell },
       }),
     patchEnv: (name: string, env: { key: string; value: string }[]) =>
       agentRequest<{ ok: boolean; restarted: boolean }>({

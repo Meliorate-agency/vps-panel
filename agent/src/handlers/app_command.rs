@@ -20,6 +20,8 @@ pub const COMMAND_TASK_PREFIX: &str = "apps.command:";
 
 const COMMAND_LIMIT: Duration = Duration::from_secs(docker_apps::BUILD_TIMEOUT_SECS);
 const MAX_COMMAND_LEN: usize = 200;
+const MAX_SHELL_LEN: usize = 8000;
+const MAX_SHOWN_LEN: usize = 200;
 const BASE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const MIN_HIDDEN_LEN: usize = 8;
 const PACKAGE_MANAGERS: &[&str] = &["npm", "pnpm", "yarn", "bun"];
@@ -28,6 +30,63 @@ const INSTALL_VERBS: &[&str] = &["ci", "install", "i", "clean-install"];
 #[derive(Deserialize)]
 pub struct RunCommand {
     pub command: String,
+    #[serde(default)]
+    pub shell: bool,
+}
+
+struct Command {
+    argv: Vec<String>,
+    text: String,
+    shell: bool,
+    install: bool,
+    clean: bool,
+    build: bool,
+}
+
+impl Command {
+    fn listed(command: &str) -> AgentResult<Self> {
+        let argv = parse_command(command)?;
+        Ok(Command {
+            text: argv.join(" "),
+            shell: false,
+            install: is_install(&argv),
+            clean: starts_clean(&argv),
+            build: replaces_build(&argv),
+            argv,
+        })
+    }
+
+    fn shell(command: &str) -> AgentResult<Self> {
+        let text = command.trim();
+        if text.is_empty() {
+            return Err(AgentError::Invalid("command must not be empty".into()));
+        }
+        if text.len() > MAX_SHELL_LEN {
+            return Err(AgentError::Invalid(format!("command is too long (at most {MAX_SHELL_LEN} bytes)")));
+        }
+        if text.contains('\0') {
+            return Err(AgentError::Invalid("command must not contain null bytes".into()));
+        }
+        let simple = parse_command(text).ok();
+        Ok(Command {
+            argv: vec!["/bin/bash".into(), "-c".into(), text.to_string()],
+            text: text.to_string(),
+            shell: true,
+            install: simple.as_deref().is_some_and(is_install),
+            clean: simple.as_deref().is_some_and(starts_clean),
+            build: script_replaces_build(text),
+        })
+    }
+
+    fn shown(&self) -> String {
+        let first = self.text.lines().next().unwrap_or_default();
+        let short: String = first.chars().take(MAX_SHOWN_LEN).collect();
+        if short.len() < self.text.len() {
+            format!("{short}...")
+        } else {
+            short
+        }
+    }
 }
 
 struct RunAs {
@@ -43,7 +102,7 @@ pub async fn run(
     Json(req): Json<RunCommand>,
 ) -> AgentResult<Json<TaskAccepted>> {
     validate_name(&name)?;
-    let argv = parse_command(&req.command)?;
+    let command = if req.shell { Command::shell(&req.command)? } else { Command::listed(&req.command)? };
     let (_, _, source_dir) = lookup_app(&state, &name).await.ok_or(AgentError::NotFound)?;
     if docker_apps::is_docker_app(&name) {
         return Err(AgentError::Invalid(format!(
@@ -62,7 +121,7 @@ pub async fn run(
         task.start();
         protect_apps_root().await;
         normalize_checkout_owner(&cfg, &source_dir).await;
-        match run_in_app(&name, &source_dir, &argv, &run_as, &task).await {
+        match run_in_app(&name, &source_dir, &command, &run_as, &task).await {
             Ok(()) => {
                 task.log("done");
                 task.finish(true);
@@ -77,7 +136,7 @@ pub async fn run(
 }
 
 pub(crate) struct BeforeRestart {
-    argv: Vec<String>,
+    command: Command,
     run_as: RunAs,
 }
 
@@ -89,14 +148,14 @@ impl BeforeRestart {
             ))
         };
         Ok(BeforeRestart {
-            argv: parse_command(command).map_err(refused)?,
+            command: Command::listed(command).map_err(refused)?,
             run_as: apps_user(cfg.apps_uid, cfg.apps_gid).map_err(refused)?,
         })
     }
 
     pub(crate) async fn run(&self, name: &str, source_dir: &str, task: &TaskHandle) -> AgentResult<()> {
         task.log("the build is ready; next is the command set to run before the restart");
-        execute(name, source_dir, &self.argv, &self.run_as, task).await
+        execute(name, source_dir, &self.command, &self.run_as, task).await
     }
 }
 
@@ -147,6 +206,16 @@ fn replaces_build(argv: &[String]) -> bool {
     is_install(argv) || argv.iter().skip(1).any(|a| a.contains("build"))
 }
 
+fn script_replaces_build(script: &str) -> bool {
+    script
+        .split(|c: char| ";&|()\n".contains(c))
+        .map(|part| part.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .any(|words| match words.iter().position(|w| PACKAGE_MANAGERS.contains(&w.as_str())) {
+            Some(at) => replaces_build(&words[at..]),
+            None => replaces_build(&words),
+        })
+}
+
 #[cfg(unix)]
 fn apps_user(uid: u32, gid: u32) -> AgentResult<RunAs> {
     if uid == 0 || gid == 0 {
@@ -189,18 +258,18 @@ fn hide(line: &str, hidden: &[(String, String)]) -> String {
 async fn run_in_app(
     name: &str,
     source_dir: &str,
-    argv: &[String],
+    command: &Command,
     run_as: &RunAs,
     task: &TaskHandle,
 ) -> AgentResult<()> {
-    if !replaces_build(argv) {
-        return execute(name, source_dir, argv, run_as, task).await;
+    if !command.build {
+        return execute(name, source_dir, command, run_as, task).await;
     }
     let snapshot = ArtifactSnapshot::take(name, source_dir, task).await;
-    if !starts_clean(argv) {
+    if !command.clean {
         snapshot.separate_modules(task).await;
     }
-    let done = execute(name, source_dir, argv, run_as, task).await;
+    let done = execute(name, source_dir, command, run_as, task).await;
     if done.is_ok() {
         snapshot.discard().await;
         task.log("the app was not restarted: a running app picks this up at its next restart");
@@ -213,7 +282,7 @@ async fn run_in_app(
 async fn execute(
     name: &str,
     source_dir: &str,
-    argv: &[String],
+    command: &Command,
     run_as: &RunAs,
     task: &TaskHandle,
 ) -> AgentResult<()> {
@@ -224,19 +293,21 @@ async fn execute(
         ("LANG".to_string(), "C.UTF-8".to_string()),
         ("TERM".to_string(), "dumb".to_string()),
         ("NO_COLOR".to_string(), "1".to_string()),
-        ("npm_config_yes".to_string(), "false".to_string()),
     ];
-    if !is_install(argv) {
+    if !command.shell {
+        envs.push(("npm_config_yes".to_string(), "false".to_string()));
+    }
+    if !command.install {
         envs.extend(app_env);
     }
     envs.push(("HOME".to_string(), run_as.home.clone()));
     envs.push(("USER".to_string(), run_as.name.clone()));
     envs.push(("LOGNAME".to_string(), run_as.name.clone()));
 
-    let shown = argv.join(" ");
-    task.log(format!("running {shown} in {source_dir} as {}", run_as.name));
+    let shown = hide(&command.shown(), &hidden);
+    task.log(format!("running {} in {source_dir} as {}", hide(&command.text, &hidden), run_as.name));
     let ended = exec::run_streaming_as_user(
-        argv,
+        &command.argv,
         &envs,
         std::path::Path::new(source_dir),
         (run_as.uid, run_as.gid),
@@ -300,6 +371,31 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_command_is_passed_on_whole() {
+        let c = Command::shell(" cd sub && FOO=1 npm test | tee 'a b' ").unwrap();
+        assert_eq!(c.argv, ["/bin/bash", "-c", "cd sub && FOO=1 npm test | tee 'a b'"]);
+        assert!(!c.install && !c.build);
+        assert!(Command::shell("  ").is_err());
+        assert!(Command::shell("a\0b").is_err());
+        assert!(Command::shell(&"a".repeat(MAX_SHELL_LEN + 1)).is_err());
+        assert_eq!(Command::shell("echo one\necho two").unwrap().shown(), "echo one...");
+        assert_eq!(Command::shell("echo one").unwrap().shown(), "echo one");
+    }
+
+    #[test]
+    fn shell_installs_and_builds_are_recognised() {
+        let c = Command::shell("npm ci").unwrap();
+        assert!(c.install && c.clean && c.build);
+        for s in ["npm ci && npm run build", "cd web; NODE_ENV=x pnpm install", "(yarn)", "npx next build"] {
+            let c = Command::shell(s).unwrap();
+            assert!(c.build && !c.install && !c.clean, "{s}");
+        }
+        for s in ["ls -la", "npm run db:migrate && node x.js", "psql -c 'select 1'"] {
+            assert!(!Command::shell(s).unwrap().build, "{s}");
+        }
+    }
+
+    #[test]
     fn env_values_are_hidden_in_the_log() {
         let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
         let hidden = hidden_values(&[
@@ -344,7 +440,7 @@ mod tests {
         std::os::unix::fs::chown(app.path(), Some(user.uid.as_raw()), Some(user.gid.as_raw())).unwrap();
         let dir = app.path().to_str().unwrap();
         let step = |command: &str| BeforeRestart {
-            argv: argv(command),
+            command: Command::listed(command).unwrap(),
             run_as: apps_user(user.uid.as_raw(), user.gid.as_raw()).unwrap(),
         };
         step("touch migrated").run("no-such-app-here", dir, &task).await.unwrap();

@@ -491,7 +491,7 @@ Live checks, slow because of DNS lookups: `mailIpCheckAction` checks both protoc
 
 ## `src/server-actions/mcpCommands.ts`
 
-The approved command list on the MCP page (Commands tab). All admin-only; each change writes an `mcp.commands.update` audit row saying what was added, changed or removed, and revalidates `/ai-agent`. `add`, `edit` and `remove` work on the current list by the command's text, so two open tabs do not overwrite each other. At most 50 commands, no duplicates. A command that an app runs before its restart cannot be changed, removed or dropped by a reset until that app uses another one (`inUse`).
+The approved command list on the MCP page (Commands tab). All admin-only; each change writes an `mcp.commands.update` audit row saying what was added, changed or removed, and revalidates `/ai-agent`. `add`, `edit` and `remove` work on the current list by the command's text, so two open tabs do not overwrite each other. At most 50 commands, no duplicates. A command that an app runs before its restart cannot be changed, removed or dropped by a reset until that app uses another one (`inUse`). `setCommandsLimitedAction` switches between Limited and No limit (audit `mcp.commands.limit`) and leaves the list as it is.
 
 ## `src/server-actions/mcpToken.ts`
 

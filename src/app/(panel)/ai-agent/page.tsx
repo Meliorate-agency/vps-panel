@@ -7,12 +7,13 @@ import {
   updateMcpKeyAction,
   deleteMcpKeyAction,
 } from "@/server-actions/mcpToken";
-import { DEFAULT_COMMANDS, listMcpCommands, MAX_COMMAND_LENGTH } from "@/lib/mcpCommands";
+import { commandsLimited, DEFAULT_COMMANDS, listMcpCommands, MAX_COMMAND_LENGTH } from "@/lib/mcpCommands";
 import {
   addMcpCommandAction,
   editMcpCommandAction,
   removeMcpCommandAction,
   resetMcpCommandsAction,
+  setCommandsLimitedAction,
 } from "@/server-actions/mcpCommands";
 import { listToolsByPage } from "@/lib/mcp/registry";
 import type { Tool } from "@/lib/mcp/types";
@@ -121,17 +122,18 @@ export default async function AiAgentPage() {
             anchors: ["mcp-commands"],
             content: (
               <div className={styles.section} id="mcp-commands">
-                <h2 className={styles.sectionTitle}>Approved commands</h2>
+                <h2 className={styles.sectionTitle}>Commands</h2>
                 <p className={styles.muted}>
-                  AI agents with a full-access key can run these in a Node.js app&apos;s folder, exactly
-                  as written, and nothing else. Commands run as the apps user, never as root, and get
-                  the app&apos;s own variables. To stop one key from running any, turn
+                  What AI agents with a full-access key may run in a Node.js app&apos;s folder. Commands
+                  run as the apps user, never as root, and get the app&apos;s own variables. To stop one key from running any, turn
                   off <span className={styles.code}>apps.run_command</span> for it under Keys.
                 </p>
                 <McpCommandsForm
+                  limited={commandsLimited()}
                   commands={commands}
                   isDefault={commands.join("\n") === DEFAULT_COMMANDS.join("\n")}
                   maxLength={MAX_COMMAND_LENGTH}
+                  limitAction={setCommandsLimitedAction}
                   addAction={addMcpCommandAction}
                   editAction={editMcpCommandAction}
                   removeAction={removeMcpCommandAction}
@@ -151,7 +153,7 @@ export default async function AiAgentPage() {
                   {groups.length} page{groups.length === 1 ? "" : "s"}. Each MCP key can have any of
                   them turned off under Keys. A read-only key sees at most the {readOnlyTools} tools
                   that list and check status. A full-access key can also get the rest: deploy,
-                  rebuild, start, stop and restart apps, run the approved commands, edit app env files, open and close firewall
+                  rebuild, start, stop and restart apps, run commands (see Commands), edit app env files, open and close firewall
                   ports, change DNS records and mailbox passwords. No tool deletes anything or
                   touches SSH keys. Treat a full-access key like a root password.
                 </div>

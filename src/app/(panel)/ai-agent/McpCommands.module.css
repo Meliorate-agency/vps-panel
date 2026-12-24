@@ -62,3 +62,31 @@
   font-size: 12px;
   color: var(--text-dim);
 }
+
+.mode {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin: 14px 0 12px;
+}
+
+.mode button {
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 13px;
+}
+
+.modeText {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.open {
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius);
+  background: var(--danger-bg);
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}

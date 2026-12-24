@@ -11,6 +11,7 @@ import {
   MAX_COMMANDS,
   normalizeCommand,
   saveMcpCommands,
+  setCommandsLimited,
 } from "@/lib/mcpCommands";
 
 type Result = { ok: true } | { ok: false; error: string };
@@ -30,6 +31,15 @@ function inUse(commands: string[]): string | null {
     }
   }
   return null;
+}
+
+export async function setCommandsLimitedAction(limited: boolean): Promise<Result> {
+  const s = await requireAdmin();
+  if (typeof limited !== "boolean") return { ok: false, error: "choose Limited or No limit" };
+  setCommandsLimited(limited);
+  writeAudit({ actorId: s.userId, action: "mcp.commands.limit", result: "ok", message: limited ? "limited" : "no limit" });
+  revalidatePath("/ai-agent");
+  return { ok: true };
 }
 
 export async function addMcpCommandAction(command: string): Promise<Result> {

@@ -3,7 +3,7 @@ import { agent, AgentError, type CreateApp, type DockerSpec } from "@/lib/agent"
 import { applyAppRouting } from "@/lib/appRouting";
 import { recordAppDeploy, recordedApp, slotConflict } from "@/lib/appRows";
 import { writeAudit } from "@/lib/audit";
-import { approvedCommand, listMcpCommands } from "@/lib/mcpCommands";
+import { allowedCommand, commandsLimited, listMcpCommands } from "@/lib/mcpCommands";
 import { checkAgentEnvKey, checkAgentEnvValue, checkReplaceEnvKey } from "@/lib/agentEnv";
 import {
   optionalBoolean,
@@ -360,20 +360,23 @@ export const TOOLS: Tool[] = [
     page: "Apps",
     name: "apps.list_commands",
     description:
-      "List the approved commands apps.run_command may run, e.g. 'npm run db:migrate'. The same list applies to every Node app; an admin edits it on the panel's MCP page (Commands tab). Returns { commands }.",
+      "What apps.run_command may run, the same for every Node app; an admin sets it on the panel's MCP page (Commands tab). Returns { limited, commands }: with limited true (the default) only the entries of commands may run, e.g. 'npm run db:migrate'; with limited false any command may run and commands is empty.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    call: async () => ({ commands: listMcpCommands() }),
+    call: async () => {
+      const limited = commandsLimited();
+      return { limited, commands: limited ? listMcpCommands() : [] };
+    },
   },
   {
     page: "Apps",
     name: "apps.run_command",
     description:
-      "Run ONE approved command in a Node app's source folder, e.g. 'npm run db:migrate' after a deploy. The command must match an entry of apps.list_commands exactly: no extra arguments, no shell syntax (&&, |, $VAR), one command per call. It runs as the unprivileged apps user with the app's own environment variables (installs run without them, as in a deploy), has no input to answer prompts, and is stopped after 30 minutes. Returns { task_id }: follow it with tasks.get, whose status ends as 'succeeded' or 'failed' and whose log holds the output, with the app's env values replaced by their names. Only one deploy, update or command runs per app at a time (409 otherwise). An install or build that fails puts the previous node_modules and build back. The app is NOT restarted: call apps.restart to run a new build. To pull new code, install, build and restart in one go use apps.update. Docker apps are refused.",
+      "Run a command in a Node app's source folder, e.g. 'npm run db:migrate' after a deploy. Check apps.list_commands first. While it says limited: true, the command must match one of its entries exactly: no extra arguments, no shell syntax (&&, |, $VAR), one command per call. While it says limited: false, any bash command or script is accepted, at most 8000 bytes; run an install on its own, since chained with other commands it gets the app's NODE_ENV and may skip devDependencies. The command runs as the unprivileged apps user with the app's own environment variables (installs run without them, as in a deploy), has no input to answer prompts, and is stopped after 30 minutes. Returns { task_id }: follow it with tasks.get, whose status ends as 'succeeded' or 'failed' and whose log holds the output, with the app's env values replaced by their names. Only one deploy, update or command runs per app at a time (409 otherwise). An install or build that fails puts the previous node_modules and build back. The app is NOT restarted: call apps.restart to run a new build. To pull new code, install, build and restart in one go use apps.update. Docker apps are refused.",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string", description: "App name." },
-        command: { type: "string", description: "One command exactly as listed by apps.list_commands." },
+        command: { type: "string", description: "While limited, one entry of apps.list_commands exactly as listed; otherwise any bash command." },
       },
       required: ["name", "command"],
       additionalProperties: false,
@@ -384,9 +387,9 @@ export const TOOLS: Tool[] = [
       const audit = (result: "ok" | "error", message: string) =>
         writeAudit({ actorId: null, action: "apps.run_command", target: name, result, message });
       try {
-        const command = approvedCommand(requested);
-        const accepted = await agent.apps.runCommand(name, command);
-        audit("ok", `${command}; task=${accepted.task_id}`);
+        const { command, shell } = allowedCommand(requested);
+        const accepted = await agent.apps.runCommand(name, command, shell);
+        audit("ok", `${shell ? "no limit; " : ""}task=${accepted.task_id}; ${command.slice(0, 2000)}`);
         return accepted;
       } catch (e) {
         audit("error", `${JSON.stringify(requested.slice(0, 200))}: ${e instanceof Error ? e.message : String(e)}`);
