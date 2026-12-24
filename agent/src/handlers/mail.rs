@@ -1,6 +1,7 @@
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
+use crate::handlers::dns;
 use crate::ipc::OkResponse;
 use crate::nginx_template::ACME_WEBROOT;
 use crate::state::AppState;
@@ -18,6 +19,7 @@ const MAIL_DB: &str = "mail";
 const PDNS_DB: &str = "pdns";
 const DKIM_DIR: &str = "/var/lib/rspamd/dkim";
 const DKIM_SELECTOR: &str = "default";
+const MIN_PASSWORD: usize = 10;
 
 #[cfg(unix)]
 fn symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
@@ -233,8 +235,11 @@ pub async fn create_domain(
     let mut notes: Vec<String> = Vec::new();
     if let Some(pubkey) = dkim_pubkey {
         match publish_mail_records(&state, &name, &pubkey).await {
-            Ok(true) => records_published = true,
-            Ok(false) => {
+            Ok(Some(kept)) => {
+                records_published = true;
+                notes.extend(kept.into_iter().map(|note| format!("{note}.")));
+            }
+            Ok(None) => {
                 notes.push(format!(
                     "DKIM key generated. Add zone '{name}' on the Domains page to auto-publish records."
                 ));
@@ -353,7 +358,7 @@ pub(crate) async fn ensure_mail_http_vhost(tenant: &str) -> AgentResult<()> {
     Ok(())
 }
 
-fn is_mail_helper_vhost(content: Option<&[u8]>) -> bool {
+pub(crate) fn is_mail_helper_vhost(content: Option<&[u8]>) -> bool {
     content.is_some_and(|c| c.starts_with(b"# vps-acme-helper:"))
 }
 
@@ -379,37 +384,60 @@ server {{
     )
 }
 
+async fn is_key(path: &std::path::Path) -> AgentResult<bool> {
+    let args = ["pkey", "-in", &path.to_string_lossy(), "-noout", "-passin", "pass:"];
+    match exec::run("openssl", args).await {
+        Ok(_) => Ok(true),
+        Err(AgentError::Subprocess { code: 1, .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+async fn make_key(path: &std::path::Path) -> AgentResult<()> {
+    let tmp = path.with_extension("key.new");
+    fs_atomic::remove_if_exists(&tmp).await?;
+    let made = async {
+        exec::run("openssl", ["genrsa", "-out", &tmp.to_string_lossy(), "2048"]).await?;
+        if !is_key(&tmp).await? {
+            return Err(AgentError::Other(anyhow::anyhow!(
+                "the DKIM key could not be written; is the disk full?"
+            )));
+        }
+        own_by_rspamd(&tmp).await?;
+        tokio::fs::rename(&tmp, path).await.map_err(AgentError::Io)
+    }
+    .await;
+    if made.is_err() {
+        let _ = fs_atomic::remove_if_exists(&tmp).await;
+    }
+    made
+}
+
+async fn own_by_rspamd(path: &std::path::Path) -> AgentResult<()> {
+    fs_atomic::chmod(path, 0o640).await?;
+    if let (Some(uid), Some(gid)) = (lookup_uid("_rspamd"), lookup_gid("_rspamd")) {
+        let _ = fs_atomic::chown_blocking(path, uid, gid);
+    }
+    Ok(())
+}
+
+async fn key_file(path: &std::path::Path) -> AgentResult<()> {
+    if path.exists() {
+        if is_key(path).await? {
+            return own_by_rspamd(path).await;
+        }
+        tracing::warn!(path = %path.display(), "the DKIM key file holds no key, making a new one");
+        tokio::fs::rename(path, path.with_extension("key.broken"))
+            .await
+            .map_err(AgentError::Io)?;
+    }
+    make_key(path).await
+}
+
 pub(crate) async fn ensure_dkim_key(domain: &str) -> AgentResult<String> {
     fs_atomic::ensure_dir(std::path::Path::new(DKIM_DIR), 0o750).await?;
-    let priv_path = PathBuf::from(format!("{DKIM_DIR}/{domain}.{DKIM_SELECTOR}.key"));
-    if !priv_path.exists() {
-        exec::run(
-            "openssl",
-            ["genrsa", "-out", priv_path.to_str().unwrap(), "2048"],
-        )
-        .await?;
-        fs_atomic::chmod(&priv_path, 0o640).await?;
-        if let Some(uid) = lookup_uid("_rspamd") {
-            if let Some(gid) = lookup_gid("_rspamd") {
-                let _ = fs_atomic::chown_blocking(&priv_path, uid, gid);
-            }
-        }
-    }
-    let out = exec::run(
-        "openssl",
-        ["rsa", "-in", priv_path.to_str().unwrap(), "-pubout"],
-    )
-    .await?;
-    let b64 = out
-        .stdout
-        .lines()
-        .filter(|l| !l.starts_with("-----"))
-        .collect::<Vec<_>>()
-        .join("");
-    if b64.is_empty() {
-        return Err(AgentError::Other(anyhow::anyhow!("empty pubkey")));
-    }
-    Ok(b64)
+    key_file(&PathBuf::from(format!("{DKIM_DIR}/{domain}.{DKIM_SELECTOR}.key"))).await?;
+    dns::read_dkim_pubkey(domain).await
 }
 
 fn postmaster_target(state: &AppState) -> Option<String> {
@@ -663,137 +691,69 @@ async fn publish_mail_records(
     state: &AppState,
     domain: &str,
     dkim_pubkey: &str,
-) -> AgentResult<bool> {
+) -> AgentResult<Option<Vec<String>>> {
     let mut pconn = state.mariadb.pool().get_conn().await?;
     pconn.query_drop(format!("USE `{PDNS_DB}`")).await?;
     let domain_id: Option<u32> = pconn
         .exec_first("SELECT id FROM domains WHERE name = ?", (domain,))
         .await?;
     let Some(domain_id) = domain_id else {
-        return Ok(false);
+        return Ok(None);
     };
 
-    let own = crate::handlers::dns::own_addrs(state).await;
-    let server_ip = own.v4.clone();
-    let (ipv6_on, stored) =
-        crate::handlers::dns::zone_ipv6_on(&mut pconn, domain_id, domain, &own.own_v6).await?;
-    let removes = crate::handlers::dns::removes_ipv6(stored);
-    let current_spf: Option<String> = pconn
-        .exec_first(
-            "SELECT content FROM records WHERE domain_id = ? AND name = ? AND type = 'TXT' \
-             AND TRIM(LEADING '\"' FROM content) LIKE 'v=spf1%' ORDER BY id LIMIT 1",
-            (domain_id, domain),
-        )
-        .await?;
-    let server_ip_v6 = if ipv6_on {
-        own.v6.clone()
-    } else if removes {
-        None
+    let own = dns::own_addrs(state).await;
+    let (ipv6_on, stored) = dns::zone_ipv6_on(&mut pconn, domain_id, domain, &own.own_v6).await?;
+    let mut report = dns::ReconcileResp::default();
+    dns::publish_mail_set(
+        &mut pconn,
+        domain_id,
+        domain,
+        Some(dkim_pubkey),
+        &own,
+        dns::SpfIpv6::of(ipv6_on, stored),
+        &mut report,
+    )
+    .await?;
+    let mut notes = report.non_standard_extras;
+
+    let host = format!("mail.{domain}");
+    if dns::cname_at(&mut pconn, domain_id, &host).await? {
+        notes.push(format!("{host} is a CNAME, so no address was written for it"));
     } else {
-        current_spf
-            .as_deref()
-            .and_then(|spf| crate::handlers::dns::spf_own_ip6(spf, &own.own_v6))
-    };
-
-    let dkim_value = format!("\"v=DKIM1; k=rsa; p={dkim_pubkey}\"");
-    let spf = crate::handlers::dns::format_spf(server_ip.as_deref(), server_ip_v6.as_deref());
-    let dmarc = format!(
-        "\"v=DMARC1; p=none; rua=mailto:postmaster@{domain}\""
-    );
-
-    upsert_txt_prefixed(&mut pconn, domain_id, &format!("{DKIM_SELECTOR}._domainkey.{domain}"), "v=DKIM1", &dkim_value).await?;
-    let keep_spf = ipv6_on && own.v6.is_none() && current_spf.is_some();
-    if !keep_spf {
-        upsert_txt_prefixed(&mut pconn, domain_id, domain, "v=spf1", &spf).await?;
-    }
-    upsert_txt_prefixed(&mut pconn, domain_id, &format!("_dmarc.{domain}"), "v=DMARC1", &dmarc).await?;
-    upsert_record(&mut pconn, domain_id, domain, "MX", &format!("mail.{domain}"), 10).await?;
-
-    if let Some(ip) = &server_ip {
-        upsert_record(&mut pconn, domain_id, &format!("mail.{domain}"), "A", ip, 0).await?;
-    }
-    if (ipv6_on || removes)
-        && !crate::handlers::dns::cname_at(&mut pconn, domain_id, &format!("mail.{domain}")).await?
-    {
-        crate::handlers::dns::mail_host_ipv6(&mut pconn, domain_id, domain, ipv6_on, &own).await?;
+        if let Some(ip) = &own.v4 {
+            notes.extend(ensure_mail_host_a(&mut pconn, domain_id, &host, ip).await?);
+        }
+        if ipv6_on || dns::removes_ipv6(stored) {
+            dns::mail_host_ipv6(&mut pconn, domain_id, domain, ipv6_on, &own).await?;
+        }
     }
 
-    Ok(true)
+    Ok(Some(notes))
 }
 
-async fn upsert_txt_prefixed(
+async fn ensure_mail_host_a(
     conn: &mut mysql_async::Conn,
     domain_id: u32,
-    name: &str,
-    prefix: &str,
-    content: &str,
-) -> AgentResult<()> {
-    if crate::handlers::dns::cname_at(conn, domain_id, name).await? {
-        tracing::warn!(name, "mail records: {name} is a CNAME, TXT not written");
-        return Ok(());
-    }
-    let rows: Vec<(u32, String)> = conn
+    host: &str,
+    ip: &str,
+) -> AgentResult<Option<String>> {
+    let active: Vec<String> = conn
         .exec(
-            "SELECT id, content FROM records WHERE domain_id = ? AND name = ? AND type = 'TXT'",
-            (domain_id, name),
+            "SELECT content FROM records WHERE domain_id = ? AND name = ? AND type = 'A' \
+             AND content IS NOT NULL AND COALESCE(disabled, 0) = 0",
+            (domain_id, host),
         )
         .await?;
-    let matched = rows
-        .iter()
-        .find(|(_, c)| c.trim_start_matches('"').starts_with(prefix));
-    match matched {
-        Some((id, _)) => {
-            conn.exec_drop(
-                "UPDATE records SET content = ?, ttl = 3600, disabled = 0 WHERE id = ?",
-                (content, *id),
-            )
-            .await?;
-        }
-        None => {
-            conn.exec_drop(
-                "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled)
-                 VALUES (?, ?, 'TXT', ?, 3600, 0, 0)",
-                (domain_id, name, content),
-            )
-            .await?;
-        }
+    if active.is_empty() {
+        dns::insert_record(conn, domain_id, host, "A", ip, 0).await?;
+    } else if !active.iter().any(|a| a.trim() == ip) {
+        return Ok(Some(format!(
+            "The A record of {host} was left as it is: it points at {}, not at this server. \
+             To receive mail here, change it to {ip}",
+            active.join(", ")
+        )));
     }
-    Ok(())
-}
-
-async fn upsert_record(
-    conn: &mut mysql_async::Conn,
-    domain_id: u32,
-    name: &str,
-    rtype: &str,
-    content: &str,
-    prio: u32,
-) -> AgentResult<()> {
-    if crate::handlers::dns::cname_at(conn, domain_id, name).await? {
-        tracing::warn!(name, rtype, "mail records: {name} is a CNAME, {rtype} not written");
-        return Ok(());
-    }
-    let existing: Option<u32> = conn
-        .exec_first(
-            "SELECT id FROM records WHERE domain_id = ? AND name = ? AND type = ?",
-            (domain_id, name, rtype),
-        )
-        .await?;
-    if let Some(id) = existing {
-        conn.exec_drop(
-            "UPDATE records SET content = ?, prio = ?, ttl = 3600, disabled = 0 WHERE id = ?",
-            (content, prio, id),
-        )
-        .await?;
-    } else {
-        conn.exec_drop(
-            "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled)
-             VALUES (?, ?, ?, ?, 3600, ?, 0)",
-            (domain_id, name, rtype, content, prio),
-        )
-        .await?;
-    }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -821,7 +781,7 @@ pub async fn list_mailboxes(State(state): State<AppState>) -> AgentResult<Json<M
         .map(|(id, email, quota_mb)| MailboxRow { id, email, quota_mb })
         .collect();
     Ok(Json(MailboxListResp {
-        server: state.config.panel_host.clone(),
+        server: crate::server_ip::panel_host_now(&state.config.panel_host).await,
         mailboxes,
     }))
 }
@@ -894,7 +854,31 @@ pub async fn update_mailbox(
     Path(email): Path<String>,
     Json(req): Json<UpdateMailbox>,
 ) -> AgentResult<Json<OkResponse>> {
+    let (email, local, domain) = mailbox_parts(&email)?;
+    if req.password.is_none() && req.quota_mb.is_none() {
+        return Err(AgentError::Invalid("nothing to change: give a password or a quota_mb".into()));
+    }
+    if req.password.as_ref().is_some_and(|p| p.chars().count() < MIN_PASSWORD) {
+        return Err(AgentError::Invalid(format!(
+            "password must be at least {MIN_PASSWORD} characters"
+        )));
+    }
     let mut conn = mail_conn(&state).await?;
+    let known: Option<u32> = conn
+        .exec_first("SELECT id FROM virtual_users WHERE email = ?", (&email,))
+        .await?;
+    if known.is_none() {
+        return Err(AgentError::NotFound);
+    }
+    if let Some(quota_mb) = req.quota_mb {
+        let used_mb = maildir_usage(&domain, &local).await?.usage_mb;
+        if u64::from(quota_mb) <= used_mb {
+            return Err(AgentError::Invalid(format!(
+                "quota must be at least {} MB (current usage is {used_mb} MB)",
+                used_mb + 1
+            )));
+        }
+    }
     if let Some(password) = req.password {
         let hashed = doveadm_hash(&password).await?;
         conn.exec_drop(
@@ -917,12 +901,16 @@ pub async fn mailbox_usage(
     Path(email): Path<String>,
 ) -> AgentResult<Json<MailboxUsageResp>> {
     let (_email, local, domain) = mailbox_parts(&email)?;
+    maildir_usage(&domain, &local).await.map(Json)
+}
+
+async fn maildir_usage(domain: &str, local: &str) -> AgentResult<MailboxUsageResp> {
     let path = format!("/var/vmail/{domain}/{local}");
     if !std::path::Path::new(&path).exists() {
-        return Ok(Json(MailboxUsageResp {
+        return Ok(MailboxUsageResp {
             usage_bytes: 0,
             usage_mb: 0,
-        }));
+        });
     }
     let output = exec::run("du", ["-sb", path.as_str()]).await?;
     let usage_bytes: u64 = output
@@ -932,10 +920,10 @@ pub async fn mailbox_usage(
         .and_then(|t| t.parse().ok())
         .unwrap_or(0);
     let usage_mb = (usage_bytes + 1_048_575) / 1_048_576;
-    Ok(Json(MailboxUsageResp {
+    Ok(MailboxUsageResp {
         usage_bytes,
         usage_mb,
-    }))
+    })
 }
 
 #[derive(Serialize)]
@@ -1060,12 +1048,32 @@ fn random_password() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        address_domain, is_mail_helper_vhost, mail_helper_vhost_body, mail_not_trashed,
+        address_domain, is_key, is_mail_helper_vhost, key_file, mail_helper_vhost_body, mail_not_trashed,
         mailbox_parts, mx_elsewhere, only_forwards_to, target_problem,
     };
     use crate::error::AgentError;
 
     const MAILHOST: Option<&str> = Some("vps-1.provider.example.co");
+
+    #[tokio::test]
+    async fn a_dkim_key_file_without_a_key_is_made_again_and_a_good_one_is_kept() {
+        let dir = std::env::temp_dir().join(format!("vps-panel-dkim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("example.com.default.key");
+        std::fs::write(&path, "").unwrap();
+        assert!(!is_key(&path).await.unwrap());
+        key_file(&path).await.unwrap();
+        assert!(is_key(&path).await.unwrap());
+        let made = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        key_file(&path).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), made);
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o640);
+        assert!(!dir.join("example.com.default.key.new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn postmaster_is_forwarded_only_to_an_address_that_receives_mail() {

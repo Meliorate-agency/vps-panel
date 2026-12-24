@@ -924,7 +924,9 @@ fn mail_ipv4(postfix: Option<&Postfix>, facts: &Ipv4Facts) -> Option<String> {
             }
         }
     }
-    facts.address()
+    facts
+        .address()
+        .or_else(|| facts.interfaces.first().map(|(_, a)| a.clone()))
 }
 
 pub(crate) fn is_private_v4(ip: &str) -> bool {
@@ -1067,7 +1069,7 @@ fn addrs_from(
         ipv4,
         ipv6,
         facts,
-        has_ipv4: !facts4.interfaces.is_empty(),
+        has_ipv4: facts4.connected(),
         facts4,
         ipv6_missing,
         source4,
@@ -1088,6 +1090,9 @@ async fn gather_addrs(state: &AppState, postfix: Option<&Postfix>) -> MailAddrs 
         _ => None,
     };
     let mut addrs = addrs_from(postfix, facts, facts4, leaves_by.as_deref());
+    if !addrs.has_ipv4 && !addrs.facts4.interfaces.is_empty() {
+        addrs.has_ipv4 = !server_ip::has_no_ipv4_route().await;
+    }
     match crate::handlers::dns::zones_stored_off(state).await {
         Ok(off) => addrs.ipv6_off = off.into_iter().collect(),
         Err(e) => tracing::warn!(error = %e, "could not read which zones have IPv6 off"),
@@ -1626,17 +1631,37 @@ pub(crate) async fn domain_added(state: &AppState, name: &str) -> Option<String>
     })
 }
 
-pub async fn ensure_at_startup(state: AppState) {
-    if read_postfix().await.is_err() {
-        return;
+const IPV6_WAIT_TRIES: u32 = 6;
+const IPV6_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn used_ipv6(postfix: &Postfix) -> Option<String> {
+    match postfix.sending() {
+        Sending::Pinned(addr) => Some(addr),
+        _ => postfix.forced_only().map(str::to_string),
     }
-    let mut prefs: Option<Vec<DomainPref>> = None;
+}
+
+async fn settled_ipv6s(postfix: &Postfix) -> Option<Vec<String>> {
+    let used = used_ipv6(postfix);
+    let mut found = server_ip::read_ipv6s_on_interfaces().await;
+    for _ in 0..IPV6_WAIT_TRIES {
+        let here = |addrs: &Vec<String>| used.as_ref().is_none_or(|addr| addrs.contains(addr));
+        if found.as_ref().is_some_and(here) {
+            break;
+        }
+        tokio::time::sleep(IPV6_WAIT).await;
+        found = server_ip::read_ipv6s_on_interfaces().await;
+    }
+    found
+}
+
+pub async fn ensure_at_startup(state: AppState) {
+    let Ok(postfix) = read_postfix().await else {
+        return;
+    };
     for attempt in 0..6 {
         match domain_prefs(&state).await {
-            Ok(p) => {
-                prefs = Some(p);
-                break;
-            }
+            Ok(_) => break,
             Err(e) if attempt == 5 => {
                 tracing::warn!(error = %e, "mail domains not readable; per-domain mail routing left as it is");
             }
@@ -1644,10 +1669,16 @@ pub async fn ensure_at_startup(state: AppState) {
         }
     }
 
+    if settled_ipv6s(&postfix).await.is_none() {
+        tracing::warn!("this server's IPv6 addresses could not be read; mail routing left as it is");
+        return;
+    }
+
     let _guard = APPLY_LOCK.lock().await;
     let Ok(postfix) = read_postfix().await else {
         return;
     };
+    let prefs = domain_prefs(&state).await.ok();
     let addrs = gather_addrs(&state, Some(&postfix)).await;
     let dig = Dig::default();
     let settled = settle(
@@ -2913,6 +2944,12 @@ submission inet  n       -       y       -       -       smtpd -o syslog_name=po
         let notes = ipv4_only(&relayed, two_v4(), Some("eth0"));
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[1].contains("[smtp.example.net]:587"), "{notes:?}");
+    }
+
+    #[test]
+    fn the_start_waits_only_for_an_ipv6_address_that_mail_uses() {
+        assert_eq!(used_ipv6(&sending_v6("ipv4", "")).as_deref(), Some(V6));
+        assert_eq!(used_ipv6(&legacy()), None);
     }
 
     #[test]

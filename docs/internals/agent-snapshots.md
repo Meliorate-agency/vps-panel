@@ -117,6 +117,10 @@ MariaDB, then PostgreSQL, then panel.db.
 
 `CREATE USER` -> `CREATE USER IF NOT EXISTS`, so loading the accounts twice (a resumed import) does not stop at the first one. The prefix check is case-insensitive; a statement already saying `IF NOT EXISTS`, or not a `CREATE USER`, is returned unchanged apart from its leading whitespace being trimmed. Used by the import too (`pub(crate)`).
 
+### `role_grant`, `without_role_grants`
+
+MariaDB roles are not moved, so a line that grants one (``GRANT `role` TO ...``, `SET DEFAULT ROLE`) would stop the whole accounts file. The export leaves such lines out with a log line, the import takes them out of older snapshots and notes that access through a role must be given again.
+
 ### `file_safe`
 
 A database name as a file name, since names may hold almost anything: ASCII letters, digits, `_` and `-` stay; every other byte becomes `%XX` (uppercase hex).
@@ -171,6 +175,8 @@ Making a server snapshot: the export task, the size estimate and the clean-up af
 
 A snapshot or a restic backup at the same time would race for the disk and the dumps, so an export is refused while any live task has the prefix `snapshots.` ("a server snapshot is already being made, pulled or imported") or `backups.` ("a backup or restore is running; wait for it to finish"). The import and pull (milestones 2 and 3 of the snapshot work) use the same task kinds and call this too.
 
+A server reset counts too ("a server reset is running"). The tasks are made with `create_alone`, so the check and the start are one step.
+
 ### `start`
 
 Checks the passphrase (`format::check_passphrase`), refuses overlap, makes `SNAPSHOT_DIR` private, creates task `snapshots.export` and returns its id at once. The task works in staging folder `<SNAPSHOT_DIR>/.staging-<task id>`, which is removed at the end whatever happens. If the task handle came back as `None`, it went down with a panicked writer thread and its `Drop` already marked the task failed; only a tracing error is logged.
@@ -215,6 +221,8 @@ Freezes containers while their volumes are copied (a database inside one would o
 ### `startup_cleanup`
 
 At agent start: containers a died export froze (listed in the marker) are unpaused and a warning names them; the marker is removed; `.staging-*` folders and `*.part` files in `SNAPSHOT_DIR` are deleted (half-written snapshots of an export that died with the agent). Pulled files in `incoming/` stay: a pull resumes them.
+
+The same for transfers (`transfer::source::startup_cleanup`), and leftover copies of a personal data erase are looked for (`privacy_subject::leftover_copies_loop`).
 
 ### `ensure_private_dir`
 
@@ -380,7 +388,8 @@ Both carry the snapshot `name` (its stem) and the `passphrase`. `ImportReq.repla
 The import's state, saved after every step:
 
 - `snapshot`, `started_at`, `done` (step names), `finished`, `notes`.
-- `created_dbs`, `created_pg_dbs`, `created_users`: what this import created.
+- `created_dbs`, `created_pg_dbs`, `created_users`: what this import created. `restored_pg_dbs`: the PostgreSQL databases that are complete.
+- `owners`: how far the staged files have this server's owners (`old`, `marked`, `set`).
 - `placed`: paths this import put in place (for Discard).
 - `uid_names` / `gid_names`: uid / gid -> name on the old server (from the archive's headers).
 - `zone_ids`, `zones`: the pdns zone ids and names taken over, for the DNS moves.
@@ -523,12 +532,13 @@ What the import does with `fs/<path>`; checked from the most specific rule down.
 
 - `Skip` (this server's own configuration stays; the snapshot's copy is only for reference): `/etc/postfix`, `/etc/dovecot`, `/etc/rspamd`, `/etc/powerdns`, `/etc/ufw`, `/etc/ssh`, `/etc/sysctl.d`, `/root/.ssh` (merged separately by `merge_root_ssh`), `/var/lib/docker` and `/var/lib/redis` (moved by the docker step through `fill_from_stage`), the panel's own nginx site `/etc/nginx/sites-available/vps-panel.conf` and `/etc/nginx/sites-enabled/vps-panel.conf`, and `/etc/nginx/vps-panel-access.conf`; each path and everything below it.
 - `/etc/fail2ban/jail.d/`: only `zzz-vps-panel-policy.conf` is put (the operator's ban policy); the rest is this install's own.
-- `/etc/vps-panel/certs/<own panel host>` is skipped: this panel keeps its own certificate for its own name.
+- `/etc/vps-panel/certs/<own panel host>` is skipped (the hostname as it is now): this panel keeps its own certificate for its own name.
+- `/etc/vps-panel/installed-commit`, `installed-commit.pending`, `failed-update`, `firewall-set` and `panel-vhost.saved` are skipped: they describe this server's own installation and updates.
 - Everything else is `Put`.
 
 ### `place_tree`
 
-Moves `from` (a staged tree) onto `to`, merging folders, after checking `placement`. `aside`: where something this server has at a path goes when the snapshot's copy replaces it (recorded in `replaced`), so Discard can put it back; `None` removes it.
+Moves `from` (a staged tree) onto `to`, merging folders, after checking `placement`. `record` hears of every move before it is made (`note_move`) and saves the journal, so an import that is stopped at any point goes on without taking its own files for this server's, and Discard knows every path. `aside`: where something this server has at a path goes when the snapshot's copy replaces it (recorded in `replaced`), so Discard can put it back; `None` removes it.
 
 - Nothing at `to`: the parent folders are made and the staged tree is moved in whole; `to` goes into `placed`.
 - A folder on both sides (and `to` not a link): recursion into the children. A folder this server has already keeps its own mode and owner. Copying the staged folder's onto it once turned `/etc`, `/var` and `/root` into `0770` root:root (the archive has no entry for a section's parent folders; the unpack made them with the agent's umask): no other user could read `/etc/passwd`, and MariaDB's socket logins, nginx's workers and the rest stopped working.
@@ -548,22 +558,21 @@ Moves every entry of `staged` into `live` (made if missing; with `keep_owner` it
 
 ### `move_path`
 
-`rename(2)`, or `cp -a` followed by removing the source when the staging is on another filesystem (`EXDEV`).
+`rename(2)`. When the staging is on another filesystem (`EXDEV`), `copy_then_rename`: `cp -a` to a hidden name beside the target (`.vps-panel-moving-`), then a rename, so the target is either absent or complete; the source is renamed (`.vps-panel-moved-`) before it is removed, and entries with that name are never placed. Undoing a placed path also removes such a half copied neighbour (`remove_unfinished_move`; transfers use it too).
 
 ### `owner_maps`
 
 The old server's uid / gid -> this server's, by name (from the journal's `uid_names` / `gid_names`). Numbers that mean the same here are left out. A name unknown here maps to 0 (root) and is listed in the returned unknowns.
 
-### `remap_owners`
+### `change_owners`, `set_staged_owners`
 
-Gives every file under `root` this server's owner of the same name (`lchown`, so links themselves are changed, not their targets). Does nothing when both maps are empty. Returns how many paths changed.
+Gives every staged file that will be placed this server's owner of the same name (`lchown`, so links themselves are changed, not their targets). In two passes, because the old and new numbers overlap: the first writes the new number plus a mark (`mark_owner`), the second takes the mark off (`unmark_owner`). Which pass is done is in the journal, so a stopped import does not map a file twice. Returns how many paths changed.
 
 ### `step_files`
 
 - First `leave_out_refused_units`: a `vps-app-*.service` whose `ExecStart=` does not pass `validate::clean_exec_start` is taken out of the staging, with a note to deploy that app again (test `an_app_service_with_a_refused_start_command_is_left_out`).
 - Places every top-level entry of the staged `fs/` at `/<entry>` with `place_tree`, with `<staging>/replaced` as the aside folder and the current panel host (lowercased) as the own host.
-- What was moved before an error comes back with it: those trees still get this server's owners and go in the journal (`placed`, `replaced`, for Discard), since a resumed import will not find them in the staging again. The error is raised after the journal is saved.
-- Owners: `owner_maps` then `remap_owners` over every placed path; unknown owners give the journal note "owners unknown on this server, given to root: ...".
+- Owners first, while the files are still staged (`set_staged_owners`): `owner_maps` then `change_owners` over everything that will be placed; unknown owners give the journal note "owners unknown on this server, given to root: ...".
 - Then `merge_root_ssh`.
 
 ### `merge_root_ssh`
@@ -651,9 +660,8 @@ Of the accounts `users.sql` makes, the ones not among `here` (User, Host of `mys
 
 ### `step_postgres`
 
-Skipped without `db/postgres`. Starts `postgresql`. Loads `roles.sql` with `runuser -u postgres -- psql -X -q`: errors such as an existing role are expected and psql goes on. `created_pg_dbs` is set from the manifest and saved before the databases are restored.
-
-Each `*.dump` is restored with `runuser -u postgres -- pg_restore --create --exit-on-error -d postgres`, fed from stdin: the staging is root's (`0700`), and the restore runs as postgres, which could not open the file itself. A failed restore is a journal note, not a failed step.
+Skipped without `db/postgres`. Starts `postgresql`. Loads `roles.sql` with `runuser -u postgres -- psql -X -q`: errors such as an existing role are expected and psql goes on.
+Installs pgvector first when a dump needs it. A database this server already has under one of the names stops the import with a sentence. Each database is recorded before it is restored and again once complete; a resumed import drops and restores only the ones that are not. Each `*.dump` is restored with `runuser -u postgres -- pg_restore --create --exit-on-error -d postgres`, fed from stdin: the staging is root's (`0700`), and the restore runs as postgres, which could not open the file itself. A failed restore fails the step, and the import can be run again.
 
 ### `step_docker`
 
@@ -662,13 +670,13 @@ Each `*.dump` is restored with `runuser -u postgres -- pg_restore --create --exi
 - A volume whose staged `_data` is gone or whose key is in `placed` was filled by an earlier attempt of this step (its staged copy is gone by then) and is skipped.
 - When quick-install containers were brought back, a note asks to check their settings under Apps > Quick install (host names, URLs).
 - Redis (whether or not Docker is here): its data folder is left out of the files step and filled here with the server stopped. The original comment put it as "`placement` skips it while `redis-server` runs": in the code `placement` skips `/var/lib/redis` unconditionally, so the folder is never moved in under a running Redis. Only when the staged `fs/var/lib/redis` exists, `redis:/var/lib/redis` is not in `placed` yet and `redis-server` is installed: `systemctl stop redis-server`, `fill_from_stage` into `/var/lib/redis` under key `redis:/var/lib/redis` (no owner kept), `chown -R redis:redis /var/lib/redis`, `systemctl start redis-server`; the fill's error is raised only after Redis is started again. The key goes into `placed`.
-- Docker apps (an app in panel.db's `apps` with `/etc/vps-panel/apps/<name>.docker.json`; also whether or not volumes were filled): their image is pulled or built again from the restored settings and source, by `docker_apps::run_deploy` with a `CreateApp` of `name`, `source_dir`, `port`, `subdomain`, `issue_ssl: false`, `skip_dns_check: true`, `step: "all"`, `runtime: "docker"`. A failure is a note ("deploy it again from Apps").
+- Docker apps (an app in panel.db's `apps` with `/etc/vps-panel/apps/<name>.docker.json`; also whether or not volumes were filled): their image is pulled or built again from the restored settings and source, by `docker_apps::run_deploy` with a `CreateApp` of `name`, `source_dir`, `port`, `subdomain`, `issue_ssl: false`, `skip_dns_check: true`, `step: "all"`, `runtime: "docker"`. A failure is a note ("deploy it again from Apps"). An app that was stopped on the old server (`stopped_apps`) is not deployed, with a note.
 
 ### `step_services`
 
 - `systemctl daemon-reload`.
 - A site whose config nginx refuses is set aside, not the import: up to 50 rounds of `nginx -t`; the file named in an error of the form `... in /etc/nginx/sites-enabled/<file>:...` is removed from `sites-enabled` (its file stays in `sites-available`) and listed in a note. The panel's own `vps-panel.conf` is never removed; an error naming it, or one that names no site, ends the loop with the note `nginx refuses its configuration: <last line>`. Then `systemctl reload nginx`.
-- Every app that is not a Docker app: `systemctl enable --now vps-app-<name>`; a failure is a note.
+- Every app that is not a Docker app: `systemctl enable --now vps-app-<name>`; a failure is a note. One that was stopped on the old server stays stopped, with a note.
 - `ssl::regenerate_mail_sni` (the mail certificates map; failure is a note), then reload postfix, reload dovecot, restart rspamd, reload fail2ban, reload pdns (errors ignored), then `mail_ip::ensure_at_startup`.
 
 ### `ufw_args`
@@ -677,10 +685,10 @@ A rule line from `ufw show added` (`ufw allow 8080/tcp comment 'x'`) as argument
 
 ### `step_settings`
 
-- Firewall: the old server's extra allow rules. Each `ufw allow ...` line of the old `ufw show added` that this server does not list is run as `ufw <args>` (`ufw_args`).
+- Firewall: the old server's extra allow rules. Each `ufw allow ...` line of the old `ufw show added` that this server does not list is run as `ufw <args>` (`ufw_args`). Its other rules (deny, limit, ...) are listed in a note, because they may shut this server's own access.
 - SSH server: port, idle timeout, password and root login from the staged `fs/etc/ssh/sshd_config.d/00-vps-panel.conf` (`Port`, `ChannelTimeout session=<N>m`, `PasswordAuthentication yes|no`, `PermitRootLogin <value>`, keys case-insensitive), applied through the panel's own checks (`ssh::config_set` with `force: false`; they refuse a change nobody could log in after). A refusal is a note pointing at Settings > SSH server. (The file itself is skipped by `placement`, since `/etc/ssh` is this server's own.)
 - Swap, when this server has none (`/proc/swaps` has only its header): the size of the old server's first swap (third field, KiB, divided by 1024 for MB) and its swappiness (default 60), through `swap::set`, then `wait_task`. A refusal is a note.
-- The MCP token (AI agents), if the old server had one in its `.env`: written with `set_env_key`; a failure is a note.
+- The MCP token (AI agents), if the old server had one in its `.env`: written with `set_env_key`; a failure is a note. Left alone when the snapshot has named MCP keys, which come with `merge_panel_part_b`.
 - Always a note: Settings > Panel access is this server's own, so the old server's allowed addresses must be entered again if they were used.
 
 ### `wait_task`
@@ -701,7 +709,8 @@ Undoes what an unfinished import did, from its journal: its databases, accounts 
 
 The staging holds the only copies of what the import replaced (this panel's own zone, the files moved aside, the panel records): when one of them cannot be put back, or something the import added cannot be removed, the staging stays with the journal, which keeps only what is still to do, and Discard says so and can be run again.
 
-- Refused while any `snapshots.` task runs and for an invalid stem. Without a journal it just removes the staging and answers OK. A finished import has nothing to discard (conflict).
+- Runs as the task `snapshots.discard`, alone among backup, snapshot, transfer and reset tasks. The request waits 50 seconds for it (`finished_soon`); after that it answers that Discard goes on in the background.
+- Refused for an invalid stem. Without a journal it just removes the staging and answers OK. A finished import has nothing to discard (conflict).
 - `discarding` is set and saved first: from here on the import cannot be resumed, since it would redo what this undoes.
 - The units it put in place stop before their files go: every placed `/etc/systemd/system/<unit>` that is a `.service` or `.timer` directly in that folder gets `systemctl disable --now`.
 - MariaDB: each journal list keeps only what could not be removed, for a second Discard to try again; what went is dropped from it. Deleting by id again is safe: InnoDB never hands out an auto-increment id twice, so a kept id cannot name the zone put back below. Created databases are dropped (never a reserved one).
@@ -786,7 +795,7 @@ Runs a command and returns its trimmed stdout, None on failure or empty output.
 
 ### `panel_info`
 
-The panel's own commit, in full (`git rev-parse HEAD` in `system::repo_dir()`), and whether its source has local changes (`git status --porcelain --untracked-files=no` prints anything): then the commit alone does not say what wrote the file.
+The panel's own commit, in full (`system::installed_commit()`, the one the running agent was built from, else `git rev-parse HEAD` in `system::repo_dir()`), and whether its source has local changes (`git status --porcelain --untracked-files=no` prints anything): then the commit alone does not say what wrote the file.
 
 ### `source`
 
@@ -830,7 +839,7 @@ Tailscale's settings (`tailscale debug prefs`), never its node state: a copy of 
 
 ### `settings`
 
-What the import takes from this server's settings: the few `.env` keys that are not per-install secrets (`PORTABLE`: `MCP_TOKEN`, `ADMIN_EMAIL`, `ACME_EMAIL`, `NETWORK_PUBLIC_URL`, `PANEL_HOST`, read from `/etc/vps-panel/.env`), swap (`/proc/swaps` lines without the header, `/proc/sys/vm/swappiness`) and the host name.
+What the import takes from this server's settings: the few `.env` keys that are not per-install secrets (`PORTABLE`: `MCP_TOKEN`, `ADMIN_EMAIL`, `ACME_EMAIL`, `NETWORK_PUBLIC_URL`, `PANEL_HOST`, read from `/etc/vps-panel/.env`), swap (`/proc/swaps` lines without the header, `/proc/sys/vm/swappiness`) the host name, and `stopped_apps`: the apps someone had stopped (`transfer::source::stopped_on_purpose`: not running and not enabled).
 
 ### `inventory`
 
@@ -879,6 +888,7 @@ The rest, at the very end: the panel's users (their passwords and 2FA), terminal
 
 - This panel's audit entries so far (the import's own included) are read first (in id order), then put back after the old server's with `actor_id` NULL: their actor ids were this panel's users, who are gone. They are put back only when `audit_log` was actually replaced (both sides have it).
 - `users`, `terminal_history`, `notifications` are replaced.
+- Named MCP keys are added to this panel's own (`add_mcp_keys`); returns how many. They keep working with the same access.
 - With `replaces_old`, the `NETWORK_TABLES` are replaced and the snapshot's `networks.%` settings are taken (errors ignored).
 - `sessions` and `login_attempts` are emptied (each when the table exists here); `panel.setup_complete` is set to `true`.
 
@@ -1094,7 +1104,7 @@ The time in a snapshot's name, as RFC 3339 (the manifest's own time is inside th
 
 ### `knows_commit`
 
-True when the panel's source has `commit` (so it is at that commit or newer, or knows it from another branch): a non-empty hex commit and `git merge-base --is-ancestor <commit> HEAD` in the repo folder (`system::repo_dir()`). Note on the code: `--is-ancestor` is true only when the commit is `HEAD` or an ancestor of it, so a commit that exists only on another branch not merged into `HEAD` gives false; "knows it from another branch" holds only for a branch whose commits `HEAD` contains.
+True when the panel's source has `commit` (so it is at that commit or newer, or knows it from another branch): a non-empty hex commit and `git merge-base --is-ancestor <commit> <installed commit>` in the repo folder (`system::repo_dir()`; `HEAD` when the installed commit is not known). Note on the code: `--is-ancestor` is true only when the commit is `HEAD` or an ancestor of it, so a commit that exists only on another branch not merged into `HEAD` gives false; "knows it from another branch" holds only for a branch whose commits `HEAD` contains.
 
 ### Tests
 

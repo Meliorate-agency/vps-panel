@@ -16,6 +16,8 @@ Server component: the "Custom nginx directives" card for one domain, used on the
 
 The editor of the "Custom nginx directives" card on the domain page: one monospace textarea (wraps, so long lines stay readable on a phone; 6 to 24 rows by content) and Save, which `saveNginxCustomAction` sends to the agent. Save is disabled until the text differs from the saved one, and "Discard changes" puts the saved text back. Submitted by hand (`onSubmit`) like `EditRoutingForm`, so React does not reset the textarea after the action. After a save the text is replaced with what the agent stored (normalised), and the notice says nginx -t passed and nginx was reloaded, or that the directives were removed. An nginx refusal is shown in full (`pre-wrap`, breaks anywhere) and the text stays in the box for fixing. `readError` shows when the agent could not read the current file.
 
+When the current text could not be read, the textarea is read-only and there is Try again instead: a save would replace directives nobody has seen.
+
 ## `src/app/(panel)/domains/[domain]/RecordForm.tsx`
 
 The add-record form on a domain's DNS page.
@@ -46,6 +48,8 @@ The detail page of one domain (`DomainDetailPage`): DNS records, routing, SSL, I
 - `ipv6Status`: the routing form on this page creates a zone only for a name that has none (`!site && !zoneExistsInPdns && !parentManagedZone`), and only then does it offer the IPv6 choice, so the agent's IPv6 status is fetched only in that case.
 - SSL status reconcile: the agent issues certs in a background task and never writes back to `panel.db`, so the page self-heals. If a cert is on disk but the row still shows pending, it marks the row issued for this and future renders.
 - `<Ipv6Card key={domain}>`: keyed by domain so another domain's page starts with its own state.
+- `settleUnwatchedSsl`: a certificate request nobody watches any more is settled (see `lib/sslReconciler.ts`).
+- Records or zones that cannot be read are `ReadFailed` in their place.
 - `<NginxCustomCard>`: shown for a domain with a site row.
 - The records `<Table>`:
   - `layout="auto"` so the Name column sizes to its content (the longest FQDN in the zone). Type, Prio, TTL and Actions keep their explicit widths. Content has NO width: the browser gives it the remaining row width.
@@ -70,12 +74,14 @@ The domains list (`DomainsPage`): every tracked site, DNS zone, agent-only vhost
 - `ipv6Zones`: zones with IPv6 on, taken from the zone list itself (`z.ipv6 === true`), so there is no call per row.
 - DNS subdomains (`recordsByZone`): subdomain A, AAAA and CNAME records that live inside a managed PowerDNS zone but have no site, vhost or zone entry of their own are surfaced as rows. So adding `mail` or `members` under `example.com` from the zone detail page makes `mail.example.com` / `members.example.com` appear here too instead of being invisible at the apex level. CNAMEs need this just as much as A/AAAA: a subdomain pointing at Vercel or Netlify is still "a domain you own" that deserves a row.
 - `subSiteCountByZone`: per-zone count of tracked sub-sites (anything in `sites` that is a subdomain of a managed zone). It powers the "deleting will also wipe N sub-sites" line in the cascade-delete dialog. Rows with `mode === null` are skipped: a DNS-only row is not a "site". Inside the loop an `apex` value is computed but not used; `void apex` only suppresses the unused-variable warning.
+- When the sites or the zones cannot be read, a `ReadFailed` line stands above what is known; "No domains yet" only shows when both were read.
+- `sp.warning` banner: a removed site whose nginx reload failed.
 - `sp.error` banner: delete actions redirect here with the refusal reason (a bound app keeps its slot until the app page releases it).
 - The `<Table>` uses `scrollX="content"`: domain names stay on one line, and a row wider than the card scrolls inside it instead of running past the card and the page. Column widths are hints: the table shrinks wrappable cells (Target) first, then scrolls; the SSL cell and the names never wrap.
 
 ### `getApex`
 
-A naive registered-domain heuristic: the last 2 labels. Sufficient for `.com`, `.management`, `.education` and so on. It does not handle public-suffix cases like `.co.uk`: an accepted trade-off, to revisit if those become real.
+The registered domain of a name: labels are taken off while `isSubdomainName` (`lib/domainName.ts`) says it is a subdomain, so `shop.example.co.uk` is grouped under `example.co.uk`.
 
 ### `BuildArgs`
 
@@ -165,7 +171,8 @@ Pulls the agent's error text out of a JSON body, falling back to the raw body, w
 
 ### `FileBrowser`
 
-- Navigation updates the URL with `history.pushState` and swaps the listing in place, so clicking through a deep tree does not cost a full route render. Back and forward still work: those go through the router, which re-renders the server component and remounts this one via its `key` (see `files/[root]/page.tsx`).
+- Navigation updates the URL with `history.pushState` and swaps the listing in place, so clicking through a deep tree does not cost a full route render. Back and forward load the folder of the address the same way (`popstate`). `navSeq`: only the newest folder opened is shown, and a listing read again after a change (`refreshAfterChange`) is dropped when the operator moved on.
+- `nameUnreadable`: a locked entry whose name has characters the panel cannot read is listed, but cannot be opened, picked or dropped on; the row says to rename it in the terminal.
 - `maxUploadMb` is the upload limit from Settings; the upload route enforces it too, and this check only saves sending a file that would be refused.
 - The component body is laid out in sections: state, drag and drop, upload / download / preview, mutations, render.
 - State:
@@ -207,7 +214,8 @@ Pulls the agent's error text out of a JSON body, falling back to the raw body, w
 - One jailed root, browsed at `?path=<relative>`. The path lives in the query string rather than a catch-all segment so real filenames (spaces, `#`, `%`, non-ASCII) survive a round trip without fighting segment encoding.
 - `/files/trash` is a sibling static route and wins over this dynamic one; no root is named `trash`, so nothing is shadowed.
 - Admins only: listings are read as root, like download and upload.
-- `<FileBrowser key={path} ...>` is keyed on the path so browser back/forward (which re-runs this server component with a different `?path=`) remounts the client browser with the right listing instead of leaving its own state stale.
+- `<FileBrowser key={path} ...>` is keyed on the path, so a full render with another `?path=` starts with the right listing.
+- When the folders cannot be read the page shows `ReadFailed` instead of "not found".
 
 ## `src/app/(panel)/files/files.module.css`
 
@@ -231,7 +239,7 @@ The stylesheet has two parts: the roots screen (from `.rootGrid`) and the browse
 
 ### `TrashTable`
 
-Restore puts an item back at its original absolute path and fails loudly if something already occupies it: a restore must never silently overwrite the thing that replaced it.
+Restore puts an item back at its original absolute path and fails loudly if something already occupies it: a restore must never silently overwrite the thing that replaced it. A refusal is shown in the dialog that is open, and the list is read again after every change.
 
 ## `src/app/(panel)/files/trash/page.tsx`
 
@@ -239,12 +247,19 @@ Restore puts an item back at its original absolute path and fails loudly if some
 
 - Everything deleted from `/files` lands here rather than being `rm`'d. The agent's purge loop collects entries older than 30 days; until then a delete is a mistake you can walk back.
 - Admins only: the names and paths of deleted files are as sensitive as the listings.
+- A list that cannot be read is `ReadFailed`, not an empty trash; the reason is logged.
 
 ## `src/app/(panel)/firewall/Fail2banPolicyForm.tsx`
 
 ### `ALL_JAILS`
 
 `["sshd", "postfix-sasl", "dovecot"]`. Mirrors `agent/src/handlers/firewall.rs::KNOWN_JAILS`; the setup wizard uses the same list, and all three must be kept in sync. Unchecking a jail writes `enabled = false` to the drop-in conf, so the operator can disable a jail in one click instead of editing files by hand.
+
+## `src/app/(panel)/firewall/EnableUfwForm.tsx`
+
+### `EnableUfwForm`
+
+Enable UFW. When the agent says that only some addresses can use SSH (`limitedSsh`), the answer is shown with three choices: turn it on and keep the rules (`keep_ssh_rules`), open SSH for everyone and turn it on (`open_ssh`), or cancel.
 
 ## `src/app/(panel)/firewall/JailsTable.tsx`
 
@@ -273,7 +288,7 @@ A jail's details are lazy-loaded on first expand (or re-loaded when the cached e
 - Checks the session itself (see the note at the top).
 - The UFW status line is a `div`, not a `p`: the Enable button inside it is a form, and a form inside a paragraph is invalid HTML that broke hydration of this page.
 - `status.warnings` (database ports allowed from anywhere) are shown above the rules, in red when something listens there publicly.
-- The status badge says `unknown` when there is no answer from the agent: no answer is not "inactive".
+- The status badge says `unknown` when there is no answer from the agent: no answer is not "inactive". Without an answer the open ports are `ReadFailed`, not an empty table. Jails that cannot be read are `ReadFailed`; while fail2ban is stopped a plain line says there are none.
 - Open ports table (`scrollX="always"`, `maxRows={12}`): all columns get explicit widths (Port `90px`, Proto `80px`, Bound to `220px`, Exposure `110px`, Process `320px`) so the table has a real intrinsic width (about 870px) and triggers horizontal scroll inside its purple card on mobile instead of squeezing the bound-address and process strings.
 - The ports are sorted smallest port first; on the same port, tcp before udp, for a stable visual order across renders.
 
@@ -353,6 +368,7 @@ Why webmail cannot open yet: `"install"` (Roundcube is not installed) or `"domai
 
 ### `MailboxForm`
 
+- `note`: what the agent said about the mail records when the domain was set up for mail (a record that was left alone). It is shown under the password.
 - A refused mailbox keeps every field. A created one clears the password and quota; the username and the domain picker keep their values.
 - Username gets its own row so the domain `<select>`'s open dropdown can lay out naturally without bleeding into a sibling cell. The inner flex uses `min-width: 0` + `flex: 1` on the children so the longest domain name does not push the layout wider than the row.
 
@@ -395,6 +411,7 @@ journalctl short-iso (`2026-10-11T14:11:03+0200`) shown as `"2026-10-11 14:11:03
 ### `MailboxesPage`
 
 - Checks the session itself (see the note at the top).
+- Mailboxes, forwarders and mail domains that cannot be read are said so in their place, never shown as none.
 - `agent.mail.ipSettings()` is only for one line in the connection card (`MailServerInfo`); it is left out (`null`) when it fails.
 - Per-mailbox usage is probed in parallel. Raw bytes are kept so the UI can render sub-MB precision; otherwise small mailboxes always show "0 MB" because the agent ceiling-rounds `usage_mb` to whole MB.
 - Webmail: Roundcube runs on `127.0.0.1:<port>` (the recipe's `default_port`, falling back to `8082`) and is reached publicly through whatever site the operator mapped to that port (for example `webmail.<panel-host>`; the page looks for a `sites` row with `mode = 'port'` and that `upstream_port`). Without one the per-row icon stays visible but off, and a notice above the table says what is missing.
@@ -509,6 +526,7 @@ The last delivery to a channel, as the agent recorded it ("Nothing sent yet" whe
 
 - Admins only: a webhook URL is a credential (whoever has it can post to the channel), and the rows carry the Telegram bot tokens, so like the logs this page is not for other roles.
 - `rowKey={(_r, i) => rows[i].id}`: each row's Send test keeps its answer; keyed by channel id so the answer stays on its row when a channel is added above or removed.
+- Remove asks first (`ConfirmDeleteButton`), and says for Telegram that the bot token goes too.
 - A Telegram row shows "via bot <id>" from `r.secret.split(":")[0]`: the part before `:` is the bot's public ID, not the secret.
 
 ## `src/app/(panel)/redirects/EditRedirectRow.tsx`
@@ -541,7 +559,7 @@ Plain data for one rule: a subset of `lib/redirects`' `RedirectRow` that is safe
 ### `ServerSnapshots`
 
 - The Server snapshots page: makes one encrypted file of the whole server, lists the files, links, downloads and deletes them, and on a freshly installed panel imports one.
-- `fresh`: this panel hosts nothing yet, so Import is offered (only then can it run).
+- `fresh`: this panel hosts nothing yet, so Import is offered (only then can it run). `unread`: the list could not be read. While an import runs, the row buttons are off, so its log stays on screen.
 - A snapshot's Import button shows when `fresh || s.import_unfinished`: an unfinished import is offered even though the panel no longer looks fresh, because its first steps put apps and sites in.
 
 ### `CreateSnapshot`
@@ -688,7 +706,8 @@ Mirror of `findParentManagedZone` in `src/server-actions/_dns_ensure.ts`. Duplic
 ### `PanelHostForm`
 
 - `canSave`: the agent's `/system/panel-host` is idempotent; re-running it with the same hostname is the canonical "issue / re-issue the panel cert" path. So Save is enabled whenever there is a hostname (and nothing is running), not just when the value changed (`isIssueOnly = !dirty`). The button label adapts (Save / Issue cert / Renew) so the user knows which mode they are in.
-- `onTaskComplete`: after a successful save task, `completeAction(trimmed)` is fire and forget; failures surface from the audit log if needed.
+- While the task runs, its state is also asked every 5 seconds next to the log stream; after three misses the dialog says that the connection was lost, that the work goes on, and where the panel may answer now.
+- `onTaskComplete` (once per task): after a successful save task, `completeAction(trimmed)` is fire and forget; failures surface from the audit log if needed.
 - The dialogs are portaled (`createPortal`): the settings card's `backdrop-filter` would trap their fixed positioning inside the card, under the next cards. There are four `ConfirmDialog`s: the Save confirmation (`phase.kind === "confirming"`, intent `save`), the Clear confirmation (intent `clear`), the live progress (`running` or `starting`) and the final state (`done`).
 
 ## `src/app/(panel)/settings/PrivacyLogsForm.tsx`
@@ -723,6 +742,7 @@ What an erase did, with the titles (`labels`) the sources had when it was starte
 
 - Settings > Privacy > Personal data request, admins only: search what the server and the panel hold about one email address or IP address, download the result, erase what can be erased, then search again.
 - The value only ever travels in a server action's POST body: never in a link or the page address, which would put it into logs. The searches are not transitions: a Save elsewhere on the page must not wait for them.
+- `partlyRead`: a source that was not read to its end and had no hit so far is "not fully searched", never "nothing"; it can still be picked for an erase.
 - `seq`: only the newest request may show its result.
 - `submit`: the list on screen is about the search before, so it goes (erase result and report cleared) while this one runs.
 - `erase`: the list is from before the erase, so afterwards it searches again for what is left now.
@@ -1011,6 +1031,8 @@ Paste an existing SSH public key and append it to a chosen Linux user's `authori
 - View keypair: a single modal (`modal.kind === "viewKeypair"`) showing public + private as editable textareas, each with its own Save button. It is locked-dismiss so an accidental backdrop click or ESC does not throw away an in-progress edit; only the Close button at the bottom dismisses.
 - The second dialog (`modal.kind === "confirmDelete"`) is the delete confirmation.
 
+- A save or a removal after which nobody could log in over SSH comes back with `needsForce`: the reason is shown and the button becomes Save anyway / Remove anyway.
+
 ### `KeypairView`
 
 - `onSavePublic`: `null` for a keypair that is not a login key; that section becomes read-only.
@@ -1031,6 +1053,8 @@ Paste an existing SSH public key and append it to a chosen Linux user's `authori
 - `filePath`: a display-only path string, for example `"~/.ssh/authorized_keys"`.
 - `label`: the button label.
 
+- `seen`: the hash of the content that was loaded goes with the save. When the file changed meanwhile the save is refused and the file has to be opened again; that cannot be forced. A change that would shut SSH logins out is refused with Save anyway.
+
 ## `src/app/(panel)/ssh-keys/page.tsx`
 
 ### `ROOT_FALLBACK`
@@ -1040,8 +1064,8 @@ Always gives the operator at least root if the agent's `/system/users` probe fai
 ### `SshKeysPage`
 
 - Checks the session itself (see the note at the top).
-- `users`: every Linux account the agent surfaces (root + UID >= 33, minus the service blocklist), so a key can be assigned to any of them, not just the old hardcoded apps/root pair. On failure the page does not fail: it degrades to a root-only view and logs `ssh-keys: agent.system.users() failed:` so the failure is diagnosable in the panel's journal (`journalctl -u vps-panel`) instead of silently looking like "this host only has root".
-- `lists`: each user's `authorized_keys` is pulled in parallel. A per-user failure degrades to an empty list for that user rather than failing the whole page, but it is logged so an empty section caused by a socket or permission error is distinguishable (in the journal) from a user that genuinely has no keys.
+- `users`: every Linux account the agent surfaces (root + UID >= 33, minus the service blocklist), so a key can be assigned to any of them, not just the old hardcoded apps/root pair. On failure the page does not fail: it degrades to a root-only view, says so, and logs `ssh-keys: agent.system.users() failed:` so the failure is diagnosable in the panel's journal (`journalctl -u vps-panel`) instead of silently looking like "this host only has root".
+- `lists`: each user's `authorized_keys` is pulled in parallel. A user whose keys cannot be read gets `keys: null`: the section says so instead of showing an empty table, and the reason is logged. A service account the agent refuses to look at (a 400: no usable home or name) has no login keys, so it counts as empty.
 - `loginShellUsers`: the form dropdowns (Generate keypair, Add existing public key) only list accounts that can actually log in over SSH (shell not ending in `nologin` or `false`). Putting a key in a `/usr/sbin/nologin` user's `authorized_keys` is a footgun: it appears to "work" but sshd refuses the session because the login shell rejects it. The full `users` list is still used to render existing key tables for any account, including service users that already have rows in `authorized_keys`, so pre-existing assignments are not silently hidden. If filtering empties the list, it falls back to the unfiltered set so the operator still has something to pick.
 - `isPrimary`: expanded by default is anything the operator is likely to manage: root, the apps runner, real human accounts (`is_human`), and any account that already has keys. Everything else (idle service accounts with no keys) is tucked into a collapsed "Other accounts" section so the page does not become a wall of empty tables, while still being reachable for assignment.
 

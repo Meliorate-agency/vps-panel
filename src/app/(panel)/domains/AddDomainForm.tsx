@@ -109,7 +109,7 @@ export default function AddDomainForm({
   function handleReplace(e: React.MouseEvent<HTMLButtonElement>) {
     if (
       !window.confirm(
-        `This will delete the existing nginx config for ${conflict?.domain ?? domain} on the server and replace it with these form values. Continue?`,
+        `This will replace the existing nginx config for ${conflict?.domain ?? domain} on the server with these form values. Its redirects and custom nginx directives are kept. Continue?`,
       )
     ) {
       e.preventDefault();
@@ -306,8 +306,9 @@ export default function AddDomainForm({
             </button>
           </div>
           <div className={styles.muted} style={{ marginTop: 6, fontSize: 12 }}>
-            Replace deletes the existing nginx config and recreates it from
-            these form values. Adopt keeps the existing config and just
+            Replace writes a new nginx config from these form values; the
+            redirects, custom nginx directives and DNS records stay. If the new
+            config does not work, the existing one is put back. Adopt keeps the existing config and just
             registers it in the panel — edit afterwards if anything differs.
           </div>
         </div>

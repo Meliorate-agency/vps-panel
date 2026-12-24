@@ -3,7 +3,7 @@ import { Resolver } from "node:dns/promises";
 import { agent, AgentError, type RecordRow } from "../agent";
 import { writeAudit } from "../audit";
 import { TransferError, errText } from "./flow";
-import { ACTIVE_OUT, getTransfer, movedNames, parseCutover, parseManifest, parseResults, rowsInState, updateTransfer, type TransferRow } from "./store";
+import { ACTIVE_OUT, arrived, getTransfer, movedNames, parseCutover, parseManifest, parseResults, rowsInState, updateTransfer, type TransferRow } from "./store";
 import type { CutoverState, DnsChange, TransferManifest } from "./types";
 
 function doneRow(id: string): TransferRow {
@@ -79,7 +79,10 @@ export async function pointDns(id: string, actorId: number | null, auto = false)
   }
   const records: { zone: string; rows: RecordRow[] }[] = [];
   for (const z of scan) {
-    records.push({ zone: z, rows: await agent.dns.listRecords(z).catch(() => []) });
+    const rows = await agent.dns.listRecords(z).catch((e) => {
+      throw new TransferError(`the DNS records of ${z} could not be read, so nothing was changed: ${errText(e)}`);
+    });
+    records.push({ zone: z, rows });
   }
   const { changes, missing } = planDns(names, records, m.source, { ipv4: c.ipv4, ipv6: c.ipv6 }, whole);
   const done: DnsChange[] = [];
@@ -92,8 +95,9 @@ export async function pointDns(id: string, actorId: number | null, auto = false)
       errors.push(`${ch.name} ${ch.type}: ${errText(e)}`);
     }
   }
-  const keep = c.dns.filter((x) => !done.some((d) => d.id === x.id));
-  save(row, { ...c, dns: [...keep, ...done], dnsAt: Date.now(), dnsBackAt: null });
+  const now = parseCutover(getTransfer(id, "out") ?? row);
+  const keep = now.dns.filter((x) => !done.some((d) => d.id === x.id));
+  if (done.length || !errors.length) save(row, { ...now, dns: [...keep, ...done], dnsAt: Date.now(), dnsBackAt: null });
   writeAudit({
     actorId,
     action: "transfer.point_dns",
@@ -113,10 +117,19 @@ export async function pointDnsBack(id: string, actorId: number | null): Promise<
   const left: DnsChange[] = [];
   let back = 0;
   const current = new Map<number, RecordRow>();
+  const unread = new Set<string>();
   for (const z of new Set(c.dns.map((d) => d.zone))) {
-    for (const r of await agent.dns.listRecords(z).catch(() => [])) current.set(r.id, r);
+    try {
+      for (const r of await agent.dns.listRecords(z)) current.set(r.id, r);
+    } catch (e) {
+      if (!(e instanceof AgentError && e.status === 404)) unread.add(z);
+    }
   }
   for (const ch of c.dns) {
+    if (unread.has(ch.zone)) {
+      left.push(ch);
+      continue;
+    }
     const now = current.get(ch.id);
     if (!now || now.content !== ch.to) continue;
     try {
@@ -126,16 +139,16 @@ export async function pointDnsBack(id: string, actorId: number | null): Promise<
       left.push(ch);
     }
   }
-  save(row, { ...c, dns: left, dnsBackAt: Date.now() });
+  save(row, { ...parseCutover(getTransfer(id, "out") ?? row), dns: left, dnsBackAt: Date.now() });
   writeAudit({ actorId, action: "transfer.point_dns_back", target: row.peer_url, result: left.length ? "error" : "ok", message: `transfer ${id}: ${back} record(s) point at this server again` });
-  if (left.length) throw new TransferError(`${left.length} record(s) could not be changed back`);
+  if (left.length) throw new TransferError(`${left.length} record(s) could not be changed back; try again`);
   return back;
 }
 
 export function removalManifest(row: TransferRow, withZones: boolean): TransferManifest {
   const m = parseManifest(row);
-  const skipped = parseResults(row).skipped;
-  const ok = (kind: string, name: string) => skipped[`${kind}:${name}`] === undefined;
+  const results = parseResults(row);
+  const ok = (kind: string, name: string) => arrived(results, kind, name);
   return {
     ...m,
     apps: m.apps.filter((a) => ok("app", a.name)),
@@ -219,6 +232,13 @@ export async function setRedirect(id: string, on: boolean, actorId: number | nul
 }
 
 const NS_CHECK_MS = 15 * 60 * 1000;
+const REDIRECT_TRIES = 12;
+const REDIRECT_WAIT_MS = 5 * 60 * 1000;
+
+export function redirectDue(c: CutoverState, now: number): boolean {
+  if (!c.autoDns || c.autoDnsAt || c.dnsBackAt || c.removedAt || c.removeState === "running" || !(c.ipv4 || c.ipv6)) return false;
+  return now - (c.autoDnsTriedAt ?? 0) >= REDIRECT_WAIT_MS * c.autoDnsTries;
+}
 
 export function delegatedTo(found: string[], ns: string[]): boolean {
   const want = new Set(ns.map(bare));
@@ -239,7 +259,11 @@ async function autoRedirect(row: TransferRow): Promise<void> {
     error = errText(e);
   }
   const fresh = getTransfer(row.id, "out");
-  if (fresh) save(fresh, { ...parseCutover(fresh), autoDnsAt: Date.now(), autoDnsError: error });
+  if (!fresh) return;
+  const c = parseCutover(fresh);
+  const tries = c.autoDnsTries + 1;
+  const now = Date.now();
+  save(fresh, { ...c, autoDnsAt: !error || tries >= REDIRECT_TRIES ? now : null, autoDnsError: error, autoDnsTries: tries, autoDnsTriedAt: now });
 }
 
 async function watchNs(row: TransferRow, zones: string[]): Promise<void> {
@@ -266,7 +290,7 @@ export async function tickCutover(): Promise<void> {
   for (const row of rowsInState("out", ["done"])) {
     if (row.kind !== "transfer") continue;
     const c = parseCutover(row);
-    if (c.autoDns && !c.autoDnsAt && !c.removedAt && c.removeState !== "running" && (c.ipv4 || c.ipv6)) {
+    if (redirectDue(c, Date.now())) {
       await autoRedirect(row);
       continue;
     }

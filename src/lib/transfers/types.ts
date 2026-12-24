@@ -329,6 +329,8 @@ export type CutoverState = {
   autoDns: boolean;
   autoDnsAt: number | null;
   autoDnsError: string | null;
+  autoDnsTries: number;
+  autoDnsTriedAt: number | null;
   nsCheckedAt: number | null;
   nsMoved: string[];
 };

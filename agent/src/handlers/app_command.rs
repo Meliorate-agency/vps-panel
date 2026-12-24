@@ -1,7 +1,7 @@
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::handlers::apps::{
-    build_env_for, lookup_app, normalize_checkout_owner, refuse_if_app_task_running, ArtifactSnapshot,
+    build_env_for, lookup_app, normalize_checkout_owner, protect_apps_root, refuse_if_app_task_running, ArtifactSnapshot,
 };
 use crate::handlers::docker_apps;
 use crate::ipc::TaskAccepted;
@@ -60,6 +60,7 @@ pub async fn run(
     let cfg = state.config.clone();
     tokio::spawn(async move {
         task.start();
+        protect_apps_root().await;
         normalize_checkout_owner(&cfg, &source_dir).await;
         match run_in_app(&name, &source_dir, &argv, &run_as, &task).await {
             Ok(()) => {
@@ -156,7 +157,7 @@ fn apps_user(uid: u32, gid: u32) -> AgentResult<RunAs> {
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
         .map_err(|e| AgentError::Other(anyhow::anyhow!("getpwuid({uid}): {e}")))?
         .ok_or_else(|| AgentError::Invalid(format!("no user has uid {uid}")))?;
-    Ok(RunAs { uid, gid, name: user.name, home: user.dir.display().to_string() })
+    Ok(RunAs { uid, gid, name: user.name, home: super::apps::home_for(&user.dir.display().to_string()) })
 }
 
 #[cfg(not(unix))]

@@ -353,7 +353,7 @@ pub async fn grant(
     Json(req): Json<Grant>,
 ) -> AgentResult<Json<crate::ipc::OkResponse>> {
     validate_ident(&req.user)?;
-    validate_ident(&req.database)?;
+    validate_lenient("database", &req.database)?;
     if is_reserved_user(&req.user) {
         return Err(AgentError::Invalid(format!(
             "'{}' is a reserved system user — refusing to grant",
@@ -511,7 +511,7 @@ pub async fn delete_database(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> AgentResult<Json<crate::ipc::OkResponse>> {
-    validate_ident(&name)?;
+    validate_lenient("database", &name)?;
     if is_reserved_db(&name) {
         return Err(AgentError::Invalid(format!(
             "'{}' is a reserved system database — refusing to drop",
@@ -897,6 +897,15 @@ async fn run_import_task(
         );
     }
 
+    let mut file = match tokio::fs::File::open(&dump).await {
+        Ok(file) => file,
+        Err(e) => {
+            task.log(format!("could not open the dump, so nothing was changed: {e}"));
+            task.finish(false);
+            return;
+        }
+    };
+
     if drop_first || (!dump_defines_db && create_target) {
         let mut conn = match mariadb.pool().get_conn().await {
             Ok(c) => c,
@@ -960,12 +969,8 @@ async fn run_import_task(
     spawn_line_drain(child.stderr.take().expect("stderr piped"), tx.clone());
 
     let mut stdin = child.stdin.take().expect("stdin piped");
-    let pump_dump = dump.clone();
     tokio::spawn(async move {
         let res = async {
-            let mut file = tokio::fs::File::open(&pump_dump)
-                .await
-                .map_err(|e| e.to_string())?;
             let mut buf = vec![0u8; 256 * 1024];
             let mut written: u64 = 0;
             let mut last_progress: u64 = 0;
@@ -1022,8 +1027,12 @@ async fn run_import_task(
     let status = child.wait().await;
     match status {
         Ok(s) if s.success() => {
-            if let Some(Err(e)) = &pump_result {
-                task.log(format!("warning: {e}"));
+            if let Some(why) = dump_not_used_to_its_end(&pump_result, size) {
+                task.log(format!(
+                    "The import is not complete: {why}. `{db}` may hold only part of the dump. Import it again."
+                ));
+                task.finish(false);
+                return;
             }
             match mariadb.pool().get_conn().await {
                 Ok(mut conn) => {
@@ -1067,6 +1076,15 @@ async fn run_import_task(
             task.log(format!("failed to wait on the mariadb client: {e}"));
             task.finish(false);
         }
+    }
+}
+
+fn dump_not_used_to_its_end(fed: &Option<Result<u64, String>>, size: u64) -> Option<String> {
+    match fed {
+        Some(Ok(bytes)) if *bytes == size => None,
+        Some(Ok(bytes)) => Some(format!("{bytes} bytes were read from the file, which had {size}")),
+        Some(Err(e)) => Some(e.clone()),
+        None => Some("the file was not read to its end".into()),
     }
 }
 
@@ -1126,6 +1144,26 @@ fn random_password() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_is_complete_only_when_the_whole_dump_was_used() {
+        assert_eq!(dump_not_used_to_its_end(&Some(Ok(10)), 10), None);
+        assert!(dump_not_used_to_its_end(&Some(Ok(9)), 10).is_some());
+        assert!(dump_not_used_to_its_end(&Some(Err("read error".into())), 10).is_some());
+        assert!(dump_not_used_to_its_end(&None, 10).is_some());
+    }
+
+    #[test]
+    fn a_database_name_from_a_dump_can_be_granted_and_dropped() {
+        for name in ["app-prod", "2024_data", "my shop"] {
+            assert!(validate_ident(name).is_err());
+            assert!(validate_lenient("database", name).is_ok(), "{name}");
+            assert_eq!(escape(name), name);
+        }
+        for name in ["a`b", "a'b", "a\\b", "", "a\nb"] {
+            assert!(validate_lenient("database", name).is_err(), "{name:?}");
+        }
+    }
 
     #[test]
     fn grant_names_are_escaped_and_read_back() {

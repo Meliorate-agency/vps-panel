@@ -181,12 +181,16 @@ Writes `content` to `path` atomically: a fresh temp file next to it, fsync, set 
 
 - The temp name is `.vps-panel.<file name>.<pid>.<12 hex of a uuid>.tmp`, unique per call and created with `O_EXCL` (`create_new`). With a name that was only unique per process, two concurrent writes of the same file (two cert tasks for one domain) shared one temp file and could rename each other's half-written content into place, and a symlink planted at the predictable name would have been followed.
 - The temp file is removed when any step fails.
-- A parent path that runs through a symlink owned by a non-root user is refused (`reject_untrusted_symlinks` on the parent, before `create_dir_all`).
+- Everything happens inside the opened parent folder (`Dir::walk`), so a parent path that runs through a symlink a non-root user owns is refused, and swapping the path meanwhile changes nothing.
 - The target itself may be a symlink: the rename replaces the link, it never writes through it.
 
-### `reject_untrusted_symlinks`
+### `Dir`, `read_user_file`
 
-Refuses a path that runs through a symlink owned by a non-root user, checking every ancestor from the root down with `symlink_metadata` and stopping at the first component that does not exist. The agent runs as root and writes into directories other users control (their home for SSH keys, an app's folder); a symlink planted there redirected the write, and the chown after it, anywhere: `~/.ssh -> /root/.ssh` made adding a key for that user replace root's `authorized_keys` and hand the user ownership of it. A user can only create symlinks it owns, so root-owned ones (`/var/run -> /run`) are still followed. Error: `refusing to follow <path>: it is a symlink owned by uid <uid>` (`Invalid`). No-op on non-unix.
+An opened folder (an `O_PATH` descriptor). Everything inside it is reached through `/proc/self/fd/<n>/<name>` or an `*at` call, so nobody can swap the folder between the check and the use. The agent runs as root and works in folders other users control (their home for SSH keys, an app's folder, Drive).
+
+- `open` walks the path from the root down. A symlink is followed only when root owns it (`/var/run -> /run`); one a user owns is refused with `refusing to follow <path>: it is a symlink owned by uid <uid>` (`Invalid`). `walk` also creates what is missing (`Create::Folders(mode)`).
+- `stat`, `has`, `read_file` (regular files only), `create_file` (`O_EXCL`), `make_dir`, `chmod`, `chown`, `rename`, `remove_file` never follow a link at the last name.
+- `read_user_file(path)`: the content of a file in a user's folder, `None` when it is not there, an error for a user's link.
 
 ### `chmod`
 
@@ -194,13 +198,13 @@ chmod that never follows a symlink (it fails on one instead), so a link a user s
 
 ### `chown_blocking`
 
-`lchown`: a symlink gets its own owner changed, never the file it points at. `chown(2)` followed it, so a user who swapped a file the agent was about to hand to them for a link to `/etc/shadow` got `/etc/shadow`.
+Changes the owner of the file at that name and never follows a symlink, in the folder opened by `Dir`.
 
 ### `ensure_dir`
 
 Creates a directory and applies `mode` to every directory it actually creates, not just the leaf. The agent service runs with `UMask=0007` (so `panel.db` sidecars are group-writable), which means `create_dir_all` builds intermediate directories with mode `0o770`. For paths like `/var/www/vps-panel-acme/.well-known/acme-challenge/` that broke HTTP-01 validation: nginx (`www-data`, not in the root group) could not traverse the umask-default `.well-known/` even though the leaf was chmod'd `0o755`.
 
-Strategy: `reject_untrusted_symlinks(path)` first, then walk up to the first existing ancestor, then create each missing directory from there down and chmod it (an `AlreadyExists` race is tolerated). Pre-existing directories are left untouched: it never broadens permissions on a path the operator may have deliberately locked down.
+Strategy: `Dir::walk` opens one component after the other from the root down and creates and chmods each missing one inside the folder it just opened (an `AlreadyExists` race is tolerated). Pre-existing directories are left untouched: it never broadens permissions on a path the operator may have deliberately locked down.
 
 ### `remove_if_exists`
 
@@ -209,7 +213,7 @@ Strategy: `reject_untrusted_symlinks(path)` first, then walk up to the first exi
 ### Tests (`#[cfg(all(test, unix))]`)
 
 - `as_root()`: the checks key on the symlink's owner, so they only mean something when the tests run as a normal user (a root-owned link is trusted); `refuses_a_user_owned_symlink_in_the_parent_chain` returns early as root.
-- `refuses_a_user_owned_symlink_in_the_parent_chain`: a write through `link/` is refused and creates nothing under the real directory; the real path works.
+- `refuses_a_user_owned_symlink_in_the_parent_chain`: opening and writing through `link/` is refused and creates nothing under the real directory; the real path works.
 - `write_replaces_a_symlink_target_instead_of_following_it`: the victim the link pointed to keeps its content, and the target becomes a regular file.
 - `chmod_refuses_symlinks_and_sets_modes`.
 
@@ -298,6 +302,8 @@ Fetches `url` into the app's mirror as root, creating it on first use, readable 
 - No mirror yet (no `HEAD`): any partial directory is removed, then `git clone --bare --config core.sharedRepository=0640 -- <url> <mirror>.tmp-<uuid>`. `core.sharedRepository=0640` gives 0640 files and group-readable directories (git adds g+s), so the owner's group can read what root fetches later too. Then `remote.origin.fetch` is set to `+refs/heads/*:refs/heads/*`, the tree is shared with `group` (`share_with_group`), or with no group chmod'd `0o2750`, and renamed into place. On failure the temp dir is removed and the error goes through `access_hint`.
 - Mirror exists: if the origin URL differs from `url` (the Repository URL may have changed on the app page) it is `set-url`; then `fetch --prune origin` (errors through `access_hint`). Mirrors made before `share_with_group` covered every directory are repaired here, the first time they are used: when `shared_with` says no, the task logs `making <mirror> readable for the checkout's owner again` and `share_with_group` runs.
 
+- A login in the URL (`https://user:token@host/...`) never goes into the mirror's config, which the app's user can read. `read_remote` splits it off, git gets it through a credential helper from the environment (`LOGIN_HELPER`), and `keep_login` keeps the full URL in `MIRROR_ROOT/<app>.url` (`0600`, root). `take_logins_out_of_mirrors` does the same at agent start for mirrors made before.
+
 ### `access_hint`
 
 Appends `What this usually means: ...` to a fetch or clone error (as `Invalid`), keyed on the error text (lowercased):
@@ -336,7 +342,7 @@ Runs git as root, streamed into the task log when there is a task.
 
 ### `mirror_url`
 
-The URL the mirror was made from, if the mirror exists. It is root-owned, so it is the URL root chose, not one an app wrote.
+The URL the mirror was made from, if the mirror exists: the login file `<app>.url` first, else the mirror's `origin`. Both are root-owned, so it is the URL root chose, not one an app wrote.
 
 ### `trust_mirror`
 
@@ -360,7 +366,7 @@ Puts a checkout back on the commit it was on before a failed update. `Unmoved`: 
 
 `put_back` runs everything as the checkout's owner:
 
-1. A file the old commit has and the new one removed must not exist now: one written since is not git's, and it is not overwritten. The rollback is refused (`Stuck`).
+1. A file the old commit has and the new one removed must not exist now: one written since is not git's, and it is not overwritten. When the new commit ignores it (a generated file) it is moved to `.git/vps-panel-set-aside` and the log names it; otherwise the rollback is refused (`Stuck`).
 2. Files the update changed and the install or build then rewrote (a lockfile, say) are first put back to the new commit's version. Paths go literally (`--literal-pathspecs`), 200 per call.
 3. `git reset --keep <commit>`: moves the branch, changes only the files that differ between the two commits, and stops rather than lose a local modification.
 
@@ -447,13 +453,15 @@ For one entry: skipped when the app no longer exists (`apps::lookup_app`) or whe
 
 Does the app have something new? Docker apps from a registry (a Docker app with no `build`) ask the registry through `docker_apps::image_status` (`update_available`: `Some(true)` is `a newer <image> is on its registry`, `Some(false)` up to date, `None` a failure with the registry's error or `the registry did not say`). Node apps and Docker apps built from Git fetch their repository through `apps::git_status`, judged by `git_check`.
 
+The first check of an app waits for its repository to be copied here, up to 30 minutes (`CHECK_LIMIT`), instead of skipping it.
+
 ### `git_check`
 
 No repo: `NotFromGit`. An error: `Failed`. `behind == 0`: up to date (whatever `ahead` is). Behind and ahead: `Failed` with `it has <ahead> local commit(s) the repository does not, so the <behind> new one(s) cannot be pulled (a pull only fast-forwards)`. Otherwise `Behind("<behind> new commit(s)")`.
 
 ### `describe`, `summarize`
 
-`describe` is the per-app log line `<name>: updated|up to date|FAILED|skipped - <detail>`. `summarize` is the closing log line and whether every app came through (nothing failed): `finished: N updated, N up to date, N skipped, N failed`, plus the failed names in parentheses.
+`describe` is the per-app log line `<name>: updated|up to date|FAILED|skipped - <detail>`. `summarize` is the closing log line and whether every app came through (nothing failed): `finished: N updated, N up to date, N skipped, N failed`, plus the failed names in parentheses. `unreported` makes one notification of the apps that failed before their own task began; the others report themselves.
 
 ### Tests
 
@@ -500,6 +508,8 @@ One app as `list` and `get` return it.
 ### `APPS_BASE_DIR`, `looks_like_app_name`
 
 `/srv/apps`. `looks_like_app_name` accepts a non-empty name not starting with `.` made of ASCII alphanumerics, `_` and `-`; it filters the drift scan in `list`.
+
+`/srv/apps` belongs to `root:apps` and `apps` cannot create or rename anything in it; each app's folder belongs to `apps` (see `handlers/apps/folder.rs`).
 
 ### `PatchEnv`, env-file request and response types
 
@@ -566,11 +576,12 @@ Best-effort lookup of an external app's systemd state. The manual deploy procedu
 A fast `git fetch` plus `HEAD...@{u}` comparison for the panel's `/apps` page. The panel runs the per-app checks in parallel, so this handler should return quickly. It is also the check `app_update_queue::check` uses.
 
 - The checkout is `source_dir/.git` (or `/srv/apps/<name>/.git` without a recorded dir); none means `has_repo: false`.
-- Network fetch as root into the app's mirror (root's deploy keys), then everything in the checkout as its owner (see `app_git.rs`). `normalize_checkout_owner` runs first.
+- Network fetch as root into the app's mirror (root's deploy keys), then everything in the checkout as its owner (see `app_git.rs`). `normalize_checkout_owner` runs first, for an app the panel manages only: a folder it did not make is read, not fetched for and not handed over, and `error` says so.
 - The URL is `fetch_url`. None: error `no Repository URL: set it on the app page so the panel can check for updates`. Root fetches it, so it gets the same `check_repo_url` as a deploy or update.
-- `app_git::update_mirror` is capped at 15 s so a dead remote cannot hang the `/apps` page (`git fetch timed out after 15s`); on success the checkout's origin is pointed at the mirror and the owner runs `git fetch --quiet origin`. Failures are `git fetch failed: <e>`.
-- No `@{u}`: `error: no upstream tracking branch (HEAD doesn't track a remote)`.
-- `git rev-list --left-right --count HEAD...@{u}` prints `<ahead>\t<behind>`: HEAD on the left, upstream on the right per the `...` syntax.
+- `app_git::update_mirror_within` is capped at 15 s (`PAGE_CHECK_LIMIT`) so a dead remote cannot hang the `/apps` page (`git fetch timed out after 15s`). The first copy of a repository goes on in the background for up to 30 minutes, and the page says it is being copied. `check_git` is the same check with another limit, for Update all; on success the checkout's origin is pointed at the mirror and the owner runs `git fetch --quiet origin`. Failures are `git fetch failed: <e>`.
+- No `@{u}`: when the branch the app follows is gone from the repository the error names it, else `no upstream tracking branch (HEAD doesn't track a remote)`. The fetch prunes, so a deleted branch is noticed.
+- The comparison starts from the commit that runs (`running_commit`), not from HEAD, when the two differ: a Docker app's image keeps the commit it was built from, a Node app's is written down when a rollback could not move the checkout. So an update that did not go live stays offered.
+- `git rev-list --left-right --count <running>...@{u}` prints `<ahead>\t<behind>`: HEAD on the left, upstream on the right per the `...` syntax.
 
 ### `get`
 
@@ -584,7 +595,7 @@ One app:
 
 `POST` deploy: validates, then runs `run_deploy` as task `apps.create:<name>`.
 
-- `name` via `validate_name`; `subdomain` via `is_safe_subdomain`; `port` in `1024..65535` (65535 itself excluded).
+- `name` via `validate_name`; `subdomain` via `is_safe_subdomain` and `names::refuse_taken_name`; `port` from 1024 to 65535 (`check_port`), except 10000, which is the panel itself.
 - `source_dir` via `validate_source_dir`: it is rendered verbatim into `WorkingDirectory=` and `ReadWritePaths=` (the same injection risk as `exec_start`) and handed to `chown -R` as root.
 - SECURITY, `exec_start` passes `validate::clean_exec_start` (one plain command, see there), here and again in `run_deploy` for the one kept from an existing unit, and `source_dir` must also be `validate::is_unit_path`. It is rendered verbatim into the unit's `ExecStart=` line (`AppServiceTemplate` uses askama `escape="none"`). A newline or CR in the value would let a caller append extra `[Service]` directives, for example `User=root` (systemd applies last-wins, overriding the template's `User=apps`) plus an `ExecStartPre=` payload, turning a deploy into RCE as root the moment the unit is enabled. Any control character is rejected before the value can reach the template, and an empty one is refused. The endpoint is reachable through the public MCP `apps.create` tool and any panel session, so the agent is the enforcement point.
 - `env` keys via `validate_env_keys`: keys become lines of a systemd EnvironmentFile, and a newline or `=` in a key would inject extra variables.
@@ -607,15 +618,17 @@ The deploy task. Docker requests go to `docker_apps::run_deploy`, boxed: the Doc
 2. When deploying, `port_held_by_other` is checked first, so the deploy fails before pull, install or build touch the tree, not after them.
 3. Pull (`do_pull`): `pull_source` (git clone or pull through the mirror, then chown to the `apps` user). A URL is required only when the step is `pull` on its own.
 4. Snapshot: install and build replace the `node_modules` and build output the running app starts from. They are saved first (`ArtifactSnapshot::take`, only when the source dir exists; before the pull, so the commit of an existing checkout is remembered too) and put back with the checkout if either stage fails, so a registry blip or a broken commit never leaves the app unstartable. A failed pull changed nothing and discards the snapshot; so does success.
-5. Install (`do_install`): needs the source dir (`source_dir does not exist: <dir> - run Pull first`). The tree is made apps-owned BEFORE npm runs (`run_npm` drops to the `apps` user) so install lifecycle scripts can still write `node_modules`; the chown after the stage is a backstop. `npm ci --no-audit --no-fund` with a `package-lock.json`, else `npm install --no-audit --no-fund` with a `package.json`, else skipped. The chowns run only when `apps_uid != 0`.
+5. Install (`do_install`): needs the source dir (`source_dir does not exist: <dir> - run Pull first`). The tree is made apps-owned BEFORE npm runs (`run_npm` drops to the `apps` user) so install lifecycle scripts can still write `node_modules`; the chown after the stage is a backstop. `npm ci --no-audit --no-fund` with a `package-lock.json` the repository has, else `npm install --no-audit --no-fund` with a `package.json`, else skipped (`install_packages`). The chowns run only when `apps_uid != 0`.
 6. Build (`do_build`): `npm run build` only if `package.json` defines `scripts.build`, chowned before and after. The app's variables reach the build, since `NEXT_PUBLIC_*` and anything `next.config` reads are baked in at build time: the request's `env` when it carries one, else the env file already on disk (`build_env_for`).
 7. Everything after this is the DEPLOY stage; the lighter stages return here, so the unit and vhost are not validated when the operator just wanted Pull, Install or Build.
-8. Deploy: the source dir must exist; the port is checked again; unless `skip_dns_check`, `dns_resolves_locally` is only a warning (`dns check warning: ... (continuing)`).
+8. Deploy: the source dir must exist; the port and the name are checked again; unless `skip_dns_check`, `dns_resolves_locally` is only a warning (`dns check warning: ... (continuing)`).
 9. `write_deploy_env`; `exec_start` is the request's, else `existing_exec_start`, else `/usr/bin/npm start`.
 10. The unit is rendered from `AppServiceTemplate` (`user: "apps"`) and written `0o644`. A failure below removes the unit only if this deploy created it (`unit_existed`): on a re-deploy it is the existing app's unit (`rollback_unit`).
 11. `daemon-reload`, `enable`, then `restart` (through `app_systemctl`), not start: on a re-deploy the unit is already running and must pick up the new unit file and build.
-12. `verify_app_up` with `PORT_WAIT_SECS = 45`: the app gets up to 45s (45 seconds) to bind (TypeScript compile-on-start, first-run DB migrations, `npm start` overhead), then `APP_STABLE_SECS` without systemd restarting it. On failure the unit is NOT rolled back: an installed-but-stopped unit is what an operator needs to investigate, not a vanished one. The journal tail (80 lines, `log_journal_tail`) goes into the task log so the reason (crash trace, missing env, port mismatch) is visible in `/tasks` without shell access. The unit is stopped AND disabled (`disable --now`), so it neither keeps crashing nor comes back on reboot; it stays installed for `systemctl status` or a fixed re-run, and the `Conflict` error says so.
+12. `verify_app_up` with `BIND_WAIT` (45 s): the app gets up to 45s (45 seconds) to bind (TypeScript compile-on-start, first-run DB migrations, `npm start` overhead), then `APP_STABLE_SECS` without systemd restarting it. On failure the journal tail (80 lines, `log_journal_tail`) goes into the task log so the reason (crash trace, missing env, port mismatch) is visible in `/tasks` without shell access.
 13. `publish_vhost`, then `drop_stale_app_vhosts`.
+
+A failure from step 9 on goes through `PreviousVersion::undo_deploy` (see `handlers/apps/previous.rs`). On a redeploy the unit, the env file, the build, the packages and the checkout that ran before are put back and started. A first deploy, or one that was already broken, has nothing to go back to: the app is stopped and disabled, and its unit and settings stay for a fixed re-run once the unit was started. The start command, the source folder, the name and the port are checked before anything is changed.
 
 ### `drop_stale_app_vhosts`
 
@@ -623,7 +636,7 @@ The deploy task. Docker requests go to `docker_apps::run_deploy`, boxed: the Doc
 
 ### `write_deploy_env`
 
-`pub(crate)`. The deploy's EnvironmentFile (`/etc/vps-panel/apps/<name>.env`): the request's variables replace the file, none keeps it (an empty one for a new app). Owned `root:apps`, mode `0640`, directory `0o750`. `docker`: the file is for `docker run --env-file`, not a unit (see `render_app_env`). `kept_is_for_systemd`: a file that is kept was written for a unit (see `unit_env_to_docker`), so a Docker deploy rewrites it for docker (logged as keeping the variables, written the way docker reads them; untouched when the conversion changes nothing). The chown to `0:apps_gid` is skipped when `apps_uid == 0`.
+`pub(crate)`. The deploy's EnvironmentFile (`/etc/vps-panel/apps/<name>.env`): the request's variables replace the file, none keeps it (an empty one for a new app). Owned `root:apps`, mode `0640`, directory `0o750`. `docker`: the file is for `docker run --env-file`, not a unit (see `render_app_env`). `kept_is_for_systemd`: a file that is kept was written for a unit (see `unit_env_to_docker`), so a Docker deploy rewrites it for docker (logged as keeping the variables, written the way docker reads them; untouched when the conversion changes nothing). The chown to `0:apps_gid` is skipped when `apps_uid == 0`. It returns the exact bytes it wrote, or none when the file was kept, for `PreviousVersion`. This and `patch_env` hold `agent_env::env_lock()` from reading the file to writing it.
 
 ### `publish_vhost`
 
@@ -631,9 +644,8 @@ The deploy task. Docker requests go to `docker_apps::run_deploy`, boxed: the Doc
 
 - If the operator already provisioned a port-mode site under `/domains` for this subdomain (file `/etc/nginx/sites-available/site-<domain>`), the HTTP routing slot exists: proxy_pass, the SSL block and the ACME helper are all wired up. No duplicate app vhost is created; the systemd unit binding `127.0.0.1:<port>` is enough for traffic to flow.
 - Otherwise the vhost is rendered from `AppVhostTemplate` (SSL on when `/etc/vps-panel/certs/<subdomain>/fullchain.pem` exists, key `privkey.pem`, webroot `nginx_template::ACME_WEBROOT`), written `0o644` to `sites-available/<subdomain>` and symlinked into `sites-enabled` if not yet linked.
-- On a re-deploy this replaces the vhost nginx is serving the app from, so the previous body is kept to put back if the new configuration is refused.
-- `nginx -t` failure: for a re-deploy of a live app nginx still runs its old configuration, so the old vhost goes back and the app keeps serving (`nginx refused the configuration: the previous vhost is back and the app keeps running`). History: removing the vhost and stopping the unit took a working app down whenever `nginx -t` failed, even over another site's file. When nothing could be restored the new vhost and link are removed, the unit is stopped and disabled, and a unit this deploy created is rolled back.
-- Then `systemctl reload nginx`.
+- `put_vhost` writes, links, runs `nginx -t` and reloads. When any of that fails it puts back the vhost and the link as they were (or removes a new one), reloads nginx again, and the deploy fails, which brings the previous version back. The HTTPS version of the vhost goes the same way, but a failure there only leaves the app on HTTP.
+- The name is checked again first (`names::refuse_taken_name`), so a file another program or person made under that name is never replaced.
 - SSL: issued only when `issue_ssl`, no cert exists yet, and no site owns the slot. SSL is owned by the site under `/domains` when the operator picked an existing slot, so it is skipped even if the API caller asked for it; otherwise the agent would race the site for the same cert path. The `/domains` UI is the single place to manage SSL for that subdomain. Issuance (`ssl::issue_for`, instant-acme) failing is only logged (`vhost remains on HTTP`); on success the vhost is rewritten with SSL, tested and nginx reloaded.
 
 ### `pull_source`
@@ -651,6 +663,8 @@ A Repository URL root's git may be given: `is_safe_git_url` (else `refusing repo
 
 Test `repository_urls_root_may_fetch`: accepted are `https://github.com/owner/repo.git`, `git@github.com:owner/repo.git`, `git@my-alias:owner/repo.git`, `ssh://git@gitlab.com:2222/owner/repo.git`, `https://user@github.com:443/owner/repo.git`; refused are the empty string, `/root/repo`, `file:///root/repo`, `ext::sh -c id`, `git://host/repo`, `my-alias@github.com:owner/repo.git`.
 
+The URL in a message or a log is always shown without its login (`app_git::shown_url`).
+
 ### `misused_alias_hint`
 
 Detects a URL of the form `<word>@<host>:<path>` where `<host>` is a well-known git provider (`github.com`, `gitlab.com`, `bitbucket.org`, case-insensitive) and `<word>` is anything other than `git`, and returns an actionable error: if `<word>` is a Host alias from `/root/.ssh/config`, the correct form is `git@<word>:<path>` (alias in the host position, not the user). `None` for any URL the agent should hand to git as is. Only the scp-like form has the SSH user before the first `@`, so any URL containing `://` is skipped: in `ssh://git@gitlab.com:2222/owner/repo` and `https://user@github.com:443/...` the colon starts a port, and both used to be refused as a misplaced alias.
@@ -667,19 +681,15 @@ How long one npm step (install, build) of a deploy or update may run: `docker_ap
 
 Runs a subprocess with `exec::run_streaming_limited` and streams every line of stdout/stderr to the task log. A non-zero exit is `Subprocess` (`<cmd> exited with code <code> (see task log above)`): the caller's `?` aborts the deploy flow and `TaskHandle::drop` marks the task as failed. `what` names the step in the log when it is stopped after `limit`, with everything it started: the log gets `=== <what> was still running after <N> minutes and was stopped ===` and the error explains that a script that keeps running (a dev server, a build in watch mode) never finishes and has to exit when it is done.
 
-### `shell_quote`
-
-POSIX single-quote shell escape (`'` becomes `'\''`). Safe for the strings the agent builds into scripts (validated app names, repo URLs that already passed `is_safe_git_url`, env values).
-
 ### `run_npm`
 
 Runs an `npm` subcommand (install or build) for a deploy or update as the UNPRIVILEGED `apps` user instead of root.
 
-SECURITY (C7): `npm ci` / `install` execute the repo's preinstall / postinstall / prepare lifecycle scripts, and `npm run build` executes the repo's build script: arbitrary code from the cloned repository. Previously these ran as the agent's identity (root), so any repo (deployable through the panel or the public MCP `apps.create` / `apps.update` tools) was root RCE. The command drops to `apps` via `sudo -u apps -H sh -c <script>` (no password since the agent is root; `-H` sets `HOME` to apps's home so npm's cache is writable), mirroring the `sudo -u postgres` pattern used elsewhere. The caller chowns the source tree to `apps:apps` FIRST so the unprivileged npm can still write `node_modules` and the build output. The script starts with `umask 022`, which keeps `node_modules/.bin` world-executable so the app's systemd unit (`User=apps`) can run them, and ends with `exec npm <quoted args>`.
+`npm ci` / `install` execute the repo's preinstall / postinstall / prepare lifecycle scripts, and `npm run build` executes the repo's build script: arbitrary code from the cloned repository. Previously these ran as the agent's identity (root), so any repo (deployable through the panel or the public MCP `apps.create` / `apps.update` tools) was root RCE. The command runs directly as `apps` (`exec::run_streaming_as_user`, no shell and no sudo), with an environment built from nothing (`step_env`: `PATH`, `LANG`, `TERM`, `HOME` from `home_for`, `USER`, `LOGNAME`). The caller chowns the source tree to `apps:apps` FIRST (`give_to_apps`) so the unprivileged npm can still write `node_modules` and the build output. `umask 022` keeps `node_modules/.bin` world-executable so the app's systemd unit (`User=apps`) can run them.
 
-It falls back to the previous root behaviour (`sh -c` directly) ONLY when no `apps` user exists (`apps_uid == 0`), so minimal boxes without that account still deploy.
+It runs as root ONLY when no `apps` user exists (`apps_uid == 0`), so minimal boxes without that account still deploy.
 
-`envs` are exported for this npm run only (`export KEY='value'`), since sudo resets the environment and they cannot simply be inherited. Callers pass the app's variables for `npm run build` and nothing for install: a `NODE_ENV=production` in the app's env would make `npm ci` skip devDependencies the build needs. Keys are re-checked with `is_valid_env_key` because they are spliced into the script (an invalid one is silently left out); values are single-quoted. The step's name for the log (`npm ci`, `npm run build`) comes from `npm_step_name`, and the run is capped at `NPM_STEP_LIMIT`.
+`app_env` is added for this npm run only. Callers pass the app's variables for `npm run build` and nothing for install: a `NODE_ENV=production` in the app's env would make `npm ci` skip devDependencies the build needs. Keys are re-checked with `is_valid_env_key` (an invalid one is silently left out). The step's name for the log (`npm ci`, `npm run build`) comes from `npm_step_name`, and the run is capped at `NPM_STEP_LIMIT`.
 
 ### `npm_step_name`
 
@@ -741,7 +751,7 @@ The app's runtime artifacts as they were before an install or build (`source_dir
 
 - `take` / `take_in`: build output (`.next`, `.output`, `dist`, `build`, `out`) is saved as a real copy, because compilers such as tsc rewrite their files in place and a hard link would change with them. `node_modules` is saved as hard links (`cp -al`), fast and free on disk, and made separate when the next step may write into it (`separate_modules`). Without room for a copy the directory is saved as links and the log says what that means. A directory that cannot be saved at all is logged and left unprotected (`could not save ... a failed build cannot restore it`), and a partial copy of it is removed, since it must never be taken for a saved build. If the snapshot directory cannot be created the log says a failed build cannot be undone. Before saving, `recover_interrupted` runs: a snapshot still present was neither discarded nor restored, meaning the agent was restarted in the middle of that install or build (a panel update does this). What that run left in the source tree is half written and the snapshot is the last build that worked. Only a snapshot that got as far as writing `SNAPSHOT_COMPLETE` is put back; the marker also names the tree it was taken from, for the agent start that finds it (`recover_interrupted_builds`).
 - `recover_interrupted`: puts back a complete snapshot an interrupted run left in `dir`. One the agent was stopped in the middle of saving (no marker) is not used: the live build it was copying is still whole.
-- `restore`: removes the live directories, puts the checkout back on the remembered commit (`app_git::roll_back`), moves the saved directories into place, removes the snapshot directory, and returns `Restored` (`restoring the previous build was incomplete, see above` in the log otherwise).
+- `restore`: removes the live directories, puts the checkout back on the remembered commit (`app_git::roll_back`), moves the saved directories into place, removes the snapshot directory, and returns `Restored` (`restoring the previous build was incomplete, see above` in the log otherwise). It works in the folder the snapshot was taken from (`PinnedDir`): when another folder is at that path now, nothing is put back. When the checkout could not go back, the commit that runs is written down (`remember_running_commit`, `<base>/.running/<app>`), so the update stays offered.
 - `separate_modules`: replaces the hard links of the saved `node_modules` with a real copy. Called whenever what follows may write into the existing packages (`npm install`, a build or command on its own, no lockfile); `npm ci` deletes `node_modules` first, so the links are safe there.
 - `mark_restarted`: writes `.restarted` just before the app is restarted on the new build. From then on an agent restart must not take the new version away (`left_by_interrupted_run`, `recover_interrupted`), whatever the checkout says.
 - `discard`: removes the snapshot directory.
@@ -802,8 +812,8 @@ Classifies a directory as `"missing"` (absent, not a directory, or unreadable), 
 5. Only the app's own `# vps-app:<name>` vhost is removed (`remove_app_vhost`): a file of that name the app did not write (a hand-made vhost) used to be deleted too.
 6. `daemon-reload`, then `reset-failed`: systemd keeps a failed unit in memory after its file is gone, and an app deleted while it was crash-looping stayed in the Apps list as a row that opened a 404.
 7. Docker: `docker_apps::remove_app(name, spec, wipe)`. One from a registry has no checkout and is done here; one built from Git goes on like a Node app (mirror, folder).
-8. The mirror (`app_git::remove_mirror`) and the build snapshot are removed: the fetch cache is no use without the app, and neither is the build an interrupted install saved, which would otherwise be put back into a later app of the same name.
-9. Optional wipe of the source dir (or `/srv/apps/<name>`). Hard-checked with `is_wipeable_app_dir`, so a corrupt `panel.db` cannot make the agent `rm -rf` an arbitrary path. Best effort: the rest of the delete already succeeded by then.
+8. The mirror (`app_git::remove_mirror`), its login file, the saved copies of the env file (`env-backups/<name>.env.*`) and the build snapshot are removed: the fetch cache is no use without the app, and neither is the build an interrupted install saved, which would otherwise be put back into a later app of the same name.
+9. Optional wipe of the source dir (or `/srv/apps/<name>`). Hard-checked with `is_wipeable_app_dir`, so a corrupt `panel.db` cannot make the agent `rm -rf` an arbitrary path. The rest of the delete already succeeded by then, so a folder that could not be removed, or is not under `/srv/apps`, comes back as the sentence `folder_kept` and the panel shows it.
 
 ### `is_wipeable_app_dir`
 
@@ -840,9 +850,9 @@ One deploy stage or update per app at a time: two runs in the same checkout corr
 1. Save the build and the commit (`ArtifactSnapshot::take`, `hold_commit`), then fetch into the app's mirror as root and `pull --ff-only` in the checkout as its owner (`pull_checkout`, `app_git.rs`). A failed pull moved nothing and discards the snapshot.
 2. Install and build (`install_and_build`, `build_env_for`). Without a lockfile the saved packages are separated first.
 3. The command before restart, when the admin set one (`BeforeRestart::run`). The previous version still runs and serves meanwhile. It also runs for an app without a slot, so the next start finds its database ready.
-4. `mark_restarted`, then restart the unit so the new code is picked up. An app with no slot stays down (see `set_routing`); the build is still useful, it just waits for a domain (`app has no domain assigned - skipping restart`). Then `verify_app_up` with 45s (45 seconds) to bind. Up: discard the snapshot.
+4. `AfterUpdate::port_to_start` decides whether the app is started: one with no slot stays down (`app has no domain assigned - skipping restart`), and a stopped one stays stopped, except after its own Update button. Then `mark_restarted`, restart the unit, and `verify_app_up` with 45s (45 seconds) to bind. Up: discard the snapshot.
 
-A failure in 2 to 4 restores the build, the packages and the checkout. After a failed install or build the app, if it has a slot and was active, is restarted on the restored artifacts, because the build tools replaced files under the running process. After a failed command it is NOT restarted: the running process is left alone. After a failed restart or start check it is restarted and verified again. The error says what failed and ends with `Rollback::sentence()`: normally that the checkout is back on the previous commit too, so the update is still offered. What the command changed in a database is not undone, which is why a migration has to work with the previous version as well.
+A failure in 2 to 4 restores the build, the packages and the checkout. After a failed install or build the app, if it has a slot and was active, is restarted on the restored artifacts, because the build tools replaced files under the running process. After a failed command it is NOT restarted: the running process is left alone. After a failed restart or start check it is restarted and verified again, unless it was stopped before the update, or by someone meanwhile: then it is stopped again. The error says what failed and ends with `Rollback::sentence()`: normally that the checkout is back on the previous commit too, so the update is still offered. What the command changed in a database is not undone, which is why a migration has to work with the previous version as well.
 
 ### `pull_checkout`
 
@@ -850,7 +860,7 @@ A failure in 2 to 4 restores the build, the packages and the checkout. After a f
 
 ### `install_and_build`
 
-`npm ci` (preferred when `package-lock.json` exists) or `npm install`, then `npm run build` when `package.json` defines one, with `build_env` for the build only; chowns to `apps:apps` after each step when the `apps` user exists.
+`install_packages`, then `run_build` with `build_env`; both chown to `apps:apps` before and after when the `apps` user exists, and the deploy uses the same two. `npm ci` runs when the repository has a `package-lock.json` (`has_lockfile`), else `npm install`. A lockfile only an earlier install made is not in git and stops the next pull: it is removed before a pull (`drop_own_lockfile`), and `npm install` runs with `--no-package-lock` for such a repository.
 
 ### `PatchEnvResp`, `patch_env`
 
@@ -862,11 +872,11 @@ A failure in 2 to 4 restores the build, the packages and the checkout. After a f
 
 `env` is the EnvironmentFile's `KEY=VALUE` pairs in file order: a Docker app's values as stored (newlines escaped as `\n`), a Node app's as the app gets them; empty when the file does not exist.
 
-`get_env` reads `/etc/vps-panel/apps/<name>.env`. It holds secrets: the panel reads it for admins only and no MCP tool calls it.
+`get_env` reads `/etc/vps-panel/apps/<name>.env`; a file that exists and cannot be read is an error, here and in `patch_env`, never an empty list. It holds secrets: the panel reads it for admins only and no MCP tool calls it.
 
 ### `list_env_files`
 
-Lists every `.env*` file inside an app's source directory. These are the files the app's own framework reads (e.g. Next.js `.env.local`), distinct from the systemd EnvironmentFile at `/etc/vps-panel/apps/<name>.env`. Works for panel-managed and external apps alike: the source dir comes from `resolve_source_dir` (`panel.db`, then the unit file, then `/srv/apps/<name>`). The walk is a DFS over an explicit stack so a deep tree cannot blow the call stack, applies the scan limits above, reads files up to `ENV_FILE_MAX_INLINE` lossily, and sorts the result by relative path.
+Lists every `.env*` file inside an app's source directory. These are the files the app's own framework reads (e.g. Next.js `.env.local`), distinct from the systemd EnvironmentFile at `/etc/vps-panel/apps/<name>.env`. Folders are opened as `PinnedDir` and files read with `read_plain_file`, so a link the app's user made is not followed. Works for panel-managed and external apps alike: the source dir comes from `resolve_source_dir` (`panel.db`, then the unit file, then `/srv/apps/<name>`). The walk is a DFS over an explicit stack so a deep tree cannot blow the call stack, applies the scan limits above, reads files up to `ENV_FILE_MAX_INLINE` lossily, and sorts the result by relative path.
 
 ### `save_env_file`
 
@@ -893,9 +903,10 @@ Rewrites the `ExecStart=` line of a panel-managed app's systemd unit, then `daem
 Moves a panel-managed app onto another routing slot (a port-mode site from `/domains`) or takes it off its slot. The site owns the vhost and the cert, so the app side of a move is only: rewrite PORT, drop a self-owned app vhost if the app still has one, restart. Unassign stops AND disables the unit: an app with no slot must not come back on reboot and quietly serve whatever site still proxies to its old port.
 
 - Panel-managed apps only (the `vps-app-<name>.service` file must exist, else `NotFound`): external units use a different name, run as root and carry no `PORT=` line that could safely be rewritten.
-- Target: both null unassigns; both given must be a safe subdomain (lowercased, trimmed) and a port in `1024..65535`; mixing is `Invalid`. Only port-mode sites are valid targets (`/etc/nginx/sites-available/site-<sub>` must exist, else `no port-mode site for <sub> - create it on /domains first`): the site vhost is what routes the name, so there is never a second vhost to write here.
+- Refused while a deploy or update of the app runs.
+- Target: both null unassigns; both given must be a safe subdomain (lowercased, trimmed) that nothing else serves (`refuse_taken_name`) and a port `check_port` accepts (1024 to 65535, not 10000); mixing is `Invalid`. Only port-mode sites are valid targets (`/etc/nginx/sites-available/site-<sub>` must exist, else `no port-mode site for <sub> - create it on /domains first`): the site vhost is what routes the name, so there is never a second vhost to write here.
 - The unit is stopped before anything else: that releases the old port (so the in-use check cannot trip over the app itself) and guarantees nothing serves a half-rewritten config.
-- A new port that is in use is a `Conflict`; before reporting it the app is put back the way it was found (started again if it had a port).
+- A new port that is in use is a `Conflict`; after waiting up to 2 s for it to come free; before reporting it the app is put back the way it was found (started again if it ran).
 - A vhost the deploy wrote itself (the app was deployed before a site existed for the name) leaves together with the app when it moves to another name or is unassigned, exactly like `delete` (`remove_app_vhost`). `site-*` files are never touched: they are the free slot afterwards.
 - Unassign: `systemctl disable` and return `unassigned`.
 - Assign with a changed port: a Docker app's port is the host side of its `-p` publish, so its unit is rendered again (`docker_apps::write_unit`); the container keeps listening on its own port and `PORT` in its env file is the container's business. A Node app gets `write_unit_port` and `rewrite_env_file_port`. Then `daemon-reload`, and `enable --now`.
@@ -991,7 +1002,7 @@ The port an app's unit runs it on: `Environment=PORT=` (a Node app) or the `-p 1
 
 ### `normalize_checkout_owner`
 
-For a checkout under `/srv/apps/` when the `apps` user exists: if the top directory is not owned by `apps`, or anything in its `.git` is not (`app_git::owned_by`), the whole tree is `chown -R apps:apps`. This keeps `app_git::owner_of` (which reads `.git`'s owner) pointing at `apps` and keeps git as `apps` able to write every file in `.git`.
+For a checkout under `/srv/apps/` when the `apps` user exists: if the top directory is not owned by `apps`, or anything in its `.git` is not (`app_git::owned_by`), the whole tree is handed to `apps` (`give_to_apps`: `chown -hR` inside the opened folder). This keeps `app_git::owner_of` (which reads `.git`'s owner) pointing at `apps` and keeps git as `apps` able to write every file in `.git`.
 
 ### `fetch_url`, `legacy_fetch_url`
 
@@ -1019,3 +1030,27 @@ For a checkout under `/srv/apps/` when the `apps` user exists: if the top direct
 - `the_command_before_restart_is_off_until_it_is_set`: no column, no value and no row are all off; a database that cannot be read is an error, not off.
 - `an_env_file_saved_before_a_first_docker_deploy_is_rewritten_for_docker`: what `patch_env` writes while the app is not known to be a Docker app is systemd-quoted; docker reads every line as it is, so the quoting would reach the container. `unit_env_to_docker` gives the exact Docker rendering; a file with nothing systemd-specific is the same in both; a real newline is stored escaped, as a Docker app's values are.
 - `npm_steps_are_named_without_their_options`, `app_units_are_recognised_by_name`, `only_a_folder_of_its_own_under_srv_apps_is_wiped`, `source_dirs_that_would_reach_the_unit_file`, `repository_urls_root_may_fetch`: see `npm_step_name`, `app_name_of_unit`, `is_wipeable_app_dir`, `validate_source_dir` and `check_repo_url` above.
+
+## `agent/src/handlers/apps/folder.rs`
+
+- `protect_apps_root`: makes `/srv/apps` `root:apps` without write rights for the group, at agent start, before each deploy, before each update and before a command in an app's folder (`apps.run_command`). The apps in it keep running and keep their own folders. The home of `apps` moves to `APPS_HOME` (`/var/lib/vps-panel-apps`) first: `make_home` copies `.gitconfig`, links the other dot folders of `/srv/apps` (`.npm`, `.cache`, `.config`) and is renamed into place, so an interrupted run starts again. Those three folders are made for `apps` in `/srv/apps` on every call when they are missing (`make_home_folders`), because the links in the home point at them and `apps` cannot make them there itself. `home_for` gives the new home wherever the user entry still says `/srv/apps`. `install.sh` sets the owner of the folder but does not make the home: `make_home` only runs while there is none.
+- `PinnedDir`: an app's folder held open (`fs_atomic::Dir`) for as long as a deploy or snapshot needs it. `still_in_place` says whether the path is still that folder, `give_to` is `chown -hR` inside it.
+- `put_in_place` renames a saved folder back, or copies it when it is on another disk. `remove_folder` removes a folder by name in its opened parent, so a link there is removed and not followed. `read_plain_file` reads a regular file up to a size, no links.
+- `owner_of_new_app_folder`: what the file manager puts directly into `/srv/apps` goes to `apps`, as before the folder was root's.
+
+## `agent/src/handlers/apps/names.rs`
+
+`refuse_taken_name`: a name an app may be published under. Refused: the panel's own hostname (the configured and the live one), a name whose nginx file was not written by this app, a name another enabled vhost serves (`sites::vhost_serves_name`), `vps-panel.conf` and names starting with `site-`. A site on /domains for the name is what the app is meant to use, so that passes. Asked by `create`, again in the deploy task, and by `set_routing`.
+
+## `agent/src/handlers/apps/previous.rs`
+
+`PreviousVersion`: what an app was before a deploy touched it: the unit, the env file (and for a Docker app its spec) with mode and group, the port, and whether it ran and was enabled. `docker_apps::run_deploy` uses it too.
+
+- `wrote_env`: the env file goes back only when this deploy wrote it and it still holds exactly those bytes. A variable a person saved while the deploy ran stays.
+- `NEW_SETTINGS_KEPT`: the sentence that says a failed redeploy left the new settings in place. It is in the last line of the task, and `src/lib/appRows.ts` reads it to know which settings the panel's own row has to show; `the_panel_knows_the_sentence_that_says_the_new_settings_stay` pins that both files hold the same words.
+- `undo_deploy`: when the app ran before, or the deploy would have moved it to another port, the files, the build and the commit go back and it is started and checked again. Otherwise `stop_new_version`: stopped and disabled, with the unit kept or removed.
+- `put_back`: an app that was stopped stays stopped. When even its settings cannot be written back it is stopped and the message says to deploy it again.
+
+## `agent/src/handlers/apps/after_update.rs`
+
+`AfterUpdate`: whether an updated app is started. An app that was stopped is started by its own Update (`by_hand`) and stays stopped after Update all; one somebody stops while the update runs stays stopped. `stop_again` puts an app back to stopped after a failed start.

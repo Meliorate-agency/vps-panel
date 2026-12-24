@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { createPortal } from "react-dom";
 import styles from "@/components/page.module.css";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
@@ -57,6 +57,9 @@ function inferParentApex(host: string): string | null {
   return labels.slice(1).join(".");
 }
 
+const TASK_CHECK_MS = 5000;
+const MISSED_CHECKS = 3;
+
 export default function PanelHostForm({
   value,
   saveAction,
@@ -78,10 +81,13 @@ export default function PanelHostForm({
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [createParentZone, setCreateParentZone] = useState(true);
   const [issueSsl, setIssueSsl] = useState(true);
+  const [connectionLost, setConnectionLost] = useState(false);
+  const finishedTask = useRef<string | null>(null);
 
   const trimmed = text.trim();
   const dirty = trimmed !== value;
-  const canSave = !pending && phase.kind === "idle" && trimmed.length > 0;
+  const canStart = !pending && (phase.kind === "idle" || phase.kind === "error");
+  const canSave = canStart && trimmed.length > 0;
   const isIssueOnly = !dirty;
   const hasValidCert =
     !!certStatus && certStatus.cert_exists && (certStatus.days_remaining ?? -1) >= 0;
@@ -107,7 +113,7 @@ export default function PanelHostForm({
   };
 
   const onClearClick = () => {
-    if (pending || phase.kind !== "idle") return;
+    if (!canStart) return;
     setPhase({ kind: "confirming", intent: "clear" });
   };
 
@@ -131,18 +137,57 @@ export default function PanelHostForm({
         return;
       }
       if (intent === "clear") setText("");
+      setConnectionLost(false);
       setPhase({ kind: "running", intent, taskId: r.taskId });
     });
   };
 
   const onTaskComplete = (status: "succeeded" | "failed") => {
-    if (phase.kind !== "running") return;
+    if (phase.kind !== "running" || finishedTask.current === phase.taskId) return;
+    finishedTask.current = phase.taskId;
     const intent = phase.intent;
     if (status === "succeeded" && intent === "save" && trimmed.length > 0) {
       void completeAction(trimmed);
     }
     setPhase({ kind: "done", intent, status, taskId: phase.taskId });
   };
+
+  const onTaskCompleteRef = useRef(onTaskComplete);
+  useEffect(() => {
+    onTaskCompleteRef.current = onTaskComplete;
+  });
+
+  const runningTask = phase.kind === "running" ? phase.taskId : null;
+  useEffect(() => {
+    if (!runningTask) return;
+    let stopped = false;
+    let missed = 0;
+    let timer: number | undefined;
+    const check = async () => {
+      try {
+        const r = await fetch(`/api/tasks/${encodeURIComponent(runningTask)}`);
+        if (!r.ok) throw new Error(`task fetch ${r.status}`);
+        const { status } = (await r.json()) as { status: string };
+        if (stopped) return;
+        missed = 0;
+        setConnectionLost(false);
+        if (status === "succeeded" || status === "failed") {
+          onTaskCompleteRef.current(status);
+          return;
+        }
+      } catch {
+        if (stopped) return;
+        missed += 1;
+        if (missed >= MISSED_CHECKS) setConnectionLost(true);
+      }
+      timer = window.setTimeout(check, TASK_CHECK_MS);
+    };
+    timer = window.setTimeout(check, TASK_CHECK_MS);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [runningTask]);
 
   const closeDoneDialog = () => {
     setPhase({ kind: "idle" });
@@ -186,7 +231,10 @@ export default function PanelHostForm({
         <input
           type="text"
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (phase.kind === "error") setPhase({ kind: "idle" });
+          }}
           placeholder="panel.yourdomain.com"
           className={styles.input}
           style={{ flex: 1, minWidth: 280 }}
@@ -212,7 +260,7 @@ export default function PanelHostForm({
           <button
             className={styles.btnGhost}
             onClick={onClearClick}
-            disabled={pending || phase.kind !== "idle"}
+            disabled={!canStart}
           >
             Clear (IP-only mode)
           </button>
@@ -421,6 +469,40 @@ export default function PanelHostForm({
         ) : (
           <div className={styles.muted}>Starting task…</div>
         )}
+        {phase.kind === "running" && connectionLost && (
+          <>
+            <p style={{ marginTop: 12 }}>
+              The connection to the panel was lost. The work goes on without this
+              page. When you are back online, look at the{" "}
+              <a href={`/tasks/${phase.taskId}`}>task</a> to see how it ended.
+              {phase.intent === "save" && (
+                <>
+                  {" "}
+                  The panel may already answer at its new address,{" "}
+                  <a
+                    href={`https://${trimmed}/`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {trimmed}
+                  </a>
+                  .
+                </>
+              )}
+              {phase.intent === "clear" && (
+                <> The panel may already answer only at this server&apos;s IP address.</>
+              )}
+            </p>
+            <div
+              className={styles.actions}
+              style={{ marginTop: 12, justifyContent: "flex-end", display: "flex", gap: 8 }}
+            >
+              <button className={styles.btnGhost} onClick={closeDoneDialog}>
+                Close
+              </button>
+            </div>
+          </>
+        )}
       </ConfirmDialog>
 
       <ConfirmDialog
@@ -462,6 +544,11 @@ export default function PanelHostForm({
                 <li>
                   Until the name&apos;s DNS points to this server, open the panel by
                   this server&apos;s IP address as before; it keeps answering there.
+                </li>
+                <li>
+                  If you use Roundcube webmail and the name changed, open Roundcube
+                  settings on the Apps page, check the mail server name and save.
+                  Until then people may not be able to sign in to webmail.
                 </li>
               </ul>
             )}

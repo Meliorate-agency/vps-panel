@@ -200,6 +200,18 @@ function shortV6(ip: string): string | null {
   }
 }
 
+function mappedV4(short: string): string | null {
+  const m = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(short);
+  if (!m) return null;
+  const [a, b] = [parseInt(m[1], 16), parseInt(m[2], 16)];
+  return [a >> 8, a & 255, b >> 8, b & 255].join(".");
+}
+
+function emailForms(email: string): string[] {
+  const encoded = encodeURIComponent(email).toLowerCase();
+  return [...new Set([email, email.replace("@", "%40"), encoded, encoded.replace(/'/g, "%27")])];
+}
+
 export function parseSubject(kind: unknown, value: unknown): Subject | { error: string } {
   if (kind !== "email" && kind !== "ip") return { error: "Choose email address or IP address." };
   const v = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -207,11 +219,12 @@ export function parseSubject(kind: unknown, value: unknown): Subject | { error: 
     if (v.length > 254 || !EMAIL_RE.test(v)) {
       return { error: "Enter one email address, like name@example.com." };
     }
-    return { kind, value: v, forms: [v] };
+    return { kind, value: v, forms: emailForms(v) };
   }
   const family = v.length <= 45 && !/[%/]/.test(v) ? isIP(v) : 0;
-  if (family === 4) return { kind, value: v, forms: [v] };
   const short = family === 6 ? shortV6(v) : null;
+  const v4 = family === 4 ? v : short && mappedV4(short);
+  if (v4) return { kind, value: v4, forms: [v4, `::ffff:${v4}`] };
   if (!short) return { error: "Enter one IPv4 or IPv6 address, like 203.0.113.87 or 2001:db8::7." };
   return { kind, value: short, forms: [...new Set([short, v])] };
 }
@@ -236,39 +249,80 @@ function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const HEX = /[0-9a-f]/i;
+type Unit = { ch: string; start: number; end: number };
 
-function standsAlone(s: Subject, hay: string, start: number, end: number): boolean {
-  const before = hay[start - 1] ?? "";
-  const before2 = hay[start - 2] ?? "";
-  const after = hay[end] ?? "";
-  const after2 = hay[end + 1] ?? "";
-  if (s.kind === "email") {
-    if (/[a-z0-9._+-]/i.test(before)) return false;
-    if (/[a-z0-9-]/i.test(after)) return false;
-    return !(after === "." && /[a-z0-9]/i.test(after2));
-  }
-  if (isIP(s.value) === 4) {
-    if (/[0-9.]/.test(before) || /[0-9]/.test(after)) return false;
-    return !(after === "." && /[0-9]/.test(after2));
-  }
-  if (HEX.test(before) || HEX.test(after)) return false;
-  if (before === ":" && (before2 === ":" || HEX.test(before2))) return false;
-  if (after === ":" && (after2 === ":" || HEX.test(after2))) return false;
-  return !(after === "." && /[0-9]/.test(after2));
+function unitAt(hay: string, i: number): Unit | null {
+  if (i >= hay.length) return null;
+  const m = /^(?:%|\\x)([0-9a-f]{2})/i.exec(hay.slice(i, i + 4));
+  if (m) return { ch: String.fromCharCode(parseInt(m[1], 16)), start: i, end: i + m[0].length };
+  return { ch: hay[i], start: i, end: i + 1 };
 }
 
-function subjectMatcher(s: Subject) {
-  const pattern = [...s.forms].sort((a, b) => b.length - a.length).map(escapeRe).join("|");
+function unitBefore(hay: string, end: number): Unit | null {
+  for (const width of [4, 3]) {
+    const u = end >= width ? unitAt(hay, end - width) : null;
+    if (u && u.end === end) return u;
+  }
+  return end > 0 ? { ch: hay[end - 1], start: end - 1, end } : null;
+}
+
+function standsAlone(kind: SubjectKind, hay: string, start: number, end: number): boolean {
+  const before = unitBefore(hay, start);
+  const after = unitAt(hay, end);
+  const after2 = after?.ch === "." ? unitAt(hay, after.end) : null;
+  if (kind === "email") {
+    if (before && /[a-z0-9._+-]/i.test(before.ch)) return false;
+    if (before?.ch === "'" && /[a-z0-9]/i.test(unitBefore(hay, before.start)?.ch ?? "")) return false;
+    if (after && /[a-z0-9-]/i.test(after.ch)) return false;
+    return !/[a-z0-9]/i.test(after2?.ch ?? "");
+  }
+  if (before && /[a-z0-9.]/i.test(before.ch)) return false;
+  if (after && /[a-z0-9]/i.test(after.ch)) return false;
+  return !/[0-9]/.test(after2?.ch ?? "");
+}
+
+type Span = { start: number; end: number };
+
+function* v6Spans(hay: string, want: string): Generator<Span> {
+  let u = unitAt(hay, 0);
+  while (u) {
+    const run: Unit[] = [];
+    while (u && /[0-9a-f:.]/i.test(u.ch)) {
+      run.push(u);
+      u = unitAt(hay, u.end);
+    }
+    if (run.length === 0) {
+      u = u && unitAt(hay, u.end);
+      continue;
+    }
+    let from = 0;
+    let to = run.length;
+    const lone = (at: number, next: number) => run[at].ch === "." || (run[at].ch === ":" && to - from >= 2 && run[next].ch !== ":");
+    while (to > from && lone(to - 1, to - 2)) to--;
+    while (to > from && lone(from, from + 1)) from++;
+    const text = run.slice(from, to).map((x) => x.ch).join("");
+    if (text.length <= 45 && isIP(text) === 6 && shortV6(text) === want) yield { start: run[from].start, end: run[to - 1].end };
+  }
+}
+
+function* literalSpans(hay: string, s: Subject): Generator<Span> {
+  const forms = s.kind === "email" ? [...s.forms].sort((a, b) => b.length - a.length) : [s.value];
+  const re = new RegExp(forms.map(escapeRe).join("|"), "gi");
+  for (let m = re.exec(hay); m !== null; m = re.exec(hay)) {
+    const end = m.index + m[0].length;
+    if (standsAlone(s.kind, hay, m.index, end)) yield { start: m.index, end };
+    else re.lastIndex = m.index + 1;
+  }
+}
+
+export function subjectMatcher(s: Subject) {
+  const spans = (hay: string) => (isIP(s.value) === 6 ? v6Spans(hay, s.value) : literalSpans(hay, s));
   const replace = (hay: string, by: string): { text: string; n: number } => {
-    const re = new RegExp(pattern, "gi");
     let out = "";
     let last = 0;
     let n = 0;
-    for (let m = re.exec(hay); m !== null; m = re.exec(hay)) {
-      const end = m.index + m[0].length;
-      if (!standsAlone(s, hay, m.index, end)) continue;
-      out += hay.slice(last, m.index) + by;
+    for (const { start, end } of spans(hay)) {
+      out += hay.slice(last, start) + by;
       last = end;
       n++;
     }
@@ -278,6 +332,14 @@ function subjectMatcher(s: Subject) {
     replace,
     has: (hay: string | null): boolean => hay !== null && replace(hay, "").n > 0,
   };
+}
+
+function auditNeedles(s: Subject): string[] {
+  if (s.kind === "email") return s.forms;
+  if (isIP(s.value) === 4) return [s.value];
+  const groups = s.value.split("::")[0].split(":").slice(0, 6).filter((g) => g !== "0");
+  const longest = groups.reduce((a, b) => (b.length > a.length ? b : a), "");
+  return [longest || ":", ...(longest ? [] : ["%3a"])];
 }
 
 const SAMPLE_COUNT = 20;
@@ -315,7 +377,7 @@ function usersSource(s: Subject): SubjectSource {
 
 function loginsWhere(s: Subject): { where: string; params: string[] } {
   return s.kind === "email"
-    ? { where: "lower(email) IN (?, ?)", params: [s.value, `totp:${s.value}`] }
+    ? { where: "substr(lower(email), instr(email, ':') + 1) = ?", params: [s.value] }
     : { where: `lower(ip) IN (${marks(s.forms.length)})`, params: s.forms };
 }
 
@@ -352,12 +414,13 @@ type AuditHit = {
 };
 
 function* auditHits(s: Subject): Generator<AuditHit> {
-  const where = s.forms
+  const needles = auditNeedles(s);
+  const where = needles
     .map(() => "instr(lower(coalesce(target, '')), ?) > 0 OR instr(lower(coalesce(message, '')), ?) > 0")
     .join(" OR ");
   const rows = db()
     .prepare(`SELECT id, ts, action, target, result, message FROM audit_log WHERE ${where} ORDER BY id DESC`)
-    .iterate(...s.forms.flatMap((f) => [f, f])) as IterableIterator<AuditHit>;
+    .iterate(...needles.flatMap((f) => [f, f])) as IterableIterator<AuditHit>;
   const match = subjectMatcher(s);
   for (const row of rows) {
     if (match.has(row.target) || match.has(row.message)) yield row;
@@ -402,7 +465,7 @@ function eraseLogins(s: Subject): SubjectEraseItem {
 
 function eraseAudit(s: Subject): SubjectEraseItem {
   const by = erasedAs(s);
-  if (s.forms.includes(by)) {
+  if (s.value === by) {
     return {
       id: PANEL_AUDIT,
       ok: true,

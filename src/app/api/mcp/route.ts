@@ -230,6 +230,22 @@ async function dispatch(
   return err(id, ERROR_CODES.METHOD_NOT_FOUND, `unknown method: ${method}`);
 }
 
+async function answer(
+  message: unknown,
+  caller: Caller,
+): Promise<JsonRpcSuccess | JsonRpcError | null> {
+  if (!message || typeof message !== "object" || Array.isArray(message)) {
+    return err(null, ERROR_CODES.INVALID_REQUEST, "not a valid JSON-RPC 2.0 request");
+  }
+  const request = message as JsonRpcRequest;
+  try {
+    return await dispatch(request, caller);
+  } catch (e) {
+    console.error("[mcp] request failed:", e);
+    return err(request.id ?? null, ERROR_CODES.INTERNAL_ERROR, "the request could not be finished");
+  }
+}
+
 export async function POST(req: NextRequest) {
   const auth = authorize(req);
   if (!auth.ok) {
@@ -257,7 +273,7 @@ export async function POST(req: NextRequest) {
     }
     const out: (JsonRpcSuccess | JsonRpcError)[] = [];
     for (const msg of payload) {
-      const r = await dispatch(msg as JsonRpcRequest, auth);
+      const r = await answer(msg, auth);
       if (r) out.push(r);
     }
     if (out.length === 0) {
@@ -266,7 +282,7 @@ export async function POST(req: NextRequest) {
     return Response.json(out);
   }
 
-  const result = await dispatch(payload as JsonRpcRequest, auth);
+  const result = await answer(payload, auth);
   if (!result) {
     return new Response(null, { status: 204 });
   }

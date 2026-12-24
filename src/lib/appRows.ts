@@ -1,6 +1,8 @@
 import "server-only";
-import { agent, type CreateApp } from "./agent";
+import { agent, type CreateApp, type TaskState } from "./agent";
 import { db } from "./db";
+
+const NEW_SETTINGS_KEPT = "The app is stopped and its settings are kept";
 
 export function recordedApp(name: string): { runtime: string; source_dir: string } | null {
   const row = db().prepare(`SELECT runtime, source_dir FROM apps WHERE name = ?`).get(name) as
@@ -32,7 +34,7 @@ function unprovenApps(): Map<string, string[]> {
 export function recordAppDeploy(req: CreateApp, taskId: string): void {
   const conn = db();
   const prev = conn
-    .prepare(`SELECT source_dir, port, subdomain, runtime, ssl_enabled FROM apps WHERE name = ?`)
+    .prepare(`SELECT source_dir, port, subdomain, runtime, ssl_enabled, entrypoint, repo_url FROM apps WHERE name = ?`)
     .get(req.name) as RecordedSlot | undefined;
   const existed = !!prev;
   const earlier = unprovenApps().get(req.name);
@@ -64,52 +66,65 @@ export function recordAppDeploy(req: CreateApp, taskId: string): void {
     prev.port !== req.port ||
     prev.subdomain !== req.subdomain ||
     prev.source_dir !== req.source_dir ||
-    prev.runtime !== req.runtime
+    prev.runtime !== req.runtime ||
+    prev.entrypoint !== (req.exec_start ?? prev.entrypoint) ||
+    prev.repo_url !== (req.repo_url ?? prev.repo_url)
   ) {
     void restoreIfDeployFails(req, prev, taskId);
   }
 }
 
-type RecordedSlot = { source_dir: string; port: number; subdomain: string; runtime: string; ssl_enabled: number };
+type RecordedSlot = {
+  source_dir: string;
+  port: number;
+  subdomain: string;
+  runtime: string;
+  ssl_enabled: number;
+  entrypoint: string | null;
+  repo_url: string | null;
+};
 
 async function restoreIfDeployFails(req: CreateApp, prev: RecordedSlot, taskId: string): Promise<void> {
-  if ((await taskOutcome(taskId)) !== "failed") return;
+  const task = await finishedTask(taskId);
+  if (task?.status !== "failed") return;
+  const kept = !!task.log.at(-1)?.includes(NEW_SETTINGS_KEPT);
   db()
     .prepare(
-      `UPDATE apps SET source_dir = ?, port = ?, subdomain = ?, runtime = ?, ssl_enabled = ?
-        WHERE name = ? AND source_dir = ? AND port = ? AND subdomain = ? AND runtime = ?`,
+      `UPDATE apps SET source_dir = ?, port = ?, subdomain = ?, runtime = ?, ssl_enabled = ?,
+              entrypoint = ?, repo_url = ?
+        WHERE name = ? AND source_dir = ? AND port = ? AND subdomain = ? AND runtime = ?
+          AND entrypoint IS ? AND repo_url IS ?`,
     )
     .run(
-      prev.source_dir,
-      prev.port,
+      kept ? req.source_dir : prev.source_dir,
+      kept ? req.port : prev.port,
       prev.subdomain,
-      prev.runtime,
+      kept ? req.runtime : prev.runtime,
       prev.ssl_enabled,
+      kept ? (req.exec_start ?? prev.entrypoint) : prev.entrypoint,
+      kept ? (req.repo_url ?? prev.repo_url) : prev.repo_url,
       req.name,
       req.source_dir,
       req.port,
       req.subdomain,
       req.runtime,
+      req.exec_start ?? prev.entrypoint,
+      req.repo_url ?? prev.repo_url,
     );
 }
 
-async function taskOutcome(taskId: string): Promise<"succeeded" | "failed" | null> {
+async function finishedTask(taskId: string): Promise<TaskState | null> {
   const deadline = Date.now() + 60 * 60 * 1000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 3000));
-    let status: string;
-    try {
-      status = (await agent.tasks.get(taskId)).status;
-    } catch {
-      continue;
-    }
-    if (status === "succeeded" || status === "failed") return status;
+    const task = await agent.tasks.get(taskId).catch(() => null);
+    if (task?.status === "succeeded" || task?.status === "failed") return task;
   }
   return null;
 }
 
 async function forgetIfDeployFails(name: string, taskId: string): Promise<void> {
-  const outcome = await taskOutcome(taskId);
+  const outcome = (await finishedTask(taskId))?.status;
   const unproven = unprovenApps();
   const isNewest = () => {
     const tasks = unproven.get(name);

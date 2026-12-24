@@ -162,7 +162,7 @@ export const agent = {
       }),
     create: (body: CreateApp) => agentRequest<TaskAccepted>({ method: "POST", path: "/apps", body }),
     delete: (name: string, opts?: { wipe?: boolean }) =>
-      agentRequest<Ok>({
+      agentRequest<Ok & { folder_kept?: string | null }>({
         method: "DELETE",
         path: `/apps/${encodeURIComponent(name)}`,
         query: opts?.wipe ? { wipe: "true" } : undefined,
@@ -322,11 +322,14 @@ export const agent = {
         path: "/system/users",
         body,
       }),
-    deleteUser: (name: string, opts?: { removeHome?: boolean }) =>
+    deleteUser: (name: string, opts?: { removeHome?: boolean; force?: boolean }) =>
       agentRequest<Ok>({
         method: "DELETE",
         path: `/system/users/${encodeURIComponent(name)}`,
-        query: opts?.removeHome ? { remove_home: "true" } : undefined,
+        query: {
+          remove_home: opts?.removeHome ? "true" : undefined,
+          force: opts?.force ? "true" : undefined,
+        },
       }),
     setUserPassword: (name: string, password: string) =>
       agentRequest<Ok>({
@@ -693,7 +696,8 @@ export const agent = {
         path: "/firewall/deny",
         body: { port, proto, ...(force ? { force: true } : {}) },
       }),
-    enable: () => agentRequest<Ok>({ method: "POST", path: "/firewall/enable" }),
+    enable: (sshFrom: "ask" | "anywhere" | "rules") =>
+      agentRequest<Ok>({ method: "POST", path: "/firewall/enable", query: { ssh_from: sshFrom } }),
     setFail2banPolicy: (body: {
       bantime: string;
       findtime: string;
@@ -716,14 +720,19 @@ export const agent = {
 
   ssh: {
     list: (user: string) =>
-      agentRequest<KeyRow[]>({ method: "GET", path: "/ssh/keys", query: { user } }),
+      agentRequest<KeyRow[]>({
+        method: "GET",
+        path: "/ssh/keys",
+        query: { user },
+        timeoutMs: READ_MS,
+      }),
     add: (body: { user: string; key: string; label?: string }) =>
       agentRequest<Ok>({ method: "POST", path: "/ssh/keys", body }),
-    remove: (fp: string, user: string, purgeKeypair?: string) =>
+    remove: (fp: string, user: string, purgeKeypair?: string, force?: boolean) =>
       agentRequest<Ok>({
         method: "DELETE",
         path: `/ssh/keys/${encodeURIComponent(fp)}`,
-        query: { user, purge_keypair: purgeKeypair },
+        query: { user, purge_keypair: purgeKeypair, force: force ? "true" : undefined },
       }),
     getConfig: () => agentRequest<SshServerConfig>({ method: "GET", path: "/ssh/config" }),
     setConfig: (body: {
@@ -745,12 +754,12 @@ export const agent = {
         path: "/ssh/keypair/private",
         query: { user, name },
       }),
-    updatePublicKey: (fp: string, user: string, content: string) =>
+    updatePublicKey: (fp: string, user: string, content: string, force?: boolean) =>
       agentRequest<{ ok: true; fingerprint: string | null }>({
         method: "PUT",
         path: `/ssh/keys/${encodeURIComponent(fp)}/public`,
         query: { user },
-        body: { content },
+        body: { content, force },
       }),
     updatePrivateKey: (user: string, name: string, content: string) =>
       agentRequest<{ ok: true; fingerprint: string | null }>({
@@ -760,30 +769,30 @@ export const agent = {
         body: { content },
       }),
     getAuthorizedKeysFile: (user: string) =>
-      agentRequest<{ content: string }>({
+      agentRequest<{ content: string; seen?: string }>({
         method: "GET",
         path: "/ssh/files/authorized_keys",
         query: { user },
       }),
-    putAuthorizedKeysFile: (user: string, content: string) =>
+    putAuthorizedKeysFile: (user: string, content: string, seen?: string, force?: boolean) =>
       agentRequest<{ ok: true }>({
         method: "PUT",
         path: "/ssh/files/authorized_keys",
         query: { user },
-        body: { content },
+        body: { content, seen, force },
       }),
     getConfigFile: (user: string) =>
-      agentRequest<{ content: string }>({
+      agentRequest<{ content: string; seen?: string }>({
         method: "GET",
         path: "/ssh/files/config",
         query: { user },
       }),
-    putConfigFile: (user: string, content: string) =>
+    putConfigFile: (user: string, content: string, seen?: string) =>
       agentRequest<{ ok: true }>({
         method: "PUT",
         path: "/ssh/files/config",
         query: { user },
-        body: { content },
+        body: { content, seen },
       }),
     generateKeypair: (body: { user: string; name: string }) =>
       agentRequest<{
@@ -871,7 +880,7 @@ export const agent = {
         body,
       }),
     delete: (domain: string) =>
-      agentRequest<Ok>({
+      agentRequest<Ok & { warning?: string }>({
         method: "DELETE",
         path: `/sites/${encodeURIComponent(domain)}`,
       }),
@@ -1602,6 +1611,7 @@ export type ReconcileZoneResp = {
   updated: string[];
   unchanged: string[];
   non_standard_extras: string[];
+  removed?: string[];
 };
 
 export type MailDomainRow = {
@@ -1758,6 +1768,7 @@ export type KeyRow = {
   comment: string;
   keypair_name: string | null;
   authorized: boolean;
+  opens_shell: boolean;
 };
 
 export type CronJobRow = {
@@ -1802,6 +1813,7 @@ export type CreateSite = {
   folder_path?: string | null;
   force_www_redirect: boolean;
   issue_ssl: boolean;
+  replace?: boolean;
 };
 
 export type UpdateSite = {

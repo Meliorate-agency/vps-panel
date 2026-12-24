@@ -48,8 +48,30 @@ pub const SNAPSHOT_PULL_LOCATION: &str = r#"    # Server snapshots: another serv
 
 "#;
 
+pub const TRANSFER_PULL_LOCATION: &str = r#"    location ^~ /api/transfer-pull/ {
+        allow all;
+        if ($request_uri !~ "^/api/transfer-pull/[A-Za-z0-9_-]{22}$") {
+            return 404;
+        }
+        limit_except GET DELETE {
+            deny all;
+        }
+        client_max_body_size 1k;
+        proxy_pass http://127.0.0.1:10000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 3600s;
+    }
+
+"#;
+
 pub fn panel_public_locations() -> String {
-    format!("{PEER_API_LOCATION}{SNAPSHOT_PULL_LOCATION}")
+    format!("{PEER_API_LOCATION}{SNAPSHOT_PULL_LOCATION}{TRANSFER_PULL_LOCATION}")
 }
 
 #[derive(Template)]

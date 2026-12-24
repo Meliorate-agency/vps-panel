@@ -4,6 +4,41 @@ import { agent } from "@/lib/agent";
 import { db } from "@/lib/db";
 import { writeAudit } from "@/lib/audit";
 
+const g = globalThis as { __sslWatched?: Set<string> };
+const watched = (g.__sslWatched ??= new Set<string>());
+
+type SslRow = { domain: string; last_ssl_error: string | null };
+
+export async function settleUnwatchedSsl(rows: SslRow[]): Promise<void> {
+  const open = rows.filter((r) => r.last_ssl_error === null && !watched.has(r.domain));
+  if (open.length === 0) return;
+  let tasks;
+  try {
+    tasks = await agent.tasks.list();
+  } catch {
+    return;
+  }
+  for (const row of open) {
+    if (watched.has(row.domain)) continue;
+    const newest = tasks.find((t) => t.kind === `sites.ssl:${row.domain}`);
+    if (newest && (newest.status === "pending" || newest.status === "running")) {
+      pollSslTaskAndReconcile(row.domain, newest.id, null);
+      continue;
+    }
+    const status = await agent.sites.status(row.domain).catch(() => null);
+    if (!status || status.cert_exists) continue;
+    const log =
+      newest?.status === "failed"
+        ? await agent.tasks.get(newest.id).then((t) => t.log, () => [])
+        : [];
+    const reason = (log[log.length - 1] ?? "The certificate request did not finish. Try again.").slice(0, 500);
+    db()
+      .prepare(`UPDATE sites SET last_ssl_error = ? WHERE domain = ? AND last_ssl_error IS NULL`)
+      .run(reason, row.domain);
+    row.last_ssl_error = reason;
+  }
+}
+
 export function pollSslTaskAndReconcile(
   domain: string,
   taskId: string,
@@ -13,6 +48,7 @@ export function pollSslTaskAndReconcile(
   const MAX_TOTAL_MS = 15 * 60 * 1000;
 
   const started = Date.now();
+  watched.add(domain);
 
   const tick = async (): Promise<void> => {
     if (Date.now() - started > MAX_TOTAL_MS) {
@@ -30,6 +66,7 @@ export function pollSslTaskAndReconcile(
         });
       } catch {
       }
+      watched.delete(domain);
       return;
     }
 
@@ -46,6 +83,7 @@ export function pollSslTaskAndReconcile(
       return;
     }
 
+    watched.delete(domain);
     try {
       if (task.status === "succeeded") {
         db()

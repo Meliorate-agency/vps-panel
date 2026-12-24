@@ -16,6 +16,7 @@ static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const ADDRESS_KEY: &str = "ipv6.address";
 const NEW_DOMAINS_KEY: &str = "ipv6.new_domains";
 const MIGRATED_KEY: &str = "ipv6.migrated";
+const IN_DNS_KEY: &str = "ipv6.address_in_dns";
 const CHECKS_TIMEOUT: Duration = Duration::from_secs(20);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(8);
 const PDNS_CONF: &str = "/etc/powerdns/pdns.conf";
@@ -108,6 +109,34 @@ fn write_settings(panel_db: &crate::db::PanelDb, values: &[(&str, Option<&str>)]
         }
         tx.commit()
     })
+}
+
+pub(crate) fn address_in_dns(panel_db: &crate::db::PanelDb) -> Option<String> {
+    read_setting(panel_db, IN_DNS_KEY).and_then(|a| server_ip::parse_ipv6(&a))
+}
+
+fn address_to_note(noted: Option<&str>, now: Option<&str>, noted_in_dns: Option<bool>) -> Option<String> {
+    match (noted, now) {
+        (None, Some(now)) => Some(now.to_string()),
+        (Some(noted), Some(now)) if noted != now && noted_in_dns == Some(false) => Some(now.to_string()),
+        _ => None,
+    }
+}
+
+async fn note_address_in_dns(state: &AppState, facts: &Ipv6Facts) -> Option<String> {
+    let now = facts.address();
+    let noted = address_in_dns(&state.panel_db);
+    let left = noted.clone().filter(|noted| now.as_ref().is_some_and(|now| now != noted));
+    let noted_in_dns = match &left {
+        Some(old) => dns::any_aaaa_for(state, std::slice::from_ref(old)).await,
+        None => None,
+    };
+    if let Some(a) = address_to_note(noted.as_deref(), now.as_deref(), noted_in_dns) {
+        if let Err(e) = write_settings(&state.panel_db, &[(IN_DNS_KEY, Some(&a))]) {
+            tracing::warn!(error = %e, "could not note the IPv6 address used in DNS");
+        }
+    }
+    left.filter(|_| noted_in_dns == Some(true))
 }
 
 fn wanted_address(raw: &str, on_interfaces: &[String]) -> AgentResult<String> {
@@ -214,6 +243,13 @@ fn status_notes(facts: &Ipv6Facts, zones: &ZoneCounts) -> Vec<String> {
     notes
 }
 
+fn moved_note(old: &str, now: &str) -> String {
+    format!(
+        "The IPv6 address of this server changed from {old} to {now}, and the DNS records of your domains still name the old one. \
+         Choose {now} as the address and save to move them, or press Reconcile on a domain's page to move one domain."
+    )
+}
+
 async fn build_status(state: &AppState) -> Ipv6Status {
     let (facts, devices) = tokio::join!(
         server_ip::ipv6_facts(&state.panel_db, &state.config.panel_host),
@@ -228,11 +264,17 @@ async fn build_status(state: &AppState) -> Ipv6Status {
             note: candidate_note(addr, &facts),
         })
         .collect();
-    let (counts, zones_error) = match dns::zone_ipv6_states(state, &facts.own()).await {
+    let left = note_address_in_dns(state, &facts).await;
+    let mut own_v6 = facts.own();
+    own_v6.extend(left.clone());
+    let (counts, zones_error) = match dns::zone_ipv6_states(state, &own_v6).await {
         Ok(zones) => (zone_counts(&zones), None),
         Err(e) => (ZoneCounts::default(), Some(e)),
     };
     let mut notes = status_notes(&facts, &counts);
+    if let (Some(old), Some(now)) = (&left, &address) {
+        notes.push(moved_note(old, now));
+    }
     if let Some(e) = zones_error {
         notes.push(format!("The DNS zones could not be read: {e}."));
     }
@@ -286,10 +328,18 @@ pub async fn put_settings(
         ..before.clone()
     };
     let (old, new) = (before.address(), after.address());
+    let left = address_in_dns(&state.panel_db)
+        .filter(|a| address.is_some() && new.as_ref().is_some_and(|new| new != a));
+    let moving = old != new || left.is_some();
+    if let Some(a) = new.as_deref().filter(|_| moving) {
+        values.push((IN_DNS_KEY, Some(a)));
+    }
 
     let mut moved = false;
-    if old != new {
-        let zones = dns::zone_ipv6_states(&state, &before.own()).await?;
+    if moving {
+        let mut before_own = before.own();
+        before_own.extend(left);
+        let zones = dns::zone_ipv6_states(&state, &before_own).await?;
         let on: Vec<String> = zones.iter().filter(|(_, z)| z.enabled).map(|(n, _)| n.clone()).collect();
         if new.is_none() && !on.is_empty() {
             return Err(refuse_clearing(on.len()));
@@ -297,11 +347,7 @@ pub async fn put_settings(
         if !on.is_empty() {
             let facts4 = server_ip::ipv4_facts(&state.config.panel_host).await;
             let mut own: OwnAddrs = dns::own_addrs_from(&after, &facts4);
-            for a in before.own() {
-                if !own.own_v6.contains(&a) {
-                    own.own_v6.push(a);
-                }
-            }
+            own.also_v6(before_own);
             let previous: Vec<(&str, Option<String>)> = values
                 .iter()
                 .map(|(key, _)| (*key, read_setting(&state.panel_db, key)))
@@ -330,7 +376,7 @@ pub async fn put_settings(
         write_settings(&state.panel_db, &values)?;
     }
     drop(_guard);
-    if old != new {
+    if moving || before.chosen() != after.chosen() {
         tokio::spawn(crate::handlers::mail_ip::ensure_at_startup(state.clone()));
     }
     Ok(Json(build_status(&state).await))
@@ -712,7 +758,8 @@ async fn domain_ipv6(state: &AppState, zone: &str) -> AgentResult<DomainIpv6> {
         server_ip::ipv4_facts(&state.config.panel_host),
         server_ip::ipv6_devices(),
     );
-    let own = dns::own_addrs_from(&facts, &facts4);
+    let mut own = dns::own_addrs_from(&facts, &facts4);
+    own.also_v6(address_in_dns(&state.panel_db));
     let view = dns::zone_ipv6_view(state, zone, &own).await?;
     let checks = zone_checks(state, &view, &facts, &devices).await;
     let panel_host = server_ip::panel_host_now(&state.config.panel_host).await;
@@ -745,7 +792,7 @@ pub async fn put_zone(
 ) -> AgentResult<Json<DomainIpv6>> {
     let zone = zone_name(&name);
     let guard = LOCK.lock().await;
-    let own = dns::own_addrs(&state).await;
+    let own = dns::own_addrs_moving(&state).await;
     let view = dns::zone_ipv6_view(&state, &zone, &own).await?;
     if body.enabled && own.v6.is_none() {
         return Err(AgentError::Conflict(format!(
@@ -796,6 +843,8 @@ fn migration_decision(
 }
 
 pub async fn migrate_at_startup(state: AppState) {
+    let facts = server_ip::ipv6_facts(&state.panel_db, &state.config.panel_host).await;
+    note_address_in_dns(&state, &facts).await;
     if read_setting(&state.panel_db, MIGRATED_KEY).is_some() {
         return;
     }
@@ -804,6 +853,19 @@ pub async fn migrate_at_startup(state: AppState) {
     for attempt in 0..TRIES {
         let facts = server_ip::ipv6_facts(&state.panel_db, &state.config.panel_host).await;
         let published = facts.usable();
+        if published.is_none() && facts.on_interfaces.is_empty() {
+            let read = server_ip::read_ipv6s_on_interfaces().await.is_some();
+            let named_here = match &facts.published {
+                Some(a) => dns::any_aaaa_for(&state, std::slice::from_ref(a)).await,
+                None => Some(false),
+            };
+            if !read || named_here != Some(false) {
+                if attempt + 1 < TRIES {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                continue;
+            }
+        }
         let aaaa_published = match &published {
             Some(a) => dns::any_aaaa_for(&state, std::slice::from_ref(a)).await,
             None => None,
@@ -819,7 +881,7 @@ pub async fn migrate_at_startup(state: AppState) {
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
     let Some(on) = decided else {
-        tracing::warn!("IPv6 default for new domains not decided: MariaDB not reachable; trying again at the next start");
+        tracing::warn!("IPv6 default for new domains not decided yet; trying again at the next start");
         return;
     };
     let stamp = chrono::Utc::now().to_rfc3339();
@@ -871,6 +933,20 @@ mod tests {
         assert_eq!(migration_decision(None, None, Some(false), false), Some(false));
         assert_eq!(migration_decision(None, None, Some(true), false), None);
         assert_eq!(migration_decision(None, None, Some(true), true), Some(false));
+    }
+
+    #[test]
+    fn the_address_in_dns_is_kept_until_no_record_names_it() {
+        let (a, b) = ("2001:db8:1::1", "2001:db8:2::1");
+        assert_eq!(address_to_note(None, Some(a), None).as_deref(), Some(a));
+        assert_eq!(address_to_note(None, None, None), None);
+        assert_eq!(address_to_note(Some(a), Some(a), None), None);
+        assert_eq!(address_to_note(Some(a), None, None), None);
+        assert_eq!(address_to_note(Some(a), Some(b), Some(true)), None);
+        assert_eq!(address_to_note(Some(a), Some(b), None), None);
+        assert_eq!(address_to_note(Some(a), Some(b), Some(false)).as_deref(), Some(b));
+        let note = moved_note(a, b);
+        assert!(note.contains("changed from 2001:db8:1::1 to 2001:db8:2::1"), "{note}");
     }
 
     #[test]

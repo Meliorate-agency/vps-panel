@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useActionState, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import styles from "@/components/page.module.css";
+import { useFormActionState } from "@/lib/useFormActionState";
 
 type Result = { ok: true } | { ok: false; error: string };
 
@@ -15,7 +16,7 @@ export default function BeforeRestartForm({
   commands: string[];
   action: (prev: Result | null, fd: FormData) => Promise<Result>;
 }) {
-  const [state, formAction, pending] = useActionState<Result | null, FormData>(action, null);
+  const [state, formAction, pending, formRef] = useFormActionState<Result | null>(action, null);
   const [value, setValue] = useState(initialValue);
 
   useEffect(() => {
@@ -27,7 +28,7 @@ export default function BeforeRestartForm({
   const choices = initialValue && !commands.includes(initialValue) ? [initialValue, ...commands] : commands;
 
   return (
-    <form action={formAction}>
+    <form action={formAction} ref={formRef}>
       <label className={styles.field} style={{ marginBottom: 8 }}>
         Command
         <select
@@ -44,7 +45,7 @@ export default function BeforeRestartForm({
           ))}
         </select>
         <span className={styles.muted} style={{ fontSize: 12, marginTop: 4 }}>
-          If it fails, the app is not restarted and the previous version is put back. The
+          If it fails, the previous version is put back and the app is started on it again. The
           previous version keeps running while the command runs, and changes the command made
           to a database are not undone, so a migration has to work with both versions. The
           choices are the approved commands on the <Link href="/ai-agent">MCP page</Link>.

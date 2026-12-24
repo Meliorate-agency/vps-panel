@@ -1,4 +1,5 @@
 use crate::error::{AgentError, AgentResult};
+use crate::handlers::apps;
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
@@ -23,6 +24,15 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 1800;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_LINES: usize = 20_000;
+const MAX_ENV_BYTES: usize = 96 * 1024;
+const ENV_VAR: &str = "VPS_PANEL_APP_ENV";
+const PANEL_ENV_DIR: &str = "/etc/vps-panel/apps/";
+const CODE_LOADING_NAMES: &[&str] = &[
+    "PATH", "ENV", "SHELL", "SHELLOPTS", "IFS", "PS0", "PS1", "PS4", "PROMPT_COMMAND", "HOME", "CDPATH",
+    "NODE_OPTIONS", "NODE_PATH", "RUBYOPT", "RUBYLIB", "PAGER", "MANPAGER", "EDITOR", "VISUAL", "LESSOPEN",
+    "JAVA_TOOL_OPTIONS",
+];
+const CODE_LOADING_PREFIXES: &[&str] = &["LD_", "BASH_", "GIT_", "PYTHON", "PERL"];
 
 enum Frame {
     Out(String),
@@ -86,7 +96,7 @@ fn home_of(user: &str) -> AgentResult<String> {
     let entry = nix::unistd::User::from_name(user)
         .map_err(|e| AgentError::Other(anyhow::anyhow!("getpwnam: {e}")))?
         .ok_or_else(|| AgentError::Invalid(format!("no such user: {user}")))?;
-    Ok(entry.dir.to_string_lossy().into_owned())
+    Ok(apps::home_for(&entry.dir.to_string_lossy()))
 }
 
 #[cfg(not(unix))]
@@ -94,23 +104,91 @@ fn home_of(_user: &str) -> AgentResult<String> {
     Ok("/root".to_string())
 }
 
-fn build_script(command: &str, env_files: &[String], run_as: Option<(&str, &str)>) -> String {
-    let mut script = String::new();
-    for f in env_files {
-        script.push_str(&format!("set -a; . {}; set +a\n", shell_quote(f)));
-    }
+fn build_script(command: &str, run_as: Option<(&str, &str)>) -> String {
+    let load = format!("eval \"${ENV_VAR}\"; unset {ENV_VAR}");
     match run_as {
-        None => script.push_str(command),
-        Some((user, home)) => {
-            script.push_str(&format!(
-                "exec runuser -u {} -p -- env HOME={} bash -lc {}\n",
-                shell_quote(user),
-                shell_quote(home),
-                shell_quote(&format!("umask 022; {command}")),
-            ));
+        None => format!("{load}\n{command}"),
+        Some((user, home)) => format!(
+            "exec runuser -u {} -p -- env HOME={} bash -lc {}\n",
+            shell_quote(user),
+            shell_quote(home),
+            shell_quote(&format!("{load}; umask 022; {command}")),
+        ),
+    }
+}
+
+#[derive(Default)]
+struct LoadedEnv {
+    exports: String,
+    loaded: Vec<String>,
+    skipped: Vec<String>,
+}
+
+fn panel_env_app(file: &str) -> Option<&str> {
+    file.strip_prefix(PANEL_ENV_DIR)?
+        .strip_suffix(".env")
+        .filter(|name| crate::validate::validate_name(name).is_ok())
+}
+
+fn loads_code(key: &str) -> bool {
+    CODE_LOADING_NAMES.contains(&key) || CODE_LOADING_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+fn add_env_file(env: &mut LoadedEnv, file: &str, body: &str, docker: Option<bool>, as_root: bool) {
+    let pairs = match docker {
+        Some(docker) => apps::parse_app_env(body, docker),
+        None => apps::parse_unit_env_file(&plain_dotenv(body)),
+    };
+    let mut exports = String::new();
+    for kv in pairs {
+        if (docker.is_none() || as_root) && loads_code(&kv.key) {
+            continue;
+        }
+        exports.push_str(&format!("export {}={}\n", kv.key, shell_quote(&kv.value.replace('\0', ""))));
+    }
+    if env.exports.len() + exports.len() > MAX_ENV_BYTES {
+        env.skipped.push(format!("{file} (too large)"));
+        return;
+    }
+    env.exports.push_str(&exports);
+    env.loaded.push(file.to_string());
+}
+
+fn plain_dotenv(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for line in body.lines() {
+        let own = line.trim_start().strip_prefix("export ").map_or(line, str::trim_start);
+        let unquoted = own
+            .split_once('=')
+            .filter(|(key, value)| apps::is_valid_env_key(key.trim()) && !value.trim_start().starts_with(['"', '\'']))
+            .and_then(|(_, value)| value.find(" #").map(|at| own.len() - value.len() + at));
+        out.push_str(unquoted.map_or(own, |at| &own[..at]));
+        out.push('\n');
+    }
+    out
+}
+
+fn load_env_files(files: &[String], as_root: bool) -> LoadedEnv {
+    let mut env = LoadedEnv::default();
+    for file in files {
+        let path = std::path::Path::new(file);
+        if !path.is_file() {
+            continue;
+        }
+        let app = panel_env_app(file);
+        if as_root && app.is_none() {
+            env.skipped.push(format!("{file} (an app can write it, so it is not used as root)"));
+            continue;
+        }
+        match apps::read_plain_file(path, MAX_ENV_BYTES as u64) {
+            Some(body) => {
+                let docker = app.map(super::docker_apps::is_docker_app);
+                add_env_file(&mut env, file, &String::from_utf8_lossy(&body), docker, as_root);
+            }
+            None => env.skipped.push(format!("{file} (it cannot be read)")),
         }
     }
-    script
+    env
 }
 
 pub async fn exec(axum::Json(req): axum::Json<ExecReq>) -> AgentResult<Response> {
@@ -144,28 +222,21 @@ pub async fn exec(axum::Json(req): axum::Json<ExecReq>) -> AgentResult<Response>
         }
     };
 
-    let mut env_files = Vec::new();
-    for f in &req.env_files {
-        if tokio::fs::metadata(f)
-            .await
-            .map(|m| m.is_file())
-            .unwrap_or(false)
-        {
-            env_files.push(f.clone());
-        }
-    }
+    let env = load_env_files(&req.env_files, run_as.is_none());
 
     let mut preamble: Vec<Frame> = Vec::new();
     if let Some((user, _)) = &run_as {
         preamble.push(Frame::Notice(format!("running as {user}")));
     }
-    if !env_files.is_empty() {
-        preamble.push(Frame::Notice(format!("loaded env: {}", env_files.join(", "))));
+    if !env.loaded.is_empty() {
+        preamble.push(Frame::Notice(format!("loaded env: {}", env.loaded.join(", "))));
+    }
+    if !env.skipped.is_empty() {
+        preamble.push(Frame::Notice(format!("env not loaded: {}", env.skipped.join(", "))));
     }
 
     let script = build_script(
         &req.command,
-        &env_files,
         run_as.as_ref().map(|(u, h)| (u.as_str(), h.as_str())),
     );
 
@@ -182,6 +253,7 @@ pub async fn exec(axum::Json(req): axum::Json<ExecReq>) -> AgentResult<Response>
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("DEBIAN_FRONTEND", "noninteractive")
+        .env(ENV_VAR, &env.exports)
         .kill_on_drop(true);
     if run_as.is_some() {
         for name in crate::exec::AGENT_SECRET_ENV {
@@ -351,32 +423,65 @@ mod tests {
         assert!(sneaky.contains(r#"a\"b\nc"#));
     }
 
-    #[test]
-    fn env_files_are_sourced_before_the_command() {
-        let s = build_script("npm run db:migrate", &["/etc/app.env".into()], None);
-        assert!(s.starts_with("set -a; . '/etc/app.env'; set +a\n"));
-        assert!(s.trim_end().ends_with("npm run db:migrate"));
+    fn run_with(exports: &str, command: &str) -> String {
+        let out = std::process::Command::new("bash")
+            .args(["-c", &build_script(command, None)])
+            .env(ENV_VAR, exports)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     #[test]
-    fn run_as_sources_env_as_root_then_drops_privileges() {
-        let s = build_script(
-            "npm run db:migrate",
-            &["/etc/vps-panel/apps/x.env".into()],
-            Some(("apps", "/srv/apps")),
-        );
-        let source_at = s.find("set -a").unwrap();
-        let runuser_at = s.find("runuser").unwrap();
-        assert!(source_at < runuser_at);
-        assert!(s.contains("runuser -u 'apps' -p -- env HOME='/srv/apps'"));
+    fn env_files_are_read_as_data_before_the_command_owner_2026_12_23() {
+        let mut env = LoadedEnv::default();
+        let body = "A=$(echo ran)\nB='it'\\''s'\nC=\"two\nlines\"\n";
+        add_env_file(&mut env, "/etc/vps-panel/apps/x.env", body, Some(false), true);
+        assert_eq!(env.loaded, ["/etc/vps-panel/apps/x.env"]);
+        let shown = run_with(&env.exports, "printf '%s|%s' \"$A\" \"$C\"; echo \"|${VPS_PANEL_APP_ENV-unset}\"");
+        assert_eq!(shown, "$(echo ran)|two\nlines|unset\n");
+        assert!(run_with("", "echo fine").contains("fine"));
+    }
+
+    #[test]
+    fn run_as_drops_privileges_before_the_env_is_loaded_owner_2026_12_23() {
+        let s = build_script("npm run db:migrate", Some(("apps", "/srv/apps")));
+        assert!(s.starts_with("exec runuser -u 'apps' -p -- env HOME='/srv/apps' bash -lc '"));
+        assert!(s.find("runuser").unwrap() < s.find("eval").unwrap());
         assert!(s.contains("umask 022; npm run db:migrate"));
     }
 
     #[test]
-    fn shell_metacharacters_in_paths_and_users_are_quoted() {
-        let s = build_script("ls", &["/tmp/a'b; rm -rf /".into()], None);
-        assert!(s.contains(r"'/tmp/a'\''b; rm -rf /'"));
-        assert!(!s.contains("; rm -rf /;"));
+    fn a_project_env_file_gives_values_and_never_loads_code() {
+        let mut env = LoadedEnv::default();
+        let body = "export A=1\nB=two # note\nC=\"x # y\"\nLD_PRELOAD=/tmp/x.so\nPATH=/tmp\nNODE_OPTIONS=-r x\nURL=http://a/#b\n";
+        add_env_file(&mut env, "/srv/apps/x/.env", body, None, false);
+        assert_eq!(env.exports, "export A='1'\nexport B='two'\nexport C='x # y'\nexport URL='http://a/#b'\n");
+
+        let mut own = LoadedEnv::default();
+        add_env_file(&mut own, "/etc/vps-panel/apps/x.env", "NODE_OPTIONS=--max-old-space-size=512\n", Some(false), false);
+        assert_eq!(own.exports, "export NODE_OPTIONS='--max-old-space-size=512'\n");
+    }
+
+    #[test]
+    fn as_root_only_the_panel_s_own_env_files_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join(".env");
+        std::fs::write(&project, "A=1\n").unwrap();
+        let files = [project.display().to_string(), "/nowhere/.env".to_string()];
+        let as_root = load_env_files(&files, true);
+        assert!(as_root.exports.is_empty());
+        assert_eq!((as_root.loaded.len(), as_root.skipped.len()), (0, 1));
+        assert_eq!(load_env_files(&files, false).exports, "export A='1'\n");
+        assert_eq!(panel_env_app("/etc/vps-panel/apps/shop.env"), Some("shop"));
+        assert_eq!(panel_env_app("/etc/vps-panel/apps/../../x.env"), None);
+    }
+
+    #[test]
+    fn shell_metacharacters_in_commands_and_users_are_quoted() {
+        let s = build_script("echo 'a'", Some(("a'b; rm -rf /", "/tmp")));
+        assert!(s.contains(r"'a'\''b; rm -rf /'"));
+        assert!(s.contains(r"echo '\''a"));
     }
 
     #[test]

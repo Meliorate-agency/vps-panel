@@ -7,12 +7,13 @@ import styles from "@/components/page.module.css";
 import { useFormActionState } from "@/lib/useFormActionState";
 
 type Result = { ok: true } | { ok: false; error: string };
+type DeleteResult = { ok: true } | { ok: false; error: string; needsForce?: boolean };
 
 type Props = {
   name: string;
   home: string;
   resetAction: (prev: Result | null, fd: FormData) => Promise<Result>;
-  deleteAction: (removeHome: boolean) => Promise<Result>;
+  deleteAction: (removeHome: boolean, force: boolean) => Promise<DeleteResult>;
 };
 
 export default function SystemUserActions({
@@ -47,14 +48,16 @@ export default function SystemUserActions({
   const [removeHome, setRemoveHome] = useState(false);
   const [deletePending, startDelete] = useTransition();
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteAnyway, setDeleteAnyway] = useState(false);
 
   const onConfirmDelete = () => {
     setDeleteError(null);
     startDelete(async () => {
       try {
-        const res = await deleteAction(removeHome);
+        const res = await deleteAction(removeHome, deleteAnyway);
         if (!res.ok) {
           setDeleteError(res.error);
+          setDeleteAnyway(res.needsForce === true);
           return;
         }
         router.refresh();
@@ -87,6 +90,7 @@ export default function SystemUserActions({
           className={styles.btnDanger}
           onClick={() => {
             setDeleteError(null);
+            setDeleteAnyway(false);
             setRemoveHome(false);
             setDeleteOpen(true);
           }}
@@ -198,7 +202,7 @@ export default function SystemUserActions({
       <ConfirmDialog
         open={deleteOpen}
         title={`Delete Linux user ${name}?`}
-        confirmLabel={deletePending ? "Deleting..." : "Delete user"}
+        confirmLabel={deleteAnyway ? "Delete anyway" : "Delete user"}
         cancelLabel="Cancel"
         tone="danger"
         pending={deletePending}

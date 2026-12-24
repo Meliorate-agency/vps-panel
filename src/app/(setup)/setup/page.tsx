@@ -34,8 +34,8 @@ export default async function SetupPage() {
   const sshConfig = await agent.ssh.getConfig().catch(() => null);
   const rootKeyCount = await agent.ssh
     .list("root")
-    .then((rows) => rows.length)
-    .catch(() => 0);
+    .then((rows) => rows.filter((k) => k.opens_shell && !k.keypair_name).length)
+    .catch(() => null);
 
   return (
     <Wizard

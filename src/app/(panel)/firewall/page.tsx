@@ -1,5 +1,6 @@
 import { agent } from "@/lib/agent";
 import Table from "@/components/Table/Table";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import PendingButton from "@/components/PendingButton/PendingButton";
 import ActionForm from "@/components/ActionForm/ActionForm";
@@ -18,6 +19,7 @@ import {
   setFail2banPolicyAction,
 } from "@/server-actions/setup";
 import ConfirmSubmitButton from "@/components/ConfirmSubmitButton/ConfirmSubmitButton";
+import EnableUfwForm from "./EnableUfwForm";
 import PortForm from "./PortForm";
 import JailsTable from "./JailsTable";
 import Fail2banPolicyForm from "./Fail2banPolicyForm";
@@ -38,7 +40,7 @@ export default async function FirewallPage() {
   await requireSession();
   const [status, jails, fail2banPolicy] = await Promise.all([
     agent.firewall.status().catch(() => null),
-    agent.firewall.jails().catch(() => []),
+    agent.firewall.jails().catch(() => null),
     getFail2banPolicy(),
   ]);
 
@@ -62,14 +64,12 @@ export default async function FirewallPage() {
             />
           </span>
           {status && !status.ufw_enabled && (
-            <ActionForm action={enableUfwAction}>
-              <button type="submit" className={styles.btn}>Enable UFW</button>
-            </ActionForm>
+            <EnableUfwForm action={enableUfwAction} />
           )}
         </div>
         {status && !status.ufw_enabled && (
           <div className={styles.subtitle} style={{ marginTop: 4 }}>
-            UFW is inactive — added rules below are queued but will not take effect until you enable it. Enabling auto-allows the port SSH listens on.
+            UFW is inactive. The rules below are saved but do nothing until you enable it. When no rule lets SSH in, enabling opens the SSH port for everyone; when a rule lets only some addresses in, you are asked first.
           </div>
         )}
         {(status?.warnings ?? []).map((w) => (
@@ -97,38 +97,42 @@ export default async function FirewallPage() {
         <div className={styles.subtitle} style={{ marginBottom: 10 }}>
           Sockets currently bound on this machine. Public means reachable on a non-loopback address.
         </div>
-        <Table
-          scrollX="always"
-          maxRows={12}
-          columns={[
-            { key: "port", label: "Port", width: "90px" },
-            { key: "proto", label: "Proto", width: "80px" },
-            { key: "address", label: "Bound to", width: "220px" },
-            { key: "exposure", label: "Exposure", width: "110px" },
-            { key: "process", label: "Process", width: "320px" },
-          ]}
-          rows={[...(status?.listening_ports ?? [])]
-            .sort((a, b) => {
-              if (a.port !== b.port) return a.port - b.port;
-              return a.proto.localeCompare(b.proto);
-            })
-            .map((p) => ({
-              port: <strong className={styles.code}>{p.port}</strong>,
-              proto: <StatusBadge text={p.proto} tone="muted" />,
-              address: <span className={styles.code}>{p.address}</span>,
-              exposure: isLoopback(p.address) ? (
-                <StatusBadge text="local" tone="muted" />
-              ) : (
-                <StatusBadge text="public" tone="warn" />
-              ),
-              process: p.process ? (
-                <span className={styles.code}>{p.process}</span>
-              ) : (
-                <span className={styles.muted}>—</span>
-              ),
-            }))}
-          empty="No listening sockets detected."
-        />
+        {!status ? (
+          <ReadFailed what="The open ports" />
+        ) : (
+          <Table
+            scrollX="always"
+            maxRows={12}
+            columns={[
+              { key: "port", label: "Port", width: "90px" },
+              { key: "proto", label: "Proto", width: "80px" },
+              { key: "address", label: "Bound to", width: "220px" },
+              { key: "exposure", label: "Exposure", width: "110px" },
+              { key: "process", label: "Process", width: "320px" },
+            ]}
+            rows={[...status.listening_ports]
+              .sort((a, b) => {
+                if (a.port !== b.port) return a.port - b.port;
+                return a.proto.localeCompare(b.proto);
+              })
+              .map((p) => ({
+                port: <strong className={styles.code}>{p.port}</strong>,
+                proto: <StatusBadge text={p.proto} tone="muted" />,
+                address: <span className={styles.code}>{p.address}</span>,
+                exposure: isLoopback(p.address) ? (
+                  <StatusBadge text="local" tone="muted" />
+                ) : (
+                  <StatusBadge text="public" tone="warn" />
+                ),
+                process: p.process ? (
+                  <span className={styles.code}>{p.process}</span>
+                ) : (
+                  <span className={styles.muted}>-</span>
+                ),
+              }))}
+            empty="No listening sockets detected."
+          />
+        )}
       </div>
 
       <div className={styles.section}>
@@ -207,12 +211,18 @@ export default async function FirewallPage() {
           >
             Active jails
           </h3>
-          <JailsTable
-            jails={jails}
-            unbanIpAction={unbanIpAction}
-            unbanAllAction={unbanAllAction}
-            fetchFailedByIp={fetchFailedByIpAction}
-          />
+          {status && !status.fail2ban_active ? (
+            <div className={styles.empty}>fail2ban is stopped, so there are no active jails.</div>
+          ) : jails ? (
+            <JailsTable
+              jails={jails}
+              unbanIpAction={unbanIpAction}
+              unbanAllAction={unbanAllAction}
+              fetchFailedByIp={fetchFailedByIpAction}
+            />
+          ) : (
+            <ReadFailed what="The jails" />
+          )}
         </div>
       </div>
     </div>

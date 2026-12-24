@@ -42,7 +42,8 @@ async function resolveServerAddress(): Promise<ServerAddress> {
   }
 
   const domain = await reverseLookup(host);
-  return { domain, ip: host };
+  if (host.includes(":") || isPublicIpv4(host)) return { domain, ip: host };
+  return { domain, ip: pickServerIpv4([], interfaceIpv4s()) ?? (await fetchPublicIp()) };
 }
 
 function interfaceIpv4s(): string[] {

@@ -1,8 +1,9 @@
 import Link from "next/link";
-import { agent, type MailAliasRow, type MailDomainRow } from "@/lib/agent";
+import { agent } from "@/lib/agent";
 import { db } from "@/lib/db";
 import { mailboxDomains } from "@/lib/mailboxDomains";
 import ConfirmDeleteButton from "@/components/ConfirmDeleteButton/ConfirmDeleteButton";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import Table from "@/components/Table/Table";
 import TypedConfirmButton from "@/components/TypedConfirmButton/TypedConfirmButton";
@@ -37,7 +38,7 @@ export default async function MailboxesPage() {
   const [mailboxResp, sysinfo, recipes, aliases, mailDomains, mailIp] = await Promise.all([
     agent.mail
       .listMailboxes()
-      .then<MailboxListShape>((r: unknown) => {
+      .then<MailboxListShape | null>((r: unknown) => {
         if (Array.isArray(r)) return { server: "", mailboxes: r as MailboxListShape["mailboxes"] };
         if (
           r !== null &&
@@ -46,17 +47,17 @@ export default async function MailboxesPage() {
         ) {
           return r as MailboxListShape;
         }
-        return { server: "", mailboxes: [] };
+        return null;
       })
-      .catch<MailboxListShape>(() => ({ server: "", mailboxes: [] })),
+      .catch(() => null),
     agent.sysinfo().catch(() => null),
     agent.quickInstall.list().catch(() => null),
-    agent.mail.listAliases().catch((): MailAliasRow[] => []),
-    agent.mail.listDomains().catch((): MailDomainRow[] => []),
+    agent.mail.listAliases().catch(() => null),
+    agent.mail.listDomains().catch(() => null),
     agent.mail.ipSettings().catch(() => null),
   ]);
 
-  const { server, mailboxes } = mailboxResp;
+  const { server, mailboxes } = mailboxResp ?? { server: "", mailboxes: [] };
   const mailboxEmails = new Set(mailboxes.map((m) => m.email.toLowerCase()));
 
   const usageEntries = await Promise.all(
@@ -139,93 +140,97 @@ export default async function MailboxesPage() {
         </div>
       )}
 
-      <MailboxTable
-        rows={mailboxes.map((m): MailboxRow => {
-          const usedBytes = bytesByEmail.get(m.email) ?? 0;
-          const usedMb = usedBytes / (1024 * 1024);
-          const usedMbCeil = Math.ceil(usedMb);
-          return {
-            id: m.id,
-            domain: m.email.slice(m.email.indexOf("@") + 1).toLowerCase(),
-            cells: {
-              email: (
-                <div>
-                  <span className={styles.code}>{m.email}</span>
-                  <div className={local.mobileQuota}>
-                    {renderQuotaCell(usedMb, m.quota_mb)}
+      {!mailboxResp ? (
+        <ReadFailed what="The mailboxes" />
+      ) : (
+        <MailboxTable
+          rows={mailboxes.map((m): MailboxRow => {
+            const usedBytes = bytesByEmail.get(m.email) ?? 0;
+            const usedMb = usedBytes / (1024 * 1024);
+            const usedMbCeil = Math.ceil(usedMb);
+            return {
+              id: m.id,
+              domain: m.email.slice(m.email.indexOf("@") + 1).toLowerCase(),
+              cells: {
+                email: (
+                  <div>
+                    <span className={styles.code}>{m.email}</span>
+                    <div className={local.mobileQuota}>
+                      {renderQuotaCell(usedMb, m.quota_mb)}
+                    </div>
                   </div>
-                </div>
-              ),
-              quota: renderQuotaCell(usedMb, m.quota_mb),
-              copy: <CopyMailboxConfig email={m.email} server={server} />,
-              actions: (
-                <>
-                  <div className={local.desktopActions}>
-                    {webmailUrl ? (
-                      <a
-                        href={`${webmailUrl}/?_user=${encodeURIComponent(m.email)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className={styles.btnGhost}
-                        title={`Open Roundcube for ${m.email}`}
-                        aria-label={`Open Roundcube for ${m.email}`}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          padding: "6px 8px",
-                        }}
-                      >
-                        <EmailIcon />
-                      </a>
-                    ) : (
-                      <span
-                        className={local.webmailOff}
-                        role="img"
-                        title={webmailOffTitle}
-                        aria-label={webmailOffTitle}
-                      >
-                        <EmailIcon />
-                      </span>
-                    )}
-                    <EditMailboxRow
+                ),
+                quota: renderQuotaCell(usedMb, m.quota_mb),
+                copy: <CopyMailboxConfig email={m.email} server={server} />,
+                actions: (
+                  <>
+                    <div className={local.desktopActions}>
+                      {webmailUrl ? (
+                        <a
+                          href={`${webmailUrl}/?_user=${encodeURIComponent(m.email)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={styles.btnGhost}
+                          title={`Open Roundcube for ${m.email}`}
+                          aria-label={`Open Roundcube for ${m.email}`}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            padding: "6px 8px",
+                          }}
+                        >
+                          <EmailIcon />
+                        </a>
+                      ) : (
+                        <span
+                          className={local.webmailOff}
+                          role="img"
+                          title={webmailOffTitle}
+                          aria-label={webmailOffTitle}
+                        >
+                          <EmailIcon />
+                        </span>
+                      )}
+                      <EditMailboxRow
+                        email={m.email}
+                        currentQuotaMb={m.quota_mb}
+                        currentUsageMb={usedMbCeil}
+                        action={updateMailboxAction.bind(null, m.email)}
+                      />
+                      <TypedConfirmButton
+                        trigger="Delete"
+                        triggerClassName={styles.btnDanger}
+                        title="Delete mailbox?"
+                        resourceName={m.email}
+                        description={
+                          <>
+                            The address stops working immediately. Its stored mail moves
+                            to <strong>Files &gt; Trash</strong>, where it can be restored
+                            for 30 days before it is deleted for good. Forwarders on this
+                            address, and forwarders that deliver to it, are removed too.
+                          </>
+                        }
+                        action={deleteMailboxAction.bind(null, m.email)}
+                      />
+                    </div>
+                    <MailboxActions
                       email={m.email}
+                      server={server}
+                      webmailUrl={webmailUrl}
+                      webmailOff={webmailOff}
                       currentQuotaMb={m.quota_mb}
                       currentUsageMb={usedMbCeil}
-                      action={updateMailboxAction.bind(null, m.email)}
+                      updateAction={updateMailboxAction.bind(null, m.email)}
+                      deleteAction={deleteMailboxAction.bind(null, m.email)}
                     />
-                    <TypedConfirmButton
-                      trigger="Delete"
-                      triggerClassName={styles.btnDanger}
-                      title="Delete mailbox?"
-                      resourceName={m.email}
-                      description={
-                        <>
-                          The address stops working immediately. Its stored mail moves
-                          to <strong>Files &gt; Trash</strong>, where it can be restored
-                          for 30 days before it is deleted for good. Forwarders on this
-                          address, and forwarders that deliver to it, are removed too.
-                        </>
-                      }
-                      action={deleteMailboxAction.bind(null, m.email)}
-                    />
-                  </div>
-                  <MailboxActions
-                    email={m.email}
-                    server={server}
-                    webmailUrl={webmailUrl}
-                    webmailOff={webmailOff}
-                    currentQuotaMb={m.quota_mb}
-                    currentUsageMb={usedMbCeil}
-                    updateAction={updateMailboxAction.bind(null, m.email)}
-                    deleteAction={deleteMailboxAction.bind(null, m.email)}
-                  />
-                </>
-              ),
-            },
-          };
-        })}
-      />
+                  </>
+                ),
+              },
+            };
+          })}
+        />
+      )}
 
       {webmailUrl && mailboxes.length > 0 && (
         <p className={local.muted} style={{ margin: "10px 0 16px" }}>
@@ -239,8 +244,15 @@ export default async function MailboxesPage() {
 
       <div className={styles.section}>
         <h2 className={styles.sectionTitle}>Forwarders</h2>
-        <ForwarderForm action={createAliasAction} domains={mailDomains.map((d) => d.name)} />
-        {aliases.length > 0 && (
+        {mailDomains ? (
+          <ForwarderForm action={createAliasAction} domains={mailDomains.map((d) => d.name)} />
+        ) : (
+          <p className={local.muted}>
+            The mail domains could not be read right now, so no forwarder can be added.
+          </p>
+        )}
+        {!aliases && <ReadFailed what="The forwarders" />}
+        {aliases && aliases.length > 0 && (
           <div style={{ marginTop: 16 }}>
             <Table
               scrollX="always"

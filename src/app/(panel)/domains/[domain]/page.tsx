@@ -3,6 +3,7 @@ import { isSubdomainName } from "@/lib/domainName";
 import { agent, type SiteStatus } from "@/lib/agent";
 import { db } from "@/lib/db";
 import Table from "@/components/Table/Table";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import PendingButton from "@/components/PendingButton/PendingButton";
 import ActionForm from "@/components/ActionForm/ActionForm";
@@ -38,6 +39,7 @@ import { domainIpv6Action, setDomainIpv6Action } from "@/server-actions/ipv6";
 import DomainDeleteButton from "../DomainDeleteButton";
 import SiteDeleteButton from "../SiteDeleteButton";
 import SslIssuingBadge from "../SslIssuingBadge";
+import { settleUnwatchedSsl } from "@/lib/sslReconciler";
 import { requireSession } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
@@ -90,7 +92,7 @@ export default async function DomainDetailPage({
       .get(`%.${domain.replace(/[%_]/g, "\\$&")}`, domain) as { n: number }
   ).n;
 
-  const [siteStatus, records, allZones] = await Promise.all([
+  const [siteStatus, records, zoneList] = await Promise.all([
     site
       ? agent.sites.status(domain).catch<SiteStatus>(() => ({
           cert_exists: false,
@@ -98,9 +100,10 @@ export default async function DomainDetailPage({
           days_remaining: null,
         }))
       : Promise.resolve(null),
-    dnsZone ? agent.dns.listRecords(domain).catch(() => []) : Promise.resolve([]),
-    agent.dns.listZones().catch(() => []),
+    dnsZone ? agent.dns.listRecords(domain).catch(() => null) : Promise.resolve([]),
+    agent.dns.listZones().catch(() => null),
   ]);
+  const allZones = zoneList ?? [];
   const zoneExistsInPdns = dnsZone
     ? true
     : allZones.some((z) => z.name === domain);
@@ -133,6 +136,9 @@ export default async function DomainDetailPage({
       .prepare(`UPDATE sites SET ssl_issued_at = ? WHERE domain = ?`)
       .run(now, domain);
     site.ssl_issued_at = now;
+  }
+  if (site && site.ssl_requested === 1 && siteStatus?.cert_exists === false) {
+    await settleUnwatchedSsl([site]);
   }
 
   return (
@@ -229,57 +235,63 @@ export default async function DomainDetailPage({
               />
             </div>
 
-            <Table
-              layout="auto"
-              scrollX
-              columns={[
-                { key: "name", label: "Name" },
-                { key: "type", label: "Type", width: "70px" },
-                { key: "content", label: "Content" },
-                { key: "prio", label: "Prio", width: "60px" },
-                { key: "ttl", label: "TTL", width: "80px" },
-                { key: "actions", label: "", width: "140px" },
-              ]}
-              rowKey={(_row, i) => records[i].id}
-              rows={records.map((r) => ({
-                name: (
-                  <span
-                    className={styles.code}
-                    style={{ whiteSpace: "nowrap" }}
-                  >
-                    {r.name}
-                  </span>
-                ),
-                type: <strong>{r.type}</strong>,
-                content: (
-                  <span
-                    className={styles.code}
-                    style={{
-                      display: "block",
-                      maxWidth: "min(560px, 50vw)",
-                      overflowWrap: "anywhere",
-                      wordBreak: "break-all",
-                      whiteSpace: "normal",
-                    }}
-                    title={r.content}
-                  >
-                    {r.content}
-                  </span>
-                ),
-                prio: <span className={styles.muted}>{r.prio}</span>,
-                ttl: r.ttl,
-                actions: (
-                  <EditRecordRow
-                    record={r}
-                    zone={domain}
-                    updateAction={updateRecordAction.bind(null, domain, r.id)}
-                    deleteAction={deleteRecordAction.bind(null, domain, r.id)}
-                  />
-                ),
-              }))}
-              empty="No records in this zone."
-            />
+            {records ? (
+              <Table
+                layout="auto"
+                scrollX
+                columns={[
+                  { key: "name", label: "Name" },
+                  { key: "type", label: "Type", width: "70px" },
+                  { key: "content", label: "Content" },
+                  { key: "prio", label: "Prio", width: "60px" },
+                  { key: "ttl", label: "TTL", width: "80px" },
+                  { key: "actions", label: "", width: "140px" },
+                ]}
+                rowKey={(_row, i) => records[i].id}
+                rows={records.map((r) => ({
+                  name: (
+                    <span
+                      className={styles.code}
+                      style={{ whiteSpace: "nowrap" }}
+                    >
+                      {r.name}
+                    </span>
+                  ),
+                  type: <strong>{r.type}</strong>,
+                  content: (
+                    <span
+                      className={styles.code}
+                      style={{
+                        display: "block",
+                        maxWidth: "min(560px, 50vw)",
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-all",
+                        whiteSpace: "normal",
+                      }}
+                      title={r.content}
+                    >
+                      {r.content}
+                    </span>
+                  ),
+                  prio: <span className={styles.muted}>{r.prio}</span>,
+                  ttl: r.ttl,
+                  actions: (
+                    <EditRecordRow
+                      record={r}
+                      zone={domain}
+                      updateAction={updateRecordAction.bind(null, domain, r.id)}
+                      deleteAction={deleteRecordAction.bind(null, domain, r.id)}
+                    />
+                  ),
+                }))}
+                empty="No records in this zone."
+              />
+            ) : (
+              <ReadFailed what="The DNS records" />
+            )}
           </>
+        ) : !zoneList ? (
+          <ReadFailed what="The DNS zones" />
         ) : zoneExistsInPdns ? (
           <EnableDnsForm
             domain={domain}

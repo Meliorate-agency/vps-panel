@@ -200,7 +200,10 @@ pub async fn set_panel_host(
     }
 
     let kind_suffix = if host.is_empty() { "ip-only" } else { host.as_str() };
-    let task = state.tasks.create(&format!("system:panel-host:{kind_suffix}"));
+    let task = state.tasks.create_alone(
+        &format!("system:panel-host:{kind_suffix}"),
+        &["system:panel-host:"],
+    )?;
     let task_id = task.id.clone();
     let state_clone = state.clone();
     let cfg = state.config.clone();
@@ -264,6 +267,7 @@ async fn run_panel_host_task(
     };
 
     let before = PanelHostBefore::read().await;
+    let facts_before = crate::server_ip::ipv4_facts(&cfg.panel_host).await;
     let http_body = render_panel_vhost(&server_name, default_server, None)?;
     let cert_path = format!("/etc/vps-panel/certs/{host}/fullchain.pem");
     let key_path = format!("/etc/vps-panel/certs/{host}/privkey.pem");
@@ -358,6 +362,8 @@ async fn run_panel_host_task(
         let zone_names = crate::handlers::dns::list_zone_names(state)
             .await
             .unwrap_or_default();
+        let facts_now = crate::server_ip::ipv4_facts(&cfg.panel_host).await;
+        let ipv4 = panel_name_ipv4(&facts_before, &facts_now);
         let labels: Vec<&str> = host.split('.').collect();
         let zone = if zone_names.iter().any(|z| z == &host) {
             Some(host.clone())
@@ -370,7 +376,7 @@ async fn run_panel_host_task(
                 state,
                 crate::handlers::dns::CreateZone {
                     name: parent_name.clone(),
-                    seed_ip: None,
+                    seed_ip: ipv4.clone(),
                     ipv6: None,
                 },
             )
@@ -399,7 +405,7 @@ async fn run_panel_host_task(
                 state,
                 crate::handlers::dns::CreateZone {
                     name: host.clone(),
-                    seed_ip: None,
+                    seed_ip: ipv4.clone(),
                     ipv6: None,
                 },
             )
@@ -415,19 +421,13 @@ async fn run_panel_host_task(
                 }
             }
         };
+        keep_pdns_addresses(&facts_now.interfaces).await;
         if let Some(zone) = zone {
-            let ipv4 = match crate::server_ip::ipv4_on_interfaces()
-                .await
-                .filter(|ip| crate::server_ip::is_public_v4(ip))
-            {
-                Some(ip) => Some(ip),
-                None => crate::server_ip::resolve_ipv4(None, &state.config.panel_host).await,
-            };
-            match ipv4 {
-                None => task.log(
-                    "warning: could not work out this server's IPv4 - DNS for the name left as is"
-                        .to_string(),
-                ),
+            let kept = own_a_record(state, &zone, &host, &facts_now).await;
+            match kept.or(ipv4) {
+                None => task.log(format!(
+                    "warning: this server's public IPv4 address is not known, so DNS for {host} was left as it is; add an A record with that address yourself"
+                )),
                 Some(ip) => {
                     let ipv6s = server_ipv6s().await;
                     match crate::handlers::dns::point_name_here(state, &zone, &host, &ip, &ipv6s).await {
@@ -505,8 +505,16 @@ async fn run_panel_host_task(
 
                 task.log("rewiring postfix/dovecot to use the new cert".to_string());
                 let cert_dir = std::path::PathBuf::from(format!("/etc/vps-panel/certs/{host}"));
-                if let Err(e) = crate::handlers::ssl::apply_mail_cert(&host, &cert_dir).await {
-                    task.log(format!("mail cert update warning: {e}"));
+                match crate::handlers::ssl::apply_mail_cert(&host, &cert_dir).await {
+                    Ok(_) => {
+                        let webmail = crate::handlers::quick_install::roundcube_mail_host().await;
+                        if let Some(line) =
+                            webmail_name_warning(webmail.as_deref(), before.myhostname.as_deref(), &host)
+                        {
+                            task.log(line);
+                        }
+                    }
+                    Err(e) => task.log(format!("mail cert update warning: {e}")),
                 }
 
                 task.log("flipping COOKIE_SECURE=1".to_string());
@@ -542,6 +550,7 @@ async fn run_panel_host_task(
     tokio::spawn(crate::handlers::mail_ip::ensure_at_startup(state.clone()));
 
     task.log("scheduling panel restart in 5s".to_string());
+    let _ = exec::run("systemctl", ["stop", "vps-panel-restart-after-rename.timer"]).await;
     if let Err(e) = exec::run(
         "systemd-run",
         [
@@ -563,6 +572,59 @@ async fn run_panel_host_task(
 
     task.log("done".to_string());
     Ok(())
+}
+
+fn panel_name_ipv4(
+    before: &crate::server_ip::Ipv4Facts,
+    now: &crate::server_ip::Ipv4Facts,
+) -> Option<String> {
+    if now.own_public().is_some() {
+        return now.address();
+    }
+    match (before.address(), now.address()) {
+        (Some(old), Some(new)) if old != new => None,
+        (old, new) => old.or(new),
+    }
+}
+
+fn a_record_here(
+    records: &[crate::handlers::dns::ZoneRec],
+    host: &str,
+    facts: &crate::server_ip::Ipv4Facts,
+) -> Option<String> {
+    records
+        .iter()
+        .filter(|r| r.rtype == "A" && !r.disabled && r.name.eq_ignore_ascii_case(host))
+        .map(|r| r.content.trim())
+        .find(|ip| crate::server_ip::is_public_v4(ip) && facts.on_interface(ip))
+        .map(str::to_string)
+}
+
+async fn own_a_record(
+    state: &AppState,
+    zone: &str,
+    host: &str,
+    facts: &crate::server_ip::Ipv4Facts,
+) -> Option<String> {
+    use mysql_async::prelude::Queryable;
+    let mut conn = crate::handlers::dns::pdns_conn(state).await.ok()?;
+    let zone_id: u32 = conn
+        .exec_first("SELECT id FROM domains WHERE name = ?", (zone,))
+        .await
+        .ok()??;
+    let records = crate::handlers::dns::zone_records(&mut conn, zone_id).await.ok()?;
+    a_record_here(&records, host, facts)
+}
+
+fn webmail_name_warning(webmail: Option<&str>, old: Option<&str>, new: &str) -> Option<String> {
+    let webmail = webmail?;
+    if webmail.eq_ignore_ascii_case(new) || !old.is_some_and(|o| o.eq_ignore_ascii_case(webmail)) {
+        return None;
+    }
+    Some(format!(
+        "warning: Roundcube webmail still signs in to {webmail}, and the mail certificate is now for {new}. \
+         People cannot sign in to webmail until you open Roundcube settings on the Apps page, set the mail host to {new} and save"
+    ))
 }
 
 struct PanelHostBefore {
@@ -704,6 +766,102 @@ async fn server_ipv6s() -> Vec<String> {
         })
         .collect()
 }
+
+const PDNS_CONF: &str = "/etc/powerdns/pdns.conf";
+
+fn pdns_conf_for(conf: &str, own: &[String], port_taken: &[String]) -> Option<String> {
+    let setting = |l: &str| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()));
+    let current = conf
+        .lines()
+        .filter_map(setting)
+        .filter(|(k, _)| k == "local-address")
+        .last()?
+        .1;
+    let list = current.strip_suffix(",::").unwrap_or(&current);
+    let listed: Vec<&str> = list.strip_suffix(",127.0.0.1")?.split(',').collect();
+    if !listed.iter().all(|a| crate::server_ip::parse_ipv4(a).is_some_and(|ip| ip != "0.0.0.0")) {
+        return None;
+    }
+    let added: Vec<&str> = own
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !listed.contains(a) && !port_taken.iter().any(|t| t == a))
+        .collect();
+    let has_nonexist = conf.lines().filter_map(setting).any(|(k, _)| k == "local-address-nonexist-fail");
+    if added.is_empty() && has_nonexist {
+        return None;
+    }
+    let wanted = [listed, added].concat().join(",") + &current[list.len() - ",127.0.0.1".len()..];
+    let mut out = String::new();
+    for line in conf.lines() {
+        if setting(line).is_some_and(|(k, _)| k == "local-address") {
+            out.push_str(&format!("local-address={wanted}\n"));
+            if !has_nonexist {
+                out.push_str("local-address-nonexist-fail=no\n");
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Some(out)
+}
+
+fn addresses_on_port_53(ss: &str) -> Vec<String> {
+    ss.lines()
+        .filter_map(|l| l.split_whitespace().find_map(|w| w.strip_suffix(":53")))
+        .map(|a| a.split('%').next().unwrap_or(a).to_string())
+        .collect()
+}
+
+#[cfg(unix)]
+async fn write_pdns_conf(content: &str, gid: u32) -> AgentResult<()> {
+    let path = std::path::Path::new(PDNS_CONF);
+    fs_atomic::write(path, content.as_bytes(), 0o640).await?;
+    fs_atomic::chown_blocking(path, 0, gid)
+}
+
+#[cfg(unix)]
+async fn keep_pdns_addresses(interfaces: &[(String, String)]) {
+    use std::os::unix::fs::MetadataExt;
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
+    let Ok(conf) = tokio::fs::read_to_string(PDNS_CONF).await else {
+        return;
+    };
+    let Ok(meta) = tokio::fs::metadata(PDNS_CONF).await else {
+        return;
+    };
+    if interfaces.is_empty() || !systemd_is("is-enabled", "pdns.service").await {
+        return;
+    }
+    let own: Vec<String> = interfaces.iter().map(|(_, ip)| ip.clone()).collect();
+    let taken = match exec::run("ss", ["-Hltun", "sport = :53"]).await {
+        Ok(out) => addresses_on_port_53(&out.stdout),
+        Err(_) => return,
+    };
+    let Some(wanted) = pdns_conf_for(&conf, &own, &taken) else {
+        return;
+    };
+    if let Err(e) = write_pdns_conf(&wanted, meta.gid()).await {
+        tracing::warn!(error = %e, "could not update the PowerDNS address list");
+        return;
+    }
+    let restarted = exec::run("systemctl", ["restart", "pdns.service"]).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    if restarted.is_ok() && systemd_is("is-active", "pdns.service").await {
+        tracing::info!("PowerDNS now listens on this server's current addresses");
+        return;
+    }
+    tracing::warn!("PowerDNS did not start with the new address list; the previous one is put back");
+    if let Err(e) = write_pdns_conf(&conf, meta.gid()).await {
+        tracing::warn!(error = %e, "could not put the PowerDNS address list back");
+    }
+    let _ = exec::run("systemctl", ["restart", "pdns.service"]).await;
+}
+
+#[cfg(not(unix))]
+async fn keep_pdns_addresses(_interfaces: &[(String, String)]) {}
 
 fn validate_fqdn(s: &str) -> AgentResult<()> {
     if s.len() > 253 {
@@ -874,10 +1032,11 @@ pub async fn update_check() -> AgentResult<Json<UpdateCheck>> {
 
     let fetch_err = fetch_error(&dir).await;
 
-    let current = git_rev_parse(&dir, "HEAD").await.unwrap_or_default();
-    let target = git_rev_parse(&dir, "@{u}").await.unwrap_or_default();
+    let installed = installed_commit().await.unwrap_or_else(|| "HEAD".to_string());
+    let current = git_rev_parse(&dir, &["--short", &installed]).await.unwrap_or_default();
+    let target = git_rev_parse(&dir, &["--short", "@{u}"]).await.unwrap_or_default();
 
-    let (ahead, behind) = git_count_diverged(&dir).await.unwrap_or((0, 0));
+    let (ahead, behind) = commits_to_install(&dir, &installed).await;
 
     Ok(Json(UpdateCheck {
         up_to_date: behind == 0 && fetch_err.is_none(),
@@ -890,9 +1049,92 @@ pub async fn update_check() -> AgentResult<Json<UpdateCheck>> {
     }))
 }
 
-async fn git_rev_parse(dir: &str, rev: &str) -> Option<String> {
+const INSTALLED_COMMIT: &str = "/etc/vps-panel/installed-commit";
+const PENDING_COMMIT: &str = "/etc/vps-panel/installed-commit.pending";
+const FAILED_UPDATE: &str = "/etc/vps-panel/failed-update";
+const FAILED_BUILD_TRIES: u32 = 3;
+
+fn full_commit(text: &str) -> Option<&str> {
+    let commit = text.trim();
+    (matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit)
+}
+
+pub(crate) async fn installed_commit() -> Option<String> {
+    let recorded = tokio::fs::read_to_string(INSTALLED_COMMIT).await.ok()?;
+    let commit = full_commit(&recorded)?;
+    let dir = repo_dir();
+    exec::run("git", ["-C", dir.as_str(), "cat-file", "-e", &format!("{commit}^{{commit}}")])
+        .await
+        .ok()?;
+    Some(commit.to_string())
+}
+
+async fn record_installed_commit(commit: &str) {
+    let line = format!("{commit}\n");
+    if let Err(e) = fs_atomic::write(std::path::Path::new(INSTALLED_COMMIT), line.as_bytes(), 0o644).await {
+        tracing::warn!(error = %e, "could not record the installed commit");
+    }
+}
+
+async fn settle_pending_update() {
+    let Ok(pending) = tokio::fs::read_to_string(PENDING_COMMIT).await else {
+        return;
+    };
+    let Some(commit) = full_commit(&pending) else {
+        return;
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    if !systemd_is("is-active", "vps-panel.service").await {
+        return;
+    }
+    record_installed_commit(commit).await;
+    let _ = tokio::fs::remove_file(PENDING_COMMIT).await;
+    let _ = tokio::fs::remove_file(FAILED_UPDATE).await;
+}
+
+fn failed_update_hold(record: &str, target: &str) -> Option<&'static str> {
+    let mut fields = record.split_whitespace();
+    let (commit, kind) = (fields.next()?, fields.next()?);
+    let tries: u32 = fields.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+    if commit != target {
+        return None;
+    }
+    match kind {
+        "restart" => Some(
+            "Not updated: the new version did not stay running last time, so the previous one was put back. \
+             Press Update to try it again, or wait for the next version.",
+        ),
+        _ if tries >= FAILED_BUILD_TRIES => Some(
+            "Not updated: the new version could not be installed the last times it was tried. \
+             Press Update to try it again, or wait for the next version.",
+        ),
+        _ => None,
+    }
+}
+
+async fn commits_to_install(dir: &str, installed: &str) -> (u32, u32) {
+    let ahead = git_count(dir, "@{u}..HEAD").await.unwrap_or(0);
+    let behind = git_count(dir, &format!("{installed}..@{{u}}")).await.unwrap_or(0);
+    (ahead, behind)
+}
+
+async fn git_count(dir: &str, range: &str) -> Option<u32> {
     let out = Command::new("git")
-        .args(["-C", dir, "rev-parse", "--short", rev])
+        .args(["-C", dir, "rev-list", "--count", range])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+async fn git_rev_parse(dir: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(["-C", dir, "rev-parse"])
+        .args(args)
         .stdin(Stdio::null())
         .output()
         .await
@@ -901,25 +1143,6 @@ async fn git_rev_parse(dir: &str, rev: &str) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-async fn git_count_diverged(dir: &str) -> Option<(u32, u32)> {
-    let out = Command::new("git")
-        .args([
-            "-C", dir, "rev-list", "--left-right", "--count", "HEAD...@{u}",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let mut parts = s.split_whitespace();
-    let ahead = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-    let behind = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-    Some((ahead, behind))
 }
 
 const PANEL_DEPLOY_KEY: &str = "github_vps_panel";
@@ -1132,6 +1355,7 @@ async fn pump_update_log(offset: u64, partial: &mut String, task: &TaskHandle) -
 }
 
 pub async fn finalize_self_update(state: AppState) {
+    tokio::spawn(settle_pending_update());
     let ids = state.tasks.unfinished_self_updates();
     if ids.is_empty() {
         return;
@@ -1219,6 +1443,11 @@ async fn start_self_update(state: &AppState, reason: Option<&str>) -> AgentResul
             output.push_str(line);
             output.push('\n');
         };
+        if installed_commit().await.is_none() {
+            if let Some(head) = git_rev_parse(&dir, &["HEAD"]).await {
+                record_installed_commit(&head).await;
+            }
+        }
         task.log("$ git fetch".to_string());
         let _ = exec::run_streaming("git", ["-C", dir.as_str(), "fetch"], &mut log_line).await;
 
@@ -1343,6 +1572,7 @@ pub const AUTO_UPDATE_TASK_KEY: &str = "panel.auto_update.task";
 const AUTO_UPDATE_INTERVAL_SECS: i64 = 24 * 60 * 60;
 const AUTO_UPDATE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const AUTO_UPDATE_POLL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const PDNS_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn commits(n: u32) -> String {
     if n == 1 { "1 new commit".to_string() } else { format!("{n} new commits") }
@@ -1402,6 +1632,12 @@ fn write_setting(state: &AppState, key: &str, value: &str) {
 }
 
 pub async fn auto_update_loop(state: AppState) {
+    let config_host = state.config.panel_host.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(PDNS_CHECK_DELAY).await;
+        let facts = crate::server_ip::ipv4_facts(&config_host).await;
+        keep_pdns_addresses(&facts.interfaces).await;
+    });
     tokio::time::sleep(AUTO_UPDATE_FIRST_DELAY).await;
     loop {
         auto_update_tick(&state).await;
@@ -1424,9 +1660,16 @@ async fn auto_update_tick(state: &AppState) {
     write_setting(state, AUTO_UPDATE_CHECKED_AT_KEY, &now.to_string());
     let dir = repo_dir();
     let fetch_err = fetch_error(&dir).await;
-    let (ahead, behind) = git_count_diverged(&dir).await.unwrap_or((0, 0));
+    let installed = installed_commit().await.unwrap_or_else(|| "HEAD".to_string());
+    let (ahead, behind) = commits_to_install(&dir, &installed).await;
+    let target = git_rev_parse(&dir, &["@{u}"]).await.unwrap_or_default();
+    let failed = tokio::fs::read_to_string(FAILED_UPDATE).await.unwrap_or_default();
+    let mut plan = auto_update_plan(fetch_err.as_deref(), ahead, behind);
+    if let (AutoUpdatePlan::Install, Some(why)) = (&plan, failed_update_hold(&failed, &target)) {
+        plan = AutoUpdatePlan::Skip(why.to_string());
+    }
     let mut task_id = String::new();
-    let result = match auto_update_plan(fetch_err.as_deref(), ahead, behind) {
+    let result = match plan {
         AutoUpdatePlan::Skip(why) => why,
         AutoUpdatePlan::Install => {
             let reason = format!(
@@ -1891,6 +2134,8 @@ pub async fn set_system_user_password(
 pub struct DeleteSystemUserQuery {
     #[serde(default)]
     pub remove_home: bool,
+    #[serde(default)]
+    pub force: bool,
 }
 
 pub async fn delete_system_user(
@@ -1923,6 +2168,12 @@ pub async fn delete_system_user(
         return Err(AgentError::NotFound);
     }
 
+    if !q.force {
+        if let Some(why) = crate::handlers::ssh::user_removal_lockout_reason(&name).await {
+            return Err(AgentError::Conflict(why));
+        }
+    }
+
     let _ = exec::run("pkill", ["-KILL", "-u", name.as_str()]).await;
 
     if q.remove_home {
@@ -1936,11 +2187,12 @@ pub async fn delete_system_user(
 #[cfg(test)]
 mod tests {
     use super::{
-        auto_update_due, auto_update_enabled, auto_update_plan, dpkg_status_installed,
-        panel_vhost_serves_https, publickey_hint, render_panel_vhost, validate_fqdn,
-        AutoUpdatePlan,
+        a_record_here, addresses_on_port_53, auto_update_due, auto_update_enabled, auto_update_plan,
+        dpkg_status_installed, failed_update_hold, full_commit, panel_name_ipv4,
+        panel_vhost_serves_https, pdns_conf_for, publickey_hint, render_panel_vhost, validate_fqdn,
+        webmail_name_warning, AutoUpdatePlan,
     };
-    use crate::nginx_template::{PEER_API_LOCATION, SNAPSHOT_PULL_LOCATION};
+    use crate::nginx_template::{PEER_API_LOCATION, SNAPSHOT_PULL_LOCATION, TRANSFER_PULL_LOCATION};
 
     #[test]
     fn auto_update_is_on_unless_switched_off() {
@@ -1970,6 +2222,106 @@ mod tests {
             auto_update_plan(Some("fatal: unable to access\nhint"), 0, 5),
             AutoUpdatePlan::Skip(s) if s == "Could not check for an update: fatal: unable to access"
         ));
+    }
+
+    #[test]
+    fn a_version_that_failed_is_not_installed_every_day() {
+        let c = "a".repeat(40);
+        let other = "b".repeat(40);
+        assert!(failed_update_hold(&format!("{c} restart 1\n"), &c).is_some_and(|s| s.contains("put back")));
+        assert!(failed_update_hold(&format!("{c} build 2"), &c).is_none(), "a build is tried again");
+        assert!(failed_update_hold(&format!("{c} build 3"), &c).is_some());
+        assert!(failed_update_hold(&format!("{c} restart 1"), &other).is_none(), "the next version is tried");
+        assert!(failed_update_hold("", &c).is_none());
+    }
+
+    #[test]
+    fn only_a_whole_commit_is_recorded() {
+        let c = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(full_commit(&format!("{c}\n")), Some(c));
+        assert_eq!(full_commit("0123456"), None);
+        assert_eq!(full_commit("--help"), None);
+        assert_eq!(full_commit(""), None);
+    }
+
+    #[test]
+    fn powerdns_listens_on_every_address_of_the_server() {
+        let own = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let conf = "launch=gmysql\nlocal-address=203.0.113.5,127.0.0.1,::\nlocal-port=53\n";
+        assert_eq!(
+            pdns_conf_for(conf, &own(&["203.0.113.5", "203.0.113.9"]), &[]).unwrap(),
+            "launch=gmysql\nlocal-address=203.0.113.5,203.0.113.9,127.0.0.1,::\nlocal-address-nonexist-fail=no\nlocal-port=53\n"
+        );
+        let done = "local-address=203.0.113.5,127.0.0.1\nlocal-address-nonexist-fail=no\n";
+        assert_eq!(pdns_conf_for(done, &own(&["203.0.113.5"]), &[]), None);
+        assert_eq!(
+            pdns_conf_for(done, &own(&["203.0.113.5", "10.0.0.1"]), &own(&["10.0.0.1"])),
+            None,
+            "another program answers there"
+        );
+        assert_eq!(
+            pdns_conf_for(done, &own(&["203.0.113.9"]), &[]).unwrap(),
+            "local-address=203.0.113.5,203.0.113.9,127.0.0.1\nlocal-address-nonexist-fail=no\n"
+        );
+        for by_hand in ["local-address=0.0.0.0\n", "local-address=203.0.113.5\n", "launch=gmysql\n", "local-address=0.0.0.0,127.0.0.1\n"] {
+            assert_eq!(pdns_conf_for(by_hand, &own(&["203.0.113.9"]), &[]), None, "{by_hand}");
+        }
+    }
+
+    #[test]
+    fn the_programs_on_port_53_are_read_from_ss() {
+        let ss = "udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*\ntcp LISTEN 0 4096 192.168.122.1:53 0.0.0.0:*\ntcp LISTEN 0 4096 [::]:53 [::]:*\n";
+        assert_eq!(addresses_on_port_53(ss), ["127.0.0.53", "192.168.122.1", "[::]"]);
+    }
+
+    fn facts(named: &[&str], interfaces: &[&str]) -> crate::server_ip::Ipv4Facts {
+        crate::server_ip::Ipv4Facts {
+            host: "panel.example.com".into(),
+            named: named.iter().map(|s| s.to_string()).collect(),
+            interfaces: interfaces.iter().map(|s| ("eth0".to_string(), s.to_string())).collect(),
+            default_source: interfaces.first().map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_new_panel_name_gets_the_public_address_of_this_server() {
+        let nat = facts(&["203.0.113.5"], &["10.0.0.5"]);
+        let unknown = facts(&[], &["10.0.0.5"]);
+        assert_eq!(panel_name_ipv4(&nat, &unknown).as_deref(), Some("203.0.113.5"));
+        assert_eq!(panel_name_ipv4(&unknown, &unknown), None);
+        let elsewhere = facts(&["198.51.100.9"], &["10.0.0.5"]);
+        assert_eq!(panel_name_ipv4(&elsewhere, &nat), None);
+        assert_eq!(panel_name_ipv4(&unknown, &nat).as_deref(), Some("203.0.113.5"));
+        let direct = facts(&[], &["203.0.113.7"]);
+        assert_eq!(panel_name_ipv4(&nat, &direct).as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn a_name_that_already_points_at_this_server_keeps_its_address() {
+        let rec = |name: &str, content: &str, disabled: bool| crate::handlers::dns::ZoneRec {
+            name: name.into(),
+            rtype: "A".into(),
+            content: content.into(),
+            disabled,
+            id: 1,
+        };
+        let here = facts(&[], &["203.0.113.5", "203.0.113.6"]);
+        let records = [
+            rec("other.example.com", "203.0.113.5", false),
+            rec("panel.example.com", "203.0.113.5", true),
+            rec("Panel.example.com", "203.0.113.6", false),
+        ];
+        assert_eq!(a_record_here(&records, "panel.example.com", &here).as_deref(), Some("203.0.113.6"));
+        assert_eq!(a_record_here(&records, "panel.example.com", &facts(&[], &["203.0.113.8"])), None);
+    }
+
+    #[test]
+    fn webmail_on_the_old_mail_name_is_named_after_a_rename() {
+        let line = webmail_name_warning(Some("old.example.com"), Some("old.example.com"), "new.example.com");
+        assert!(line.is_some_and(|l| l.contains("new.example.com")));
+        assert_eq!(webmail_name_warning(None, Some("old.example.com"), "new.example.com"), None);
+        assert_eq!(webmail_name_warning(Some("new.example.com"), Some("old.example.com"), "new.example.com"), None);
+        assert_eq!(webmail_name_warning(Some("mail.other.org"), Some("old.example.com"), "new.example.com"), None);
     }
 
     #[test]
@@ -2011,7 +2363,9 @@ mod tests {
             assert_eq!(body.matches("location ^~ /api/peer/").count(), 1, "ssl={ssl}");
             assert!(body.contains(SNAPSHOT_PULL_LOCATION), "ssl={ssl}");
             assert_eq!(body.matches("location ^~ /api/snapshot-pull/").count(), 1, "ssl={ssl}");
-            assert_eq!(body.matches("proxy_pass http://127.0.0.1:10000;").count(), 4, "ssl={ssl}");
+            assert!(body.contains(TRANSFER_PULL_LOCATION), "ssl={ssl}");
+            assert_eq!(body.matches("location ^~ /api/transfer-pull/").count(), 1, "ssl={ssl}");
+            assert_eq!(body.matches("proxy_pass http://127.0.0.1:10000;").count(), 5, "ssl={ssl}");
             assert_eq!(body.matches("location = /api/files/upload {").count(), 1, "ssl={ssl}");
             assert_eq!(body.matches("client_max_body_size 5g;").count(), 1, "ssl={ssl}");
             assert_eq!(body.matches("proxy_request_buffering off;").count(), 1, "ssl={ssl}");

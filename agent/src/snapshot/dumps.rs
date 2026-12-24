@@ -59,6 +59,10 @@ async fn dump_mariadb(state: &AppState, staging: &Path, task: &TaskHandle, dumps
         sql.push_str(";\n");
         let grants: Vec<String> = conn.query(format!("SHOW GRANTS FOR {account}")).await.unwrap_or_default();
         for grant in grants {
+            if role_grant(&grant) {
+                task.log(format!("account {user}@{host}: its MariaDB role is not copied"));
+                continue;
+            }
             sql.push_str(&grant);
             sql.push_str(";\n");
         }
@@ -122,6 +126,26 @@ async fn dump_mariadb(state: &AppState, staging: &Path, task: &TaskHandle, dumps
     Ok(())
 }
 
+fn role_grant(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("SET DEFAULT ROLE ")
+        || t.strip_prefix("GRANT ").is_some_and(|rest| rest.starts_with(['`', '\'', '"']))
+}
+
+pub(crate) fn without_role_grants(sql: &str) -> (String, usize) {
+    let mut left_out = 0;
+    let mut out = String::new();
+    for line in sql.lines() {
+        if role_grant(line) {
+            left_out += 1;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, left_out)
+}
+
 pub(crate) fn if_not_exists(create: &str) -> String {
     let trimmed = create.trim_start();
     let upper = trimmed.to_ascii_uppercase();
@@ -144,7 +168,7 @@ async fn schema_exists(state: &AppState, schema: &str) -> bool {
     .is_some()
 }
 
-fn file_safe(name: &str) -> String {
+pub(crate) fn file_safe(name: &str) -> String {
     let mut out = String::new();
     for b in name.bytes() {
         if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
@@ -293,6 +317,20 @@ async fn dump_panel(state: &AppState, staging: &Path, task: &TaskHandle, dumps: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grants_of_mariadb_roles_are_left_out() {
+        let sql = "CREATE USER IF NOT EXISTS `shop`@`localhost`;\n\
+                   GRANT `reader` TO `shop`@`localhost`;\n\
+                   GRANT USAGE ON *.* TO `shop`@`localhost`;\n\
+                   GRANT ALL PRIVILEGES ON `shop`.* TO `shop`@`localhost`;\n\
+                   SET DEFAULT ROLE `reader` FOR `shop`@`localhost`;\n";
+        let (kept, left_out) = without_role_grants(sql);
+        assert_eq!(left_out, 2);
+        assert_eq!(kept.lines().count(), 3);
+        assert!(!kept.contains("reader"));
+        assert_eq!(without_role_grants(&kept), (kept.clone(), 0));
+    }
 
     #[test]
     fn create_user_becomes_if_not_exists() {

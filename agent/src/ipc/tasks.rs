@@ -144,6 +144,13 @@ pub struct TaskTracker {
     db: PanelDb,
     live: Arc<Mutex<HashMap<String, Arc<Mutex<LiveTask>>>>>,
     exclusive: Arc<Mutex<()>>,
+    unsettled: Arc<Mutex<Vec<Settled>>>,
+}
+
+#[derive(Clone)]
+struct Settled {
+    state: TaskState,
+    log_blob: Option<String>,
 }
 
 pub struct TaskHandle {
@@ -159,6 +166,7 @@ impl TaskTracker {
             db,
             live: Arc::new(Mutex::new(HashMap::new())),
             exclusive: Arc::new(Mutex::new(())),
+            unsettled: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -219,6 +227,9 @@ impl TaskTracker {
             let mut state = g.state.clone();
             state.log = g.log.lines();
             return Some(state);
+        }
+        if let Some(s) = self.unsettled.lock().unwrap().iter().find(|s| s.state.id == id) {
+            return Some(s.state.clone());
         }
         self.db
             .with(|conn| {
@@ -321,6 +332,17 @@ impl TaskTracker {
     }
 
     pub fn list(&self) -> Vec<TaskState> {
+        let mut rows = self.saved_rows();
+        for s in self.unsettled.lock().unwrap().iter() {
+            if let Some(row) = rows.iter_mut().find(|row| row.id == s.state.id) {
+                row.status = s.state.status.clone();
+                row.finished_at = s.state.finished_at;
+            }
+        }
+        rows
+    }
+
+    fn saved_rows(&self) -> Vec<TaskState> {
         self.db
             .with(|conn| {
                 let mut stmt = conn.prepare(
@@ -425,21 +447,21 @@ impl TaskHandle {
         self.finished = true;
         let status = if success { TaskStatus::Succeeded } else { TaskStatus::Failed };
         let now = Utc::now();
-        let (log_blob, kind, tail) = {
+        let (log_blob, state, tail) = {
             let mut g = self.inner.lock().unwrap();
             g.state.status = status.clone();
             g.state.finished_at = Some(now);
             let _ = g.tx.send(TaskEvent::Done {
                 status: status.clone(),
             });
-            (unsaved_log(&g), g.state.kind.clone(), g.log.last(NOTIFY_TAIL_LINES))
+            (unsaved_log(&g), final_state(&g), g.log.last(NOTIFY_TAIL_LINES))
         };
         if success {
-            crate::notify::task_succeeded(&self.tracker.db, &kind);
+            crate::notify::task_succeeded(&self.tracker.db, &state.kind);
         } else {
-            crate::notify::task_failed(&self.tracker.db, &kind, &self.id, &tail);
+            crate::notify::task_failed(&self.tracker.db, &state.kind, &self.id, &tail);
         }
-        self.tracker.settle(&self.id, status.as_str(), now, log_blob);
+        self.tracker.settle(state, log_blob);
         self.tracker.live.lock().unwrap().remove(&self.id);
     }
 }
@@ -450,22 +472,68 @@ fn unsaved_log(task: &LiveTask) -> Option<String> {
     (task.saved != task.log.pushed).then(|| task.log.blob())
 }
 
+const SETTLE_AGAIN_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+const SETTLE_AGAIN_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl TaskTracker {
-    fn settle(&self, id: &str, status: &str, at: DateTime<Utc>, log_blob: Option<String>) {
-        let _ = self.db.with(|conn| {
-            match &log_blob {
+    fn settle(&self, state: TaskState, log_blob: Option<String>) {
+        let settled = Settled { state, log_blob };
+        if self.write_settled(&settled) {
+            return;
+        }
+        let mut waiting = self.unsettled.lock().unwrap();
+        waiting.push(settled);
+        if waiting.len() == 1 {
+            let tracker = self.clone();
+            std::thread::spawn(move || {
+                let mut wait = SETTLE_AGAIN_FIRST;
+                loop {
+                    std::thread::sleep(wait);
+                    if tracker.settle_waiting() {
+                        return;
+                    }
+                    wait = (wait * 2).min(SETTLE_AGAIN_MOST);
+                }
+            });
+        }
+    }
+
+    fn settle_waiting(&self) -> bool {
+        let waiting = self.unsettled.lock().unwrap().clone();
+        for s in waiting {
+            if self.write_settled(&s) {
+                self.unsettled.lock().unwrap().retain(|x| x.state.id != s.state.id);
+            }
+        }
+        self.unsettled.lock().unwrap().is_empty()
+    }
+
+    fn write_settled(&self, s: &Settled) -> bool {
+        let at = s.state.finished_at.unwrap_or_else(Utc::now).to_rfc3339();
+        let written = self.db.with(|conn| {
+            match &s.log_blob {
                 Some(log_blob) => conn.execute(
                     "UPDATE tasks SET status = ?1, finished_at = ?2, log_blob = ?3 WHERE id = ?4",
-                    params![status, at.to_rfc3339(), log_blob, id],
+                    params![s.state.status.as_str(), at, log_blob, s.state.id],
                 ),
                 None => conn.execute(
                     "UPDATE tasks SET status = ?1, finished_at = ?2 WHERE id = ?3",
-                    params![status, at.to_rfc3339(), id],
+                    params![s.state.status.as_str(), at, s.state.id],
                 ),
             }
             .map(|_| ())
         });
+        if let Err(e) = &written {
+            tracing::warn!(task = %s.state.id, "the end of a task could not be saved yet: {e}");
+        }
+        written.is_ok()
     }
+}
+
+fn final_state(task: &LiveTask) -> TaskState {
+    let mut state = task.state.clone();
+    state.log = task.log.lines();
+    state
 }
 
 impl Drop for TaskHandle {
@@ -474,7 +542,7 @@ impl Drop for TaskHandle {
             return;
         }
         let now = Utc::now();
-        let (log_blob, kind, tail) = {
+        let (log_blob, state, tail) = {
             let mut g = self.inner.lock().unwrap();
             if g.state.finished_at.is_some() {
                 return;
@@ -484,10 +552,10 @@ impl Drop for TaskHandle {
             let _ = g.tx.send(TaskEvent::Done {
                 status: TaskStatus::Failed,
             });
-            (unsaved_log(&g), g.state.kind.clone(), g.log.last(NOTIFY_TAIL_LINES))
+            (unsaved_log(&g), final_state(&g), g.log.last(NOTIFY_TAIL_LINES))
         };
-        crate::notify::task_failed(&self.tracker.db, &kind, &self.id, &tail);
-        self.tracker.settle(&self.id, "failed", now, log_blob);
+        crate::notify::task_failed(&self.tracker.db, &state.kind, &self.id, &tail);
+        self.tracker.settle(state, log_blob);
         self.tracker.live.lock().unwrap().remove(&self.id);
     }
 }
@@ -567,6 +635,27 @@ mod tests {
         let id = task.id.clone();
         task.finish(true);
         assert_eq!(tasks.get(&id).unwrap().log, live);
+    }
+
+    #[test]
+    fn the_end_of_a_task_is_saved_later_when_the_database_is_busy() {
+        let (dir, tasks) = tracker();
+        let task = tasks.create("backups.run");
+        let id = task.id.clone();
+        task.log("one");
+        tasks.db.with(|c| c.execute_batch("PRAGMA busy_timeout = 0")).unwrap();
+        let other = rusqlite::Connection::open(dir.path().join("panel.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        task.finish(true);
+        assert!(!tasks.any_live_with_prefix("backups."));
+        let seen = tasks.get(&id).unwrap();
+        assert_eq!((seen.status, seen.log), (TaskStatus::Succeeded, vec!["one".to_string()]));
+        assert_eq!(tasks.list()[0].status, TaskStatus::Succeeded);
+        assert_eq!(tasks.saved_rows()[0].status, TaskStatus::Pending);
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(tasks.settle_waiting());
+        assert_eq!(tasks.saved_rows()[0].status, TaskStatus::Succeeded);
+        assert_eq!(stored_log(&tasks, &id), "one");
     }
 
     #[test]

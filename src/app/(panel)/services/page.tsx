@@ -1,4 +1,5 @@
 import { agent } from "@/lib/agent";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import styles from "@/components/page.module.css";
 import ServicesView from "./ServicesView";
 import { requireSession } from "@/lib/auth";
@@ -7,7 +8,7 @@ export const dynamic = "force-dynamic";
 
 export default async function ServicesPage() {
   await requireSession();
-  const services = await agent.services.list().catch(() => []);
+  const services = await agent.services.list().catch(() => null);
 
   return (
     <div>
@@ -18,7 +19,7 @@ export default async function ServicesPage() {
         </div>
       </div>
 
-      <ServicesView services={services} />
+      {services ? <ServicesView services={services} /> : <ReadFailed what="The services" />}
     </div>
   );
 }

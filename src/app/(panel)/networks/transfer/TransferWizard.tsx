@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import styles from "@/components/page.module.css";
 import rs from "../../settings/serverReset.module.css";
@@ -30,6 +30,8 @@ type Props = {
     { ok: true; id: string } | { ok: false; error: string }
   >;
 };
+
+const NO_ANSWER = "The panel did not answer. Check your connection and try again.";
 
 type Stage = "loading" | "choose" | "check" | "confirm" | "sent";
 type Key = string;
@@ -81,21 +83,28 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
 
+  const read = useCallback(() => {
+    setError(null);
+    load(networkId, to)
+      .then((r) => {
+        if (!r.ok) {
+          setError(r.error);
+          return;
+        }
+        setInv(r.inventory);
+        setTarget(r.target);
+        setTotpRequired(r.totpRequired);
+        setStage((s) => (s === "loading" ? "choose" : s));
+      })
+      .catch(() => setError(NO_ANSWER));
+  }, [load, networkId, to]);
+
   const loaded = useRef(false);
   useEffect(() => {
     if (loaded.current) return;
     loaded.current = true;
-    load(networkId, to).then((r) => {
-      if (!r.ok) {
-        setError(r.error);
-        return;
-      }
-      setInv(r.inventory);
-      setTarget(r.target);
-      setTotpRequired(r.totpRequired);
-      setStage((s) => (s === "loading" ? "choose" : s));
-    });
-  }, [load, networkId, to]);
+    read();
+  }, [read]);
 
   const selection = useMemo(() => toSelection(keys, stop, keep), [keys, stop, keep]);
   const count = selectionCount(selection);
@@ -106,7 +115,7 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
   const runCheck = () => {
     setError(null);
     start(async () => {
-      const r = await check(networkId, to, selection);
+      const r = await check(networkId, to, selection).catch(() => ({ ok: false as const, error: NO_ANSWER }));
       if (!r.ok) {
         setError(r.error);
         return;
@@ -120,7 +129,9 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
     e.preventDefault();
     setError(null);
     start(async () => {
-      const r = await send({ networkId, to, selection, redirectDns: redirectDns && zonesMoving.length > 0, password, totp });
+      const r = await send({ networkId, to, selection, redirectDns: redirectDns && zonesMoving.length > 0, password, totp }).catch(
+        () => ({ ok: false as const, error: NO_ANSWER }),
+      );
       if (!r.ok) {
         setError(r.error);
         return;
@@ -137,6 +148,9 @@ export default function TransferWizard({ networkId, to, load, check, send }: Pro
         <div role="alert" className={styles.error}>
           {error}
         </div>
+        <button type="button" className={styles.btn} onClick={read}>
+          Try again
+        </button>{" "}
         <Link className={styles.btnGhost} href="/networks">
           Back to My Networks
         </Link>

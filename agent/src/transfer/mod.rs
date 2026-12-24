@@ -137,6 +137,7 @@ pub struct AppItem {
     pub keypair: Option<String>,
     pub stop_during_copy: bool,
     pub keep_stopped: bool,
+    pub stopped: bool,
     pub bytes: u64,
     pub reason: Option<String>,
 }

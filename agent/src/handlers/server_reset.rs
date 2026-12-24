@@ -99,12 +99,16 @@ pub async fn start(
     if let Some(id) = state.tasks.live_task_id(TASK_KIND) {
         return Err(AgentError::Conflict(format!("a server reset is already running (task {id})")));
     }
-    if state.tasks.any_live_with_prefix("snapshots.") {
-        return Err(AgentError::Conflict(
-            "a server snapshot is being made, pulled or imported; wait for it to finish".into(),
-        ));
+    for (prefix, what) in [
+        ("snapshots.", "a server snapshot is being made, pulled or imported"),
+        ("transfers.", "a transfer is being packed, installed or removed"),
+        ("backups.", "a backup or restore is running"),
+    ] {
+        if state.tasks.any_live_with_prefix(prefix) {
+            return Err(AgentError::Conflict(format!("{what}; wait for it to finish")));
+        }
     }
-    let task = state.tasks.create(TASK_KIND);
+    let task = state.tasks.create_alone(TASK_KIND, &["snapshots.", "transfers.", "backups.", TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -165,7 +169,11 @@ pub async fn run(state: &AppState, plan: &ResetPlan, log: &(dyn Fn(String) + Syn
     for name in &plan.apps {
         let q = apps::DeleteQuery { wipe: plan.apps_wipe_data };
         st.step(format!("app {name}"), async {
-            s(apps::delete(State(state.clone()), Path(name.clone()), Query(q)).await)
+            let deleted = s(apps::delete(State(state.clone()), Path(name.clone()), Query(q)).await)?;
+            match &deleted.folder_kept {
+                Some(why) => Err(format!("the app was removed, but its folder is still there: {why}")),
+                None => Ok(()),
+            }
         })
         .await;
     }
@@ -240,7 +248,7 @@ pub async fn run(state: &AppState, plan: &ResetPlan, log: &(dyn Fn(String) + Syn
 
     st.section("System users", plan.system_users.len());
     for u in &plan.system_users {
-        let q = system::DeleteSystemUserQuery { remove_home: true };
+        let q = system::DeleteSystemUserQuery { remove_home: true, force: false };
         st.step(format!("user {u} and its home folder"), async {
             s(system::delete_system_user(Path(u.clone()), Query(q)).await)
         })

@@ -12,7 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path as FsPath, PathBuf};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 pub const AGENT_ENV_PREFIX: &str = "BY_AGENT_";
 const MAX_KEY_LEN: usize = 128;
@@ -20,7 +20,11 @@ const MAX_VALUE_LEN: usize = 8192;
 const KEEP_BACKUPS: usize = 20;
 const APPS_ENV_DIR: &str = "/etc/vps-panel/apps";
 
-static APPEND_LOCK: Mutex<()> = Mutex::const_new(());
+static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+pub(crate) async fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().await
+}
 
 #[derive(Deserialize)]
 pub struct AppendEnv {
@@ -145,7 +149,7 @@ pub async fn append_at(
     validate_name(name)?;
     validate_agent_key(key)?;
     validate_agent_value(value)?;
-    let _guard = APPEND_LOCK.lock().await;
+    let _guard = env_lock().await;
     let env_path = dir.join(format!("{name}.env"));
     let body = read_env(&env_path, name).await?;
     if key_exists(&body, key, docker) {
@@ -180,7 +184,7 @@ pub async fn replace_at(
     validate_name(name)?;
     validate_replace_key(key)?;
     validate_agent_value(value)?;
-    let _guard = APPEND_LOCK.lock().await;
+    let _guard = env_lock().await;
     let env_path = dir.join(format!("{name}.env"));
     let body = read_env(&env_path, name).await?;
     let mut entries = parse_app_env(&body, docker);

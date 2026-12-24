@@ -48,6 +48,15 @@ pub struct Preflight {
     pub done_steps: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Owners {
+    #[default]
+    Old,
+    Marked,
+    Set,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 struct Journal {
@@ -56,10 +65,12 @@ struct Journal {
     done: Vec<String>,
     created_dbs: Vec<String>,
     created_pg_dbs: Vec<String>,
+    restored_pg_dbs: Vec<String>,
     created_users: Vec<String>,
     placed: Vec<String>,
     uid_names: BTreeMap<u32, String>,
     gid_names: BTreeMap<u32, String>,
+    owners: Owners,
     zone_ids: Vec<i64>,
     zones: Vec<String>,
     merged_schemas: Vec<String>,
@@ -323,7 +334,7 @@ async fn occupied(state: &AppState) -> Vec<String> {
         if !own.is_empty() {
             busy.push(format!("database(s) {}", own.join(", ")));
         }
-        let panel_host = state.config.panel_host.to_lowercase();
+        let panel_host = crate::server_ip::panel_host_now(&state.config.panel_host).await.to_lowercase();
         let zones: Vec<String> = conn.query("SELECT name FROM pdns.domains").await.unwrap_or_default();
         let foreign: Vec<String> = zones
             .into_iter()
@@ -361,7 +372,7 @@ pub async fn start(State(state): State<AppState>, Json(req): Json<ImportReq>) ->
     crate::fs_atomic::chmod(Path::new(IMPORT_DIR), 0o700).await?;
     crate::fs_atomic::chown_blocking(Path::new(IMPORT_DIR), 0, 0)?;
     crate::fs_atomic::ensure_dir(&staging(&req.name), 0o700).await?;
-    let task = state.tasks.create_alone("snapshots.import", &["backups.", "snapshots."])?;
+    let task = state.tasks.create_alone("snapshots.import", &["backups.", "snapshots.", crate::handlers::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     let mut journal = journal.unwrap_or_else(|| Journal {
         snapshot: req.name.clone(),
@@ -444,9 +455,9 @@ async fn run(
             }
             "mariadb" => step_mariadb(state, m, &stage, j, task).await?,
             "dns-mail" => step_dns_mail(state, m, &stage, j, task).await?,
-            "postgres" => step_postgres(m, &stage, j, task).await?,
+            "postgres" => step_postgres(state, m, &stage, j, task).await?,
             "docker" => step_docker(state, &stage, j, task).await?,
-            "services" => step_services(state, j, task).await?,
+            "services" => step_services(state, &stage, j, task).await?,
             "settings" => step_settings(state, &stage, j, task).await?,
             "panel-b" => step_panel_b(state, &stage, req.replaces_old, task).await?,
             _ => {}
@@ -739,6 +750,11 @@ fn placement(path: &str, own_panel_host: &str) -> Place {
         "/etc/nginx/sites-available/vps-panel.conf",
         "/etc/nginx/sites-enabled/vps-panel.conf",
         "/etc/nginx/vps-panel-access.conf",
+        "/etc/vps-panel/installed-commit",
+        "/etc/vps-panel/installed-commit.pending",
+        "/etc/vps-panel/failed-update",
+        "/etc/vps-panel/firewall-set",
+        "/etc/vps-panel/panel-vhost.saved",
     ];
     if SKIP.iter().any(|s| path == *s || path.starts_with(&format!("{s}/"))) {
         return Place::Skip;
@@ -752,13 +768,25 @@ fn placement(path: &str, own_panel_host: &str) -> Place {
     Place::Put
 }
 
+enum Move<'a> {
+    Ask(&'a str),
+    Aside(&'a str),
+    Into(&'a str),
+}
+
+#[derive(PartialEq)]
+enum Before {
+    Unknown,
+    New,
+    Started,
+}
+
 fn place_tree(
     from: &Path,
     to: &Path,
-    placed: &mut Vec<String>,
     own_panel_host: &str,
     aside: Option<&Path>,
-    replaced: &mut Vec<String>,
+    record: &mut dyn FnMut(Move) -> std::io::Result<Before>,
 ) -> std::io::Result<()> {
     let rel = to.to_string_lossy().into_owned();
     if let Place::Skip = placement(&rel, own_panel_host) {
@@ -766,18 +794,23 @@ fn place_tree(
     }
     let from_meta = std::fs::symlink_metadata(from)?;
     let to_meta = std::fs::symlink_metadata(to).ok();
+    if to_meta.is_some() && record(Move::Ask(&rel))? == Before::Started {
+        return remove_any(from);
+    }
     match to_meta {
         None => {
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            record(Move::Into(&rel))?;
             move_path(from, to)?;
-            placed.push(rel);
         }
         Some(t) if from_meta.is_dir() && t.is_dir() && !t.file_type().is_symlink() => {
             for e in std::fs::read_dir(from)? {
                 let e = e?;
-                place_tree(&e.path(), &to.join(e.file_name()), placed, own_panel_host, aside, replaced)?;
+                if !e.file_name().to_string_lossy().starts_with(MOVED) {
+                    place_tree(&e.path(), &to.join(e.file_name()), own_panel_host, aside, record)?;
+                }
             }
         }
         Some(t) => {
@@ -787,17 +820,34 @@ fn place_tree(
                     if let Some(parent) = keep.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    move_path(to, &keep)?;
-                    replaced.push(rel.clone());
+                    if record(Move::Aside(&rel))? == Before::Started && std::fs::symlink_metadata(&keep).is_ok() {
+                        remove_any(to)?;
+                    } else {
+                        move_path(to, &keep)?;
+                    }
                 }
                 None if t.is_dir() && !t.file_type().is_symlink() => std::fs::remove_dir_all(to)?,
                 None => std::fs::remove_file(to)?,
             }
+            record(Move::Into(&rel))?;
             move_path(from, to)?;
-            placed.push(rel);
         }
     }
     Ok(())
+}
+
+fn note_move(m: Move, placed: &mut Vec<String>, replaced: &mut Vec<String>) -> Before {
+    let (list, path) = match m {
+        Move::Ask(p) if placed.iter().any(|x| x == p) => return Before::Started,
+        Move::Ask(_) => return Before::Unknown,
+        Move::Aside(p) => (replaced, p),
+        Move::Into(p) => (placed, p),
+    };
+    if list.iter().any(|x| x == path) {
+        return Before::Started;
+    }
+    list.push(path.to_string());
+    Before::New
 }
 
 async fn fill_from_stage(staged: &Path, live: &Path, key: &str, keep_owner: bool, j: &mut Journal) -> AgentResult<()> {
@@ -835,6 +885,9 @@ pub(crate) fn move_children(staged: &Path, live: &Path, keep_owner: bool) -> std
     let mut n = 0;
     for e in std::fs::read_dir(staged)? {
         let e = e?;
+        if e.file_name().to_string_lossy().starts_with(MOVED) {
+            continue;
+        }
         let target = live.join(e.file_name());
         if let Ok(t) = std::fs::symlink_metadata(&target) {
             if t.is_dir() && !t.file_type().is_symlink() {
@@ -850,19 +903,54 @@ pub(crate) fn move_children(staged: &Path, live: &Path, keep_owner: bool) -> std
     Ok(n)
 }
 
+const MOVED: &str = ".vps-panel-moved-";
+const MOVING: &str = ".vps-panel-moving-";
+
+fn beside(path: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| std::io::Error::other(format!("{} has no name", path.display())))?;
+    let mut hidden = std::ffi::OsString::from(prefix);
+    hidden.push(name);
+    Ok(path.with_file_name(hidden))
+}
+
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn remove_unfinished_move(path: &Path) -> std::io::Result<()> {
+    remove_any(&beside(path, MOVING)?)
+}
+
 pub(crate) fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(nix::libc::EXDEV) => {
-            let status = std::process::Command::new("cp").arg("-a").arg(from).arg(to).status()?;
-            if !status.success() {
-                return Err(std::io::Error::other(format!("cp -a {} failed", from.display())));
-            }
-            let _ = if from.is_dir() { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) };
-            Ok(())
-        }
+        Err(e) if e.raw_os_error() == Some(nix::libc::EXDEV) => copy_then_rename(from, to),
         Err(e) => Err(e),
     }
+}
+
+fn copy_then_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let part = beside(to, MOVING)?;
+    remove_any(&part)?;
+    let copied = std::process::Command::new("cp").arg("-a").arg("--").arg(from).arg(&part).status().and_then(|s| {
+        if s.success() {
+            std::fs::rename(&part, to)
+        } else {
+            Err(std::io::Error::other(format!("cp -a {} failed", from.display())))
+        }
+    });
+    if let Err(e) = copied {
+        let _ = remove_any(&part);
+        return Err(e);
+    }
+    let old = beside(from, MOVED)?;
+    let _ = std::fs::rename(from, &old).and_then(|_| remove_any(&old));
+    Ok(())
 }
 
 fn owner_maps(j: &Journal) -> (HashMap<u32, u32>, HashMap<u32, u32>, Vec<String>) {
@@ -896,16 +984,32 @@ fn owner_maps(j: &Journal) -> (HashMap<u32, u32>, HashMap<u32, u32>, Vec<String>
     (uids, gids, unknown)
 }
 
-fn remap_owners(root: &Path, uids: &HashMap<u32, u32>, gids: &HashMap<u32, u32>) -> u64 {
-    if uids.is_empty() && gids.is_empty() {
-        return 0;
-    }
+const OWNER_MARK: u32 = 0x7000_0000;
+
+fn mark_owner(id: u32, ids: &HashMap<u32, u32>) -> Option<u32> {
+    ids.get(&id).map(|new| OWNER_MARK + new)
+}
+
+fn unmark_owner(id: u32) -> Option<u32> {
+    (OWNER_MARK..0x8000_0000).contains(&id).then(|| id - OWNER_MARK)
+}
+
+fn change_owners(
+    fs_root: &Path,
+    own_panel_host: &str,
+    uid: &dyn Fn(u32) -> Option<u32>,
+    gid: &dyn Fn(u32) -> Option<u32>,
+) -> u64 {
     let mut changed = 0;
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![fs_root.to_path_buf()];
     while let Some(p) = stack.pop() {
+        let live = Path::new("/").join(p.strip_prefix(fs_root).unwrap_or(&p));
+        if let Place::Skip = placement(&live.to_string_lossy(), own_panel_host) {
+            continue;
+        }
         let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-        let nu = uids.get(&m.uid()).copied();
-        let ng = gids.get(&m.gid()).copied();
+        let nu = uid(m.uid());
+        let ng = gid(m.gid());
         if nu.is_some() || ng.is_some() {
             let _ = std::os::unix::fs::lchown(&p, nu, ng);
             changed += 1;
@@ -941,56 +1045,78 @@ fn leave_out_refused_units(fs_root: &Path) -> Vec<String> {
 async fn step_files(state: &AppState, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let fs_root = stage.join("fs");
     let own_host = crate::server_ip::panel_host_now(&state.config.panel_host).await.to_lowercase();
+    if j.uid_names.is_empty() && j.gid_names.is_empty() {
+        j.owners = Owners::Set;
+    }
     for name in leave_out_refused_units(&fs_root) {
         task.log(format!("app {name}: its start command is not accepted, its service is left out"));
         j.notes.push(format!(
             "app {name}: its service was not installed, because its start command is not one the panel accepts. Deploy it again here."
         ));
     }
-    let fs2 = fs_root.clone();
-    let host2 = own_host.clone();
+    set_staged_owners(&fs_root, &own_host, j, task).await?;
+    let mut jj = j.clone();
     let aside = stage.join("replaced");
-    let (placed, replaced, failed) = tokio::task::spawn_blocking(move || {
-        let mut placed = Vec::new();
-        let mut replaced = Vec::new();
+    let before = j.placed.len();
+    let rt = tokio::runtime::Handle::current();
+    let (jj, failed) = tokio::task::spawn_blocking(move || {
         let result = (|| -> std::io::Result<()> {
-            if fs2.exists() {
-                for e in std::fs::read_dir(&fs2)? {
-                    let e = e?;
-                    let to = Path::new("/").join(e.file_name());
-                    place_tree(&e.path(), &to, &mut placed, &host2, Some(&aside), &mut replaced)?;
+            if !fs_root.exists() {
+                return Ok(());
+            }
+            let mut record = |m: Move| {
+                let seen = note_move(m, &mut jj.placed, &mut jj.replaced);
+                if seen == Before::New {
+                    rt.block_on(save_journal(&jj)).map_err(|e| std::io::Error::other(e.to_string()))?;
                 }
+                Ok(seen)
+            };
+            for e in std::fs::read_dir(&fs_root)? {
+                let e = e?;
+                place_tree(&e.path(), &Path::new("/").join(e.file_name()), &own_host, Some(&aside), &mut record)?;
             }
             Ok(())
         })();
-        (placed, replaced, result.err())
+        (jj, result.err())
     })
     .await
     .map_err(|e| AgentError::Other(anyhow::anyhow!("place files: {e}")))?;
-    task.log(format!("{} paths put in place", placed.len()));
-
-    let (uids, gids, unknown) = owner_maps(j);
-    if !unknown.is_empty() {
-        j.notes.push(format!(
-            "owners unknown on this server, given to root: {}",
-            unknown.join(", ")
-        ));
-    }
-    let roots: Vec<PathBuf> = placed.iter().map(PathBuf::from).collect();
-    let n = tokio::task::spawn_blocking(move || roots.iter().map(|r| remap_owners(r, &uids, &gids)).sum::<u64>())
-        .await
-        .unwrap_or(0);
-    if n > 0 {
-        task.log(format!("{n} files given this server's owner of the same name"));
-    }
-    j.placed.extend(placed);
-    j.replaced.extend(replaced);
+    *j = jj;
+    task.log(format!("{} paths put in place", j.placed.len() - before));
     if let Some(e) = failed {
-        save_journal(j).await?;
         return Err(AgentError::Other(anyhow::anyhow!("putting the files in place: {e}")));
     }
     merge_root_ssh(stage, task).await;
     Ok(())
+}
+
+async fn set_staged_owners(fs_root: &Path, own_host: &str, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+    if j.owners == Owners::Set {
+        return Ok(());
+    }
+    let (uids, gids, unknown) = owner_maps(j);
+    if j.owners == Owners::Old {
+        let (root, host) = (fs_root.to_path_buf(), own_host.to_string());
+        let n = tokio::task::spawn_blocking(move || {
+            change_owners(&root, &host, &|id| mark_owner(id, &uids), &|id| mark_owner(id, &gids))
+        })
+        .await
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("owners: {e}")))?;
+        if n > 0 {
+            task.log(format!("{n} files get this server's owner of the same name"));
+        }
+        if !unknown.is_empty() {
+            j.notes.push(format!("owners unknown on this server, given to root: {}", unknown.join(", ")));
+        }
+        j.owners = Owners::Marked;
+        save_journal(j).await?;
+    }
+    let (root, host) = (fs_root.to_path_buf(), own_host.to_string());
+    tokio::task::spawn_blocking(move || change_owners(&root, &host, &unmark_owner, &unmark_owner))
+        .await
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("owners: {e}")))?;
+    j.owners = Owners::Set;
+    save_journal(j).await
 }
 
 async fn merge_root_ssh(stage: &Path, task: &TaskHandle) {
@@ -1102,7 +1228,11 @@ async fn step_mariadb(state: &AppState, m: &Manifest, stage: &Path, j: &mut Jour
             j.new_db_accounts = Some(new_accounts(&created_accounts(&sql), &here));
             save_journal(j).await?;
         }
-        mariadb_file(&users, None).await?;
+        let (sql, roles) = super::dumps::without_role_grants(&tokio::fs::read_to_string(&users).await?);
+        exec::run_with_input("mariadb", ["--local-infile=0"], &sql).await?;
+        if roles > 0 {
+            j.notes.push("MariaDB roles are not moved: an account that got its access through a role needs that access again".into());
+        }
         task.log(format!("{} MariaDB account(s) with their grants", m.inventory.mariadb_users));
     }
     Ok(())
@@ -1239,7 +1369,7 @@ async fn make_way_for_own_zone(
     let saved = match j.own_zone.clone() {
         Some(saved) => saved,
         None => {
-            let host = state.config.panel_host.to_lowercase();
+            let host = crate::server_ip::panel_host_now(&state.config.panel_host).await.to_lowercase();
             if host.is_empty() {
                 return Ok(None);
             }
@@ -1454,7 +1584,11 @@ fn new_accounts(listed: &[(String, String, String)], here: &[(String, String)]) 
         .collect()
 }
 
-async fn step_postgres(m: &Manifest, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+fn dump_needs_pgvector(contents: &str) -> bool {
+    contents.lines().any(|l| l.contains(" EXTENSION - vector"))
+}
+
+async fn step_postgres(state: &AppState, m: &Manifest, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let dir = stage.join("db/postgres");
     if !dir.exists() {
         return Ok(());
@@ -1465,26 +1599,54 @@ async fn step_postgres(m: &Manifest, stage: &Path, j: &mut Journal, task: &TaskH
         let p = roles.to_string_lossy().into_owned();
         exec::run("bash", ["-c", r#"runuser -u postgres -- psql -X -q < "$1""#, "roles", p.as_str()]).await?;
     }
-    j.created_pg_dbs = m.inventory.postgres_databases.clone();
-    save_journal(j).await?;
-    let mut rd = tokio::fs::read_dir(&dir).await?;
-    while let Ok(Some(e)) = rd.next_entry().await {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if !n.ends_with(".dump") {
+    let dumps: Vec<(String, String)> = m
+        .inventory
+        .postgres_databases
+        .iter()
+        .map(|db| (db.clone(), dir.join(format!("{}.dump", super::dumps::file_safe(db)))))
+        .filter(|(_, p)| p.exists())
+        .map(|(db, p)| (db, p.to_string_lossy().into_owned()))
+        .collect();
+    let mut vector = false;
+    for (_, p) in &dumps {
+        vector |= dump_needs_pgvector(&exec::run("pg_restore", ["-l", p.as_str()]).await?.stdout);
+    }
+    if vector && !crate::handlers::postgres::pgvector_status().await.map(|s| s.0.available).unwrap_or(false) {
+        install(state, "pgvector", task).await?;
+    }
+    for (db, p) in &dumps {
+        if j.restored_pg_dbs.contains(db) {
             continue;
         }
-        let p = e.path().to_string_lossy().into_owned();
-        task.log(format!("restoring PostgreSQL {n}"));
-        if let Err(e) = exec::run(
+        if j.created_pg_dbs.contains(db) {
+            exec::run("runuser", ["-u", "postgres", "--", "dropdb", "--if-exists", "--force", db.as_str()]).await?;
+        } else {
+            let sql = format!("SELECT 1 FROM pg_database WHERE datname = '{}'", db.replace('\'', "''"));
+            if crate::transfer::target::pg_has(&sql).await {
+                return Err(AgentError::Conflict(format!(
+                    "this server has a PostgreSQL database named {db} of its own; rename or remove it, then import again"
+                )));
+            }
+            j.created_pg_dbs.push(db.clone());
+            save_journal(j).await?;
+        }
+        task.log(format!("restoring PostgreSQL {db}"));
+        exec::run(
             "bash",
             ["-c", r#"runuser -u postgres -- pg_restore --create --exit-on-error -d postgres < "$1""#, "restore", p.as_str()],
         )
-        .await
-        {
-            j.notes.push(format!("PostgreSQL {n}: {e}"));
-        }
+        .await?;
+        j.restored_pg_dbs.push(db.clone());
+        save_journal(j).await?;
     }
     Ok(())
+}
+
+fn stopped_apps(stage: &Path) -> Vec<String> {
+    read_json(&stage.join("system/settings.json"))
+        .get("stopped_apps")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
 }
 
 async fn step_docker(state: &AppState, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
@@ -1565,8 +1727,13 @@ async fn step_docker(state: &AppState, stage: &Path, j: &mut Journal, task: &Tas
             rows.collect()
         })
         .unwrap_or_default();
+    let stopped = stopped_apps(stage);
     for (name, source_dir, port, subdomain) in apps {
         if !Path::new(&format!("/etc/vps-panel/apps/{name}.docker.json")).exists() {
+            continue;
+        }
+        if stopped.contains(&name) {
+            j.notes.push(format!("Docker app {name} was stopped on the old server, so it was not started here; press Deploy on it when you need it"));
             continue;
         }
         task.log(format!("Docker app {name}: getting its image"));
@@ -1588,7 +1755,7 @@ async fn step_docker(state: &AppState, stage: &Path, j: &mut Journal, task: &Tas
     Ok(())
 }
 
-async fn step_services(state: &AppState, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
+async fn step_services(state: &AppState, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let _ = exec::run("systemctl", ["daemon-reload"]).await;
     let mut quarantined = Vec::new();
     for _ in 0..50 {
@@ -1626,8 +1793,13 @@ async fn step_services(state: &AppState, j: &mut Journal, task: &TaskHandle) -> 
             rows.collect()
         })
         .unwrap_or_default();
+    let stopped = stopped_apps(stage);
     for name in apps {
         if Path::new(&format!("/etc/vps-panel/apps/{name}.docker.json")).exists() {
+            continue;
+        }
+        if stopped.contains(&name) {
+            j.notes.push(format!("app {name} was stopped on the old server and is left stopped here"));
             continue;
         }
         let unit = format!("vps-app-{name}");
@@ -1670,11 +1842,23 @@ pub(crate) fn ufw_args(line: &str) -> Option<Vec<String>> {
     (!args.is_empty()).then_some(args)
 }
 
+fn other_rules(added: &str) -> Vec<&str> {
+    added.lines().map(str::trim).filter(|l| l.starts_with("ufw ") && !l.starts_with("ufw allow")).collect()
+}
+
 async fn step_settings(state: &AppState, stage: &Path, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let fw = read_json(&stage.join("system/firewall.json"));
     let ours = exec::run("ufw", ["show", "added"]).await.map(|o| o.stdout).unwrap_or_default();
     let mut added = 0;
-    for line in fw.get("ufw_added").and_then(Value::as_str).unwrap_or("").lines() {
+    let rules = fw.get("ufw_added").and_then(Value::as_str).unwrap_or("");
+    let left_out: Vec<&str> = other_rules(rules).into_iter().filter(|r| !ours.lines().any(|l| l.trim() == *r)).collect();
+    if !left_out.is_empty() {
+        j.notes.push(format!(
+            "these firewall rules of the old server were not taken over; add the ones you still need: {}",
+            left_out.join("; ")
+        ));
+    }
+    for line in rules.lines() {
         let line = line.trim();
         if !line.starts_with("ufw allow") || ours.lines().any(|l| l.trim() == line) {
             continue;
@@ -1742,7 +1926,8 @@ async fn step_settings(state: &AppState, stage: &Path, j: &mut Journal, task: &T
             Err(e) => j.notes.push(format!("swap was not made ({e})")),
         }
     }
-    if let Some(token) = settings.pointer("/env/MCP_TOKEN").and_then(Value::as_str) {
+    let named_keys = merge::has_mcp_keys(&stage.join("panel/panel.db"));
+    if let Some(token) = settings.pointer("/env/MCP_TOKEN").and_then(Value::as_str).filter(|_| !named_keys) {
         if let Err(e) = set_env_key(state, "MCP_TOKEN", token).await {
             j.notes.push(format!("MCP_TOKEN was not set ({e})"));
         }
@@ -1792,7 +1977,10 @@ async fn set_env_key(state: &AppState, key: &str, value: &str) -> AgentResult<()
 
 async fn step_panel_b(state: &AppState, stage: &Path, replaces_old: bool, task: &TaskHandle) -> AgentResult<()> {
     let db = stage.join("panel/panel.db");
-    state.panel_db.with(|c| merge::merge_panel_part_b(c, &db, replaces_old))?;
+    let keys = state.panel_db.with(|c| merge::merge_panel_part_b(c, &db, replaces_old))?;
+    if keys > 0 {
+        task.log(format!("{keys} MCP key(s) of the old server work here too, with the same access"));
+    }
     if replaces_old {
         let key = stage.join("panel/node-identity.key");
         if key.exists() {
@@ -1815,20 +2003,49 @@ pub struct DiscardReq {
 }
 
 pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>) -> AgentResult<Json<crate::ipc::OkResponse>> {
+    if state.tasks.any_live_with_prefix(DISCARD_KIND) {
+        return Err(AgentError::Conflict(DISCARD_GOES_ON.into()));
+    }
     if state.tasks.any_live_with_prefix("snapshots.") {
         return Err(AgentError::Conflict("a snapshot task is running".into()));
     }
     if !format::is_valid_stem(&req.name) {
         return Err(AgentError::Invalid("not a snapshot name".into()));
     }
-    let Some(mut j) = load_journal(&req.name).await else {
+    let Some(j) = load_journal(&req.name).await else {
         let _ = tokio::fs::remove_dir_all(staging(&req.name)).await;
         return Ok(Json(crate::ipc::OkResponse::default()));
     };
     if j.finished {
         return Err(AgentError::Conflict("that import finished; there is nothing to discard".into()));
     }
-    let stage = staging(&req.name);
+    let task = state.tasks.create_alone(DISCARD_KIND, &["backups.", "snapshots.", "transfers.", crate::handlers::server_reset::TASK_KIND])?;
+    let work = tokio::spawn(async move {
+        task.start();
+        let result = Box::pin(run_discard(&state, &req.name, j)).await;
+        match &result {
+            Ok(()) => task.log("what the import put here is removed, and this server's own files are back"),
+            Err(e) => task.log(e.to_string()),
+        }
+        task.finish(result.is_ok());
+        result
+    });
+    finished_soon(work, DISCARD_GOES_ON).await?;
+    Ok(Json(crate::ipc::OkResponse::default()))
+}
+
+const DISCARD_KIND: &str = "snapshots.discard";
+const DISCARD_GOES_ON: &str = "Discard is still working in the background. It is done when its line on the Tasks page says so.";
+
+pub(crate) async fn finished_soon(work: tokio::task::JoinHandle<AgentResult<()>>, goes_on: &str) -> AgentResult<()> {
+    match tokio::time::timeout(Duration::from_secs(50), work).await {
+        Ok(done) => done.map_err(|e| AgentError::Other(anyhow::anyhow!("discard: {e}")))?,
+        Err(_) => Err(AgentError::Conflict(goes_on.into())),
+    }
+}
+
+async fn run_discard(state: &AppState, stem: &str, mut j: Journal) -> AgentResult<()> {
+    let stage = staging(stem);
     j.discarding = true;
     let _ = save_journal(&j).await;
     let mut not_back: Vec<String> = Vec::new();
@@ -1926,15 +2143,18 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
     let mut not_removed_paths = Vec::new();
     for p in std::mem::take(&mut j.placed).into_iter().rev() {
         if let Some(vol) = p.strip_prefix("docker-volume:") {
-            if exec::run("docker", ["volume", "rm", vol]).await.is_err() {
+            if exec::run("docker", ["volume", "rm", "-f", vol]).await.is_err() {
                 tracing::warn!(volume = %vol, "discard: Docker volume left in place (a container uses it)");
             }
             continue;
         }
+        let path = Path::new(&p);
+        if let Err(e) = remove_unfinished_move(path) {
+            tracing::warn!(path = %p, error = %e, "discard: a half copied file was left in place");
+        }
         if j.replaced.contains(&p) {
             continue;
         }
-        let path = Path::new(&p);
         if path.components().count() < 3 {
             continue;
         }
@@ -1984,7 +2204,7 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardReq>)
         )));
     }
     let _ = tokio::fs::remove_dir_all(&stage).await;
-    Ok(Json(crate::ipc::OkResponse::default()))
+    Ok(())
 }
 
 async fn delete_zone(conn: &mut mysql_async::Conn, id: i64) -> AgentResult<()> {
@@ -2125,7 +2345,7 @@ mod tests {
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut placed = Vec::new();
         let mut replaced = Vec::new();
-        place_tree(&from, &to, &mut placed, "", None, &mut replaced).unwrap();
+        place_tree(&from, &to, "", None, &mut |m| Ok(note_move(m, &mut placed, &mut replaced))).unwrap();
         assert_eq!(std::fs::read(to.join("apps/shop/app.js")).unwrap(), b"new");
         assert_eq!(std::fs::read(to.join("apps/keep.txt")).unwrap(), b"here");
         assert_eq!(placed, vec![to.join("apps/shop/app.js").to_string_lossy().into_owned()]);
@@ -2167,6 +2387,102 @@ mod tests {
     }
 
     #[test]
+    fn a_move_to_another_disk_is_whole_or_not_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("stage/shop");
+        let to = tmp.path().join("srv/shop");
+        std::fs::create_dir_all(from.join("uploads")).unwrap();
+        std::fs::write(from.join("uploads/a.txt"), b"a").unwrap();
+        std::fs::create_dir_all(tmp.path().join("srv/.vps-panel-moving-shop/uploads")).unwrap();
+        std::fs::write(tmp.path().join("srv/.vps-panel-moving-shop/uploads/half"), b"h").unwrap();
+        copy_then_rename(&from, &to).unwrap();
+        assert_eq!(std::fs::read(to.join("uploads/a.txt")).unwrap(), b"a");
+        assert!(!to.join("uploads/half").exists() && !from.exists());
+        assert_eq!(std::fs::read_dir(tmp.path().join("srv")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(tmp.path().join("stage")).unwrap().count(), 0);
+        assert!(copy_then_rename(&from, &tmp.path().join("srv/none")).is_err());
+        assert_eq!(std::fs::read_dir(tmp.path().join("srv")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn leftovers_of_a_finished_move_are_not_moved_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (staged, live) = (tmp.path().join("stage/_data"), tmp.path().join("live"));
+        std::fs::create_dir_all(staged.join(".vps-panel-moved-db")).unwrap();
+        std::fs::write(staged.join("new"), b"n").unwrap();
+        assert_eq!(move_children(&staged, &live, false).unwrap(), 1);
+        assert!(!live.join(".vps-panel-moved-db").exists() && !staged.exists());
+    }
+
+    #[test]
+    fn placing_goes_on_after_a_stop_without_losing_this_servers_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("stage/fs/etc/cron.d");
+        let to = tmp.path().join("live/etc/cron.d");
+        let aside = tmp.path().join("stage/replaced");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        for name in ["one", "two"] {
+            std::fs::write(from.join(name), b"old server").unwrap();
+        }
+        std::fs::write(to.join("one"), b"this server").unwrap();
+        let (mut placed, mut replaced) = (Vec::new(), Vec::new());
+        let mut left = 1;
+        let stopped = place_tree(&from.join("one"), &to.join("one"), "", Some(&aside), &mut |m| {
+            let seen = note_move(m, &mut placed, &mut replaced);
+            if seen == Before::New {
+                if left == 0 {
+                    return Err(std::io::Error::other("stopped"));
+                }
+                left -= 1;
+            }
+            Ok(seen)
+        });
+        assert!(stopped.is_err());
+        let kept = |name: &str| aside.join(to.join(name).to_string_lossy().trim_start_matches('/'));
+        assert_eq!(std::fs::read(kept("one")).unwrap(), b"this server");
+        assert_eq!(replaced.len(), 1);
+        placed.clear();
+
+        place_tree(&from, &to, "", Some(&aside), &mut |m| Ok(note_move(m, &mut placed, &mut replaced))).unwrap();
+        assert_eq!(std::fs::read(to.join("one")).unwrap(), b"old server");
+        assert_eq!(std::fs::read(to.join("two")).unwrap(), b"old server");
+        assert_eq!((placed.len(), replaced.len()), (2, 1));
+
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("one"), b"old server").unwrap();
+        place_tree(&from, &to, "", Some(&aside), &mut |m| Ok(note_move(m, &mut placed, &mut replaced))).unwrap();
+        assert!(!from.join("one").exists());
+        assert_eq!(std::fs::read(kept("one")).unwrap(), b"this server");
+    }
+
+    #[test]
+    fn owners_are_changed_once_however_often_the_step_runs() {
+        let ids = HashMap::from([(1001, 1002), (1002, 1001), (1005, 0)]);
+        let again = |id: u32| mark_owner(id, &ids).unwrap_or(id);
+        for (old, new) in [(1001, 1002), (1002, 1001), (1005, 0), (33, 33)] {
+            let marked = again(again(old));
+            let done = unmark_owner(marked).unwrap_or(marked);
+            assert_eq!(done, new);
+            assert_eq!(unmark_owner(done), None);
+        }
+    }
+
+    #[test]
+    fn firewall_rules_that_are_not_taken_over_are_named() {
+        let rules = "Added user rules (see 'ufw status' for running firewall):\nufw allow 80/tcp\nufw deny from 203.0.113.9\nufw limit 22/tcp\nufw reject 25\n";
+        assert_eq!(other_rules(rules), ["ufw deny from 203.0.113.9", "ufw limit 22/tcp", "ufw reject 25"]);
+        assert!(other_rules("ufw allow 80/tcp\n").is_empty());
+    }
+
+    #[test]
+    fn a_dump_that_needs_pgvector_is_recognised() {
+        let toc = ";\n; Archive created at 2026-01-02\n2; 3079 16385 EXTENSION - vector \n3; 0 0 COMMENT - EXTENSION vector \n";
+        assert!(dump_needs_pgvector(toc));
+        assert!(!dump_needs_pgvector("2; 3079 16385 EXTENSION - pgcrypto \n5; 0 0 TABLE public vector shop\n"));
+    }
+
+    #[test]
     fn a_replaced_file_is_kept_aside_for_discard() {
         let tmp = tempfile::tempdir().unwrap();
         let from = tmp.path().join("stage/fs/etc/cron.d");
@@ -2177,7 +2493,7 @@ mod tests {
         std::fs::write(from.join("vps-panel-backup"), b"old server").unwrap();
         std::fs::write(to.join("vps-panel-backup"), b"fresh install").unwrap();
         let (mut placed, mut replaced) = (Vec::new(), Vec::new());
-        place_tree(&from, &to, &mut placed, "", Some(&aside), &mut replaced).unwrap();
+        place_tree(&from, &to, "", Some(&aside), &mut |m| Ok(note_move(m, &mut placed, &mut replaced))).unwrap();
         let target = to.join("vps-panel-backup");
         assert_eq!(std::fs::read(&target).unwrap(), b"old server");
         assert_eq!(replaced, vec![target.to_string_lossy().into_owned()]);
@@ -2312,7 +2628,7 @@ mod tests {
         std::fs::create_dir_all(from.join("apps")).unwrap();
         std::fs::write(from.join("apps/app.js"), b"old server").unwrap();
         let (mut placed, mut replaced) = (Vec::new(), Vec::new());
-        place_tree(&from, &srv, &mut placed, "", Some(&aside), &mut replaced).unwrap();
+        place_tree(&from, &srv, "", Some(&aside), &mut |m| Ok(note_move(m, &mut placed, &mut replaced))).unwrap();
         let rel = srv.to_string_lossy().into_owned();
         assert_eq!(placed, vec![rel.clone()]);
         assert_eq!(replaced, vec![rel.clone()]);

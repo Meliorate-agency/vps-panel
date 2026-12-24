@@ -2,6 +2,7 @@ import Link from "next/link";
 import { requireSession } from "@/lib/auth";
 import {
   formatAuditTs,
+  formatLongDay,
   getPanelTimezone,
   listAuditDays,
   listAuditForDay,
@@ -15,18 +16,6 @@ import audit from "./audit.module.css";
 export const dynamic = "force-dynamic";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-function formatLongDate(day: string, tz: string): string {
-  const d = new Date(`${day}T12:00:00Z`);
-  if (Number.isNaN(d.getTime())) return day;
-  return d.toLocaleDateString(undefined, {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-    timeZone: tz,
-  });
-}
 
 export default async function AuditPage({
   searchParams,
@@ -111,7 +100,7 @@ export default async function AuditPage({
           }
         />
         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", minWidth: 220 }}>
-          <strong style={{ fontSize: 15 }}>{formatLongDate(currentDay, tz)}</strong>
+          <strong style={{ fontSize: 15 }}>{formatLongDay(currentDay)}</strong>
           <span className={styles.muted} style={{ fontSize: 12 }}>
             {currentDay}
             {isToday ? " · today" : ""}

@@ -5,10 +5,12 @@ import type { HistoryRow } from "@/lib/terminalHistory";
 import pageStyles from "@/components/page.module.css";
 import styles from "./terminal.module.css";
 import FsTree from "./FsTree";
+import { parseCd, resolveCd } from "./cd";
 import {
   clearHistoryAction,
   deleteHistoryAction,
   historyAction,
+  listDirsAction,
   recordCommandAction,
 } from "@/server-actions/terminal";
 
@@ -44,24 +46,6 @@ function envFilesFor(app: string): string[] {
     `/srv/apps/${app}/.env`,
     `/srv/apps/${app}/.env.local`,
   ];
-}
-
-function resolveCd(cwd: string, arg: string): string {
-  const target = arg.trim() || "/root";
-  const base = target.startsWith("/")
-    ? []
-    : cwd.split("/").filter(Boolean);
-  const start = target === "~" || target.startsWith("~/")
-    ? ["root"]
-    : base;
-  const rest = (target === "~" ? "" : target.replace(/^~\//, "")).split("/").filter(Boolean);
-  const out = [...start];
-  for (const seg of rest) {
-    if (seg === ".") continue;
-    if (seg === "..") out.pop();
-    else out.push(seg);
-  }
-  return `/${out.join("/")}`.replace(/\/+/g, "/").replace(/(.)\/$/, "$1");
 }
 
 function joinPastedLines(text: string): { command: string; lines: number } {
@@ -114,6 +98,16 @@ export default function TerminalConsole({
   const inputRef = useRef<HTMLInputElement>(null);
   const blockId = useRef(0);
   const sessionCommands = useRef<string[]>([]);
+  const previousCwd = useRef(initialPath);
+
+  const changeCwd = useCallback(
+    (next: string) => {
+      if (next === cwd) return;
+      previousCwd.current = cwd;
+      setCwd(next);
+    },
+    [cwd],
+  );
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -160,12 +154,33 @@ export default function TerminalConsole({
       const cmd = command.trim();
       if (!cmd || running) return;
 
-      if ((cmd === "cd" || cmd.startsWith("cd ")) && !/[;&|]/.test(cmd)) {
-        const target = resolveCd(cwd, cmd.slice(2));
-        setCwd(target);
+      const cd = parseCd(cmd);
+      if (cd) {
         setInput("");
         setRecallIndex(null);
         sessionCommands.current.unshift(cmd);
+        let problem = "error" in cd ? cd.error : null;
+        if ("target" in cd) {
+          const target = resolveCd(cwd, previousCwd.current, cd.target);
+          setRunning(true);
+          const found = await listDirsAction(target).catch(() => null);
+          setRunning(false);
+          if (found?.ok) changeCwd(target);
+          else {
+            problem = found
+              ? `Could not open the folder ${target}. Check that it exists.`
+              : "The server did not answer. Try again in a moment.";
+          }
+        }
+        if (problem) {
+          const line: Line = { text: problem, stream: "err" };
+          const id = ++blockId.current;
+          setBlocks((prev) => [
+            ...prev,
+            { id, cwd, command: cmd, runAs, lines: [line], dropped: 0, exitCode: 1, running: false },
+          ]);
+        }
+        requestAnimationFrame(() => inputRef.current?.focus());
         return;
       }
       if (cmd === "clear") {
@@ -276,7 +291,7 @@ export default function TerminalConsole({
         inputRef.current?.focus();
       }
     },
-    [cwd, running, appendLine, appendLines, runAs, loadEnv, timeoutSecs],
+    [cwd, running, changeCwd, appendLine, appendLines, runAs, loadEnv, timeoutSecs],
   );
 
   const recall = (direction: 1 | -1) => {
@@ -302,7 +317,7 @@ export default function TerminalConsole({
     <div className={styles.layout}>
       <aside className={styles.paneLeft}>
         <div className={styles.paneTitle}>Filesystem</div>
-        <FsTree selected={cwd} onSelect={setCwd} />
+        <FsTree selected={cwd} onSelect={changeCwd} />
       </aside>
 
       <section className={styles.paneCenter}>

@@ -19,6 +19,9 @@ import { db } from "@/lib/db";
 import { getSetting, setSetting } from "@/lib/settings";
 import { applyAppRouting } from "@/lib/appRouting";
 import { recordAppDeploy, slotConflict } from "@/lib/appRows";
+import { isAppName } from "@/app/(panel)/apps/appName";
+import { envText, readEnvText, sameEnvText } from "@/app/(panel)/apps/envText";
+import { withoutLogin } from "@/app/(panel)/apps/repoUrl";
 
 export type ActionResult<T = undefined> =
   | { ok: true; data?: T }
@@ -71,7 +74,8 @@ export async function deployAppAction(
 ): Promise<ActionResult<{ taskId: string }>> {
   if (fd.get("runtime") === "docker") return deployDockerApp(fd);
   const s = await requireAdmin();
-  const env = fd.has("env") ? parseEnv(String(fd.get("env") ?? "")) : undefined;
+  const env = envFromForm(fd);
+  if (!env.ok) return env;
   const repoUrlRaw = String(fd.get("repo_url") ?? "").trim();
   const stepRaw = String(fd.get("step") ?? "all");
   const step: CreateApp["step"] = (
@@ -85,8 +89,8 @@ export async function deployAppAction(
     port: Number(fd.get("port") ?? 0),
     subdomain: String(fd.get("subdomain") ?? "").trim().toLowerCase(),
     runtime: String(fd.get("runtime") ?? "node"),
-    exec_start: String(fd.get("exec_start") ?? "/usr/bin/npm start"),
-    env,
+    exec_start: String(fd.get("exec_start") ?? "").trim() || undefined,
+    env: env.env,
     issue_ssl: fd.get("issue_ssl") === "on",
     skip_dns_check: fd.get("skip_dns_check") === "on",
     repo_url: repoUrlRaw || undefined,
@@ -126,6 +130,10 @@ async function deployDockerApp(fd: FormData): Promise<ActionResult<{ taskId: str
     : "deploy";
   const name = String(fd.get("name") ?? "").trim();
   const repoUrl = String(fd.get("repo_url") ?? "").trim();
+  const env = envFromForm(fd);
+  if (!env.ok) return env;
+  const buildArgs = readEnvText(fromGit ? String(fd.get("build_args") ?? "") : "", "Build variables");
+  if (!buildArgs.ok) return buildArgs;
   const docker: DockerSpec = {
     image: fromGit ? "" : String(fd.get("image") ?? "").trim(),
     container_port: Number(fd.get("container_port") ?? 0),
@@ -139,7 +147,7 @@ async function deployDockerApp(fd: FormData): Promise<ActionResult<{ taskId: str
       ? {
           context: String(fd.get("context") ?? "").trim() || ".",
           dockerfile: String(fd.get("dockerfile") ?? "").trim() || "Dockerfile",
-          args: parseEnv(String(fd.get("build_args") ?? "")),
+          args: buildArgs.env,
         }
       : null,
   };
@@ -150,7 +158,7 @@ async function deployDockerApp(fd: FormData): Promise<ActionResult<{ taskId: str
     port: Number(fd.get("port") ?? 0),
     subdomain: String(fd.get("subdomain") ?? "").trim().toLowerCase(),
     runtime: "docker",
-    env: fd.has("env") ? parseEnv(String(fd.get("env") ?? "")) : undefined,
+    env: env.env,
     issue_ssl: false,
     skip_dns_check: true,
     step,
@@ -167,6 +175,8 @@ async function deployDockerApp(fd: FormData): Promise<ActionResult<{ taskId: str
   if (persistsRow) {
     const conflict = slotConflict(req.name, req.port, req.subdomain);
     if (conflict) return { ok: false, error: conflict };
+    const changed = await envChangedMeanwhile(req, fd.getAll("env_before").map(String));
+    if (changed) return { ok: false, error: changed };
   }
   try {
     const accepted = await agent.apps.create(req);
@@ -214,8 +224,10 @@ export async function deleteAppAction(
 ): Promise<ActionResult> {
   const s = await requireAdmin();
   const wipe = !!opts?.wipe;
+  let folderKept: string | null;
   try {
-    await agent.apps.delete(name, { wipe });
+    const deleted = await agent.apps.delete(name, { wipe });
+    folderKept = deleted.folder_kept ?? null;
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     writeAudit({ actorId: s.userId, action: "apps.delete", target: name, result: "error", message: msg });
@@ -228,10 +240,14 @@ export async function deleteAppAction(
     action: "apps.delete",
     target: name,
     result: "ok",
-    message: wipe ? "wiped source directory" : "kept source directory",
+    message: !wipe
+      ? "kept the folder and data"
+      : folderKept === null
+        ? "removed the folder and data"
+        : `the folder could not be removed: ${folderKept}`,
   });
   revalidatePath("/apps");
-  redirect("/apps");
+  redirect(folderKept === null ? "/apps" : `/apps?folder_left=${encodeURIComponent(name)}`);
 }
 
 export async function getAppRepoUrl(name: string): Promise<string | null> {
@@ -289,7 +305,7 @@ export async function updateAppRepoUrlAction(
     action: "apps.repo_url.update",
     target: name,
     result: "ok",
-    message: value ?? "(cleared)",
+    message: value === null ? "(cleared)" : withoutLogin(value),
   });
   revalidatePath(`/apps/${encodeURIComponent(name)}`);
   revalidatePath("/apps");
@@ -639,7 +655,7 @@ export async function checkAppSourceStateAction(
   name: string,
 ): Promise<"missing" | "empty" | "populated" | null> {
   await requireAdmin();
-  if (!/^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/.test(name)) return null;
+  if (!isAppName(name)) return null;
   try {
     const r = await agent.apps.sourceState(name);
     return r.state;
@@ -648,15 +664,22 @@ export async function checkAppSourceStateAction(
   }
 }
 
-function parseEnv(text: string): { key: string; value: string }[] {
-  return text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith("#"))
-    .map((l) => {
-      const i = l.indexOf("=");
-      if (i === -1) return { key: l, value: "" };
-      return { key: l.slice(0, i).trim(), value: l.slice(i + 1) };
-    })
-    .filter((kv) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(kv.key));
+function envFromForm(
+  fd: FormData,
+): { ok: true; env: { key: string; value: string }[] | undefined } | { ok: false; error: string } {
+  const text = String(fd.get("env") ?? "");
+  if (!fd.has("env") || (text.trim() === "" && !fd.has("env_before"))) return { ok: true, env: undefined };
+  return readEnvText(text, "Environment variables");
+}
+
+async function envChangedMeanwhile(req: CreateApp, seen: string[]): Promise<string | null> {
+  if (req.env === undefined || seen.length === 0) return null;
+  let saved: string;
+  try {
+    saved = envText((await agent.apps.getEnv(req.name)).env);
+  } catch {
+    return "The saved environment variables could not be read, so nothing was saved. Try again in a moment.";
+  }
+  if (seen.some((text) => sameEnvText(text, saved))) return null;
+  return "The environment variables were changed somewhere else after you opened this page, so nothing was saved. Copy what you typed, reload the page and make your change again.";
 }

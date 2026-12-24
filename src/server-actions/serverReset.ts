@@ -154,11 +154,11 @@ async function buildInventory(userId: number): Promise<ResetInventory> {
       "SSH keys",
       "Authorized keys. A key whose removal would lock you out of SSH is refused and left in place.",
       async () => {
-        const users = await agent.system.users().catch(() => []);
+        const users = await agent.system.users();
         const names = ["root", ...users.filter((u) => u.is_human && !u.reserved).map((u) => u.name)];
         const rows = await Promise.all(
           Array.from(new Set(names)).map(async (user) =>
-            (await agent.ssh.list(user).catch(() => []))
+            (await agent.ssh.list(user))
               .filter((k) => k.authorized)
               .map((k) => ({
                 id: pairId(user, k.fingerprint),

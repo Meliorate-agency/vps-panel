@@ -272,7 +272,7 @@ Why there is no IPv6 address to send from, and what to do about it, as a sentenc
 
 ### `mail_ipv4`
 
-The IPv4 address A and SPF records publish, and that mail should leave from (`server_ip::resolve_ipv4` has the rule). When the panel hostname could not be looked up (`facts.named` empty), an address this module pinned Postfix to stays for as long as it is on an interface: a failed lookup at boot must not move outgoing mail to another address. An address set by hand is never taken for ours.
+A server whose only address is private publishes nothing by itself; the address is then used for the checks here only (`mail_addrs`). The IPv4 address A and SPF records publish, and that mail should leave from (`server_ip::resolve_ipv4` has the rule). When the panel hostname could not be looked up (`facts.named` empty), an address this module pinned Postfix to stays for as long as it is on an interface: a failed lookup at boot must not move outgoing mail to another address. An address set by hand is never taken for ours.
 
 ### `is_private_v4`
 
@@ -317,7 +317,7 @@ The names and addresses the mail checks work with. Available without Postfix too
 - `ipv4`: the IPv4 address A and SPF records publish.
 - `ipv6`: the IPv6 address mail can leave from.
 - `ipv6_missing`: why `ipv6` is `None`, as a sentence.
-- `has_ipv4`: the server has an IPv4 address on an interface.
+- `has_ipv4`: the server can reach the internet over IPv4: a public address of its own or a default route (`Ipv4Facts::connected`), else asked from the kernel (`server_ip::has_no_ipv4_route`).
 - `source4`: whether IPv4 mail leaves from `ipv4` by itself.
 - `bind4`: who set the address Postfix sends IPv4 mail from.
 - `relayhost`: the host Postfix hands all outgoing mail to; empty when it delivers the mail itself.
@@ -416,7 +416,7 @@ A mail domain was created. While Postfix sends over IPv6, its SPF record is look
 
 ### `ensure_at_startup`
 
-Runs at every agent start, so every server gets here with its next update, without install.sh. Brings Postfix in line with the rules at the top of this file: a server whose Postfix could fall back to an IPv6 address nothing vouches for is limited to IPv4, one that is fit for IPv6 is pinned to its address, the per-domain table is rebuilt from the database and the SPF records as they are now, and the IPv4 address is pinned or released. The operator's choices are not touched. No-op when Postfix is already as it should be, or is not installed. MariaDB may still be starting, so the domain read is tried 6 times, 10 seconds apart; after that the per-domain routing is left as it is (`domains: None`). Afterwards it notifies `mail_settings_applied`, plus `mail_ipv6_back` when Postfix ends up `Pinned`, or `mail_ipv6_dropped` when mail went out over IPv6 until now and is now limited to IPv4 (the operator hears that it no longer does); a failure notifies `mail_settings_failed`.
+Runs at every agent start, so every server gets here with its next update, without install.sh. Brings Postfix in line with the rules at the top of this file: a server whose Postfix could fall back to an IPv6 address nothing vouches for is limited to IPv4, one that is fit for IPv6 is pinned to its address, the per-domain table is rebuilt from the database and the SPF records as they are now, and the IPv4 address is pinned or released. The operator's choices are not touched. No-op when Postfix is already as it should be, or is not installed. MariaDB may still be starting, so the domain read is tried 6 times, 10 seconds apart; after that the per-domain routing is left as it is (`domains: None`). The network may still be starting too: while the IPv6 address mail uses (`used_ipv6`) is not on an interface yet, it is looked for up to 6 times, 15 seconds apart (`settled_ipv6s`), and when the addresses cannot be read at all, mail routing is left as it is. Afterwards it notifies `mail_settings_applied`, plus `mail_ipv6_back` when Postfix ends up `Pinned`, or `mail_ipv6_dropped` when mail went out over IPv6 until now and is now limited to IPv4 (the operator hears that it no longer does); a failure notifies `mail_settings_failed`.
 
 ### Tests
 
@@ -735,11 +735,15 @@ On an SSL site the port 80 block also gets them; its `location /` only redirects
 
 CRLF and CR become LF, leading blank lines and trailing whitespace are trimmed. Refused: more than `MAX_BYTES`, a NUL byte, an unclosed quote, and braces that do not balance outside quotes and comments. A `}` that would close more than the text opened is refused with its line number: it would end the site's server block and let the rest of the text sit at http level, where `nginx -t` could accept it (for example a whole extra `server {}`).
 
-### `check_directives`, `statements`, `REFUSED`
+### `check_directives`, `statements`, `ALLOWED`, `UPSTREAM_ALLOWED`
 
-`normalise` also runs `check_directives`, before anything is written or `nginx -t` runs: `nginx -t` itself opens every log file the config names, as root, so a refused config could still have created a file. `statements` splits the text the way nginx's own tokenizer does (a quote starts a quoted word only at the start of a word, so `a"b` is one plain word; `\` escapes the next character; `${` stays inside a variable name; a closing quote must be followed by a space, `;`, `{` or `)`), unescapes each word as nginx does, and refuses a `}` that would close the server block. A naive reading that treats every quote as an opening one can be fooled: `add_header X a"b; access_log /etc/x; add_header Y c"d;` is valid nginx with an `access_log` in the middle.
+`normalise` also runs `check_directives`, before anything is written or `nginx -t` runs: `nginx -t` itself opens every log file the config names, as root. `statements` splits the text the way nginx's own tokenizer does (a quote starts a quoted word only at the start of a word, so `a"b` is one plain word; `\` escapes the next character; `${` stays inside a variable name; a closing quote must be followed by a space, `;`, `{` or `)`), unescapes each word as nginx does, gives each statement its line and the block it is in, and refuses a `}` that would close the server block, an unclosed block or quote, and a last directive without `;`.
 
-Refused directive names (case-insensitive, quoted or not): `include`, `load_module`, `pid`, `user`, `env`, `lock_file`, `working_directory`, every `*_temp_path` and `*_cache_path`, the `ssl_*` / `proxy_ssl_*` / `grpc_ssl_*` / `uwsgi_ssl_*` directives that name a certificate, key, CRL, password or ticket file, `ssl_engine`, `perl*`, `js_*`, `lua_*` and `*_by_lua*`. `access_log` and `error_log` are allowed only as `off`, `stderr`, `syslog:...` or a path under `/var/log/nginx/` with no `.` or `..` segment. Why: nginx's master process runs as root and opens log files and temp directories as root, so `access_log /etc/ld.so.preload;` appended request lines (with the request path an attacker chooses) to a root-owned file, enough to get root from a full-access MCP key or a prompt-injected agent. The refusal names the directive.
+Only the directives in `ALLOWED` are accepted, plus the `proxy_`, `fastcgi_`, `uwsgi_`, `scgi_`, `grpc_` and `memcached_` ones whose rest is in `UPSTREAM_ALLOWED`: the ones that shape how this site answers. Not accepted: files nginx opens as root (`include`, certificates, keys, temp and cache folders), code (`load_module`, Perl, Lua, njs), and `server_name` or `listen`, which decide which names and ports the site has. Inside `types` every word is a type, only `include` is refused. `access_log` and `error_log` may be `off`, `stderr`, `syslog:...` or a path under `/var/log/nginx/` with no `.` or `..` segment. The refusal names the line and the directive.
+
+`proxy_pass` and `grpc_pass` may not point at the panel's own port or at nginx itself on 80 or 443 (`check_proxy_target`, `check_address`). A variable in the address must have its value from a `set` in the same text (`fixed_variables`), except `$request_uri` and what follows a full port. A host name on one of those ports is looked up and refused when it leads to this server (`refuse_names_of_this_server`).
+
+Saved text is not checked again at an update: it stays in force until it is saved the next time.
 
 ### `clean_nginx_error`, `nginx_rejection`
 
@@ -751,9 +755,9 @@ The saved text without the header, `""` when there is no file. Works for any saf
 
 ### `put`
 
-Replaces the text. The panel host is refused (its vhost has no such include). Empty text removes the file (and the folder when nothing else is in it), tests and reloads; the file is put back if nginx refuses. Otherwise `redirects::find_vhost` must find a panel-owned site or app vhost, the include is injected with `redirects::with_include` when an older vhost lacks it, the file is written, and `nginx -t` runs. When it fails, the previous file (or none, and the folder when this call created it) and the previous vhost are put back and nginx is not reloaded. On success `systemctl reload nginx`. Answers with the saved text, as `get`.
+Replaces the text. The panel's hostname, as it is now, is refused (its vhost has no such include). Empty text removes the file (and the folder when nothing else is in it), tests and reloads; the file is put back if nginx refuses. Otherwise `redirects::find_vhost` must find a panel-owned site or app vhost, the include is injected with `redirects::with_include` when an older vhost lacks it, the file is written, and `nginx -t` runs. When it fails, the previous file (or none, and the folder when this call created it) and the previous vhost are put back and nginx is not reloaded. On success `systemctl reload nginx`. Answers with the saved text, as `get`.
 
-Tests: `directives_that_reach_files_as_root_are_refused` (log paths outside `/var/log/nginx/`, `..` escapes, quoted names, temp paths, ssl key files, modules, Lua, and the mid-word-quote and server-block-escape tricks) and `ordinary_directives_and_nginx_logs_pass`. Braces inside quotes, comments and `$`-regex counts pass while closing the server block, an unclosed block and an unclosed quote are refused; header round trip and line-ending normalisation; size and NUL limits; nginx error cleanup; the file sits in the folder the vhosts include.
+Tests: refused and accepted directives, log paths, proxy targets and variables, line numbers in the answers. Braces inside quotes, comments and `$`-regex counts pass while closing the server block, an unclosed block and an unclosed quote are refused; header round trip and line-ending normalisation; size and NUL limits; nginx error cleanup; the file sits in the folder the vhosts include.
 
 ## `agent/src/handlers/panel_access.rs`
 

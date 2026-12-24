@@ -4,6 +4,7 @@ import { agent } from "@/lib/agent";
 import { requireSession } from "@/lib/auth";
 import { uploadLimitMb } from "@/lib/uploadLimit";
 import { agentErrorMessage } from "@/lib/redirects";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import styles from "@/components/page.module.css";
 import FileBrowser from "./FileBrowser";
 
@@ -31,7 +32,20 @@ export default async function FilesRootPage({
   const sp = await searchParams;
   const path = sp.path ?? "";
 
-  const roots = await agent.files.roots().catch(() => []);
+  const roots = await agent.files.roots().catch(() => null);
+  if (!roots) {
+    return (
+      <div>
+        <Link href="/files" className={styles.backArrow} aria-label="Back to Files">
+          ←
+        </Link>
+        <div className={styles.head}>
+          <h1 className={styles.title}>Files</h1>
+        </div>
+        <ReadFailed what="The folders" />
+      </div>
+    );
+  }
   const root = roots.find((r) => r.id === rootId);
   if (!root) notFound();
 

@@ -29,6 +29,14 @@ function records(n: number, more = false): string {
   return `${n}${more ? "+" : ""} ${n === 1 && !more ? "record" : "records"}`;
 }
 
+function partlyRead(s: SubjectSource): boolean {
+  return s.count === 0 && s.truncated;
+}
+
+function found(s: SubjectSource): string {
+  return partlyRead(s) ? "not fully searched" : records(s.count, s.truncated);
+}
+
 function clock(iso: string): string {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleTimeString();
@@ -83,8 +91,9 @@ export default function PrivacyRequest({
     void search(kind, v, ++seq.current);
   };
 
-  const erasable = report ? report.sources.filter((s) => s.erasable && s.count > 0) : [];
-  const kept = report ? report.sources.filter((s) => !s.erasable && s.count > 0) : [];
+  const erasable = report ? report.sources.filter((s) => s.erasable && (s.count > 0 || s.truncated)) : [];
+  const kept = report ? report.sources.filter((s) => !s.erasable && (s.count > 0 || s.truncated)) : [];
+  const partly = report ? report.sources.some(partlyRead) : false;
   const total = report ? report.sources.reduce((sum, s) => sum + s.count, 0) : 0;
 
   const erase = async () => {
@@ -208,7 +217,11 @@ export default function PrivacyRequest({
             <div className={local.resultHead}>
               <div className={local.resultTitle}>
                 <span className={styles.code}>{report.value}</span>{" "}
-                {total === 0 ? "No records found." : `${records(total)} found.`}{" "}
+                {total === 0
+                  ? partly
+                    ? "No records found so far. Not everything was searched."
+                    : "No records found."
+                  : `${records(total)} found.`}{" "}
                 <span className={mail.checkedAt}>
                   {erased ? "Searched again after the erase, at" : "Searched at"} {clock(report.searched_at)}
                 </span>
@@ -273,7 +286,7 @@ export default function PrivacyRequest({
                 }
               />
               <span>
-                <span className={local.strong}>{s.label}</span>, {records(s.count, s.truncated)}. {s.note}
+                <span className={local.strong}>{s.label}</span>, {found(s)}. {s.note}
               </span>
             </label>
           ))}
@@ -285,7 +298,7 @@ export default function PrivacyRequest({
             <ul>
               {kept.map((s) => (
                 <li key={s.id}>
-                  <span className={local.strong}>{s.label}</span>, {records(s.count, s.truncated)}. {s.note}
+                  <span className={local.strong}>{s.label}</span>, {found(s)}. {s.note}
                 </li>
               ))}
             </ul>
@@ -299,10 +312,15 @@ export default function PrivacyRequest({
 
 function Source({ source: s }: { source: SubjectSource }) {
   return (
-    <li className={`${local.source} ${s.count === 0 ? local.sourceNothing : ""}`}>
+    <li className={`${local.source} ${s.count === 0 && !s.truncated ? local.sourceNothing : ""}`}>
       <div className={local.sourceHead}>
         <span className={local.sourceName}>{s.label}</span>
-        {s.count === 0 ? (
+        {partlyRead(s) ? (
+          <>
+            <StatusBadge text="not fully searched" tone="warn" />
+            <span className={mail.sub}>{s.erasable ? "can still be erased here" : "cannot be erased here"}</span>
+          </>
+        ) : s.count === 0 ? (
           <StatusBadge text="nothing found" tone="muted" />
         ) : (
           <>
@@ -312,7 +330,7 @@ function Source({ source: s }: { source: SubjectSource }) {
         )}
       </div>
       {s.note && <div className={local.sourceNote}>{s.note}</div>}
-      {s.truncated && (
+      {s.truncated && s.count > 0 && (
         <div className={local.sourceNote}>More records exist than are counted or shown here.</div>
       )}
       {s.samples.length > 0 && (

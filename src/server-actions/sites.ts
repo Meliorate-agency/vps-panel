@@ -11,11 +11,7 @@ import { db } from "@/lib/db";
 import { agentErrorMessage } from "@/lib/redirects";
 import { pollSslTaskAndReconcile } from "@/lib/sslReconciler";
 import type { SslTaskResult } from "@/lib/sslTaskResult";
-import {
-  ensureDnsZone,
-  restoreSubdomainRecords,
-  subdomainAddressRecords,
-} from "./_dns_ensure";
+import { ensureDnsZone } from "./_dns_ensure";
 
 export type ActionResult<T = undefined> =
   | { ok: true; data?: T; taskId?: string; warnings?: string[] }
@@ -49,6 +45,11 @@ function resolveRoute(
         error: `upstream_port ${port} is nginx itself, so the site would proxy to itself; use the port the app listens on`,
       };
     }
+    if (port === 10000) {
+      return {
+        error: "port 10000 is this panel itself; use the port the app listens on",
+      };
+    }
     return { mode: "port", upstreamPort: port, folderPath: null };
   }
   if (mode === "folder") {
@@ -58,6 +59,11 @@ function resolveRoute(
     }
     if (!/^\/(var\/www|srv\/drive)\/[^/]/.test(folder) || folder.startsWith("/var/www/vps-panel-acme")) {
       return { error: "a site folder must be inside /var/www/ or /srv/drive/" };
+    }
+    if (/^\/srv\/drive\/+restores(\/|$)/.test(folder)) {
+      return {
+        error: "/srv/drive/restores holds restored backups; copy the website into a folder of its own first",
+      };
     }
     return { mode: "folder", upstreamPort: null, folderPath: folder };
   }
@@ -151,27 +157,34 @@ async function doCreate(
   auditAction: "sites.create" | "sites.replace",
 ): Promise<ActionResult> {
   try {
-    const resp = await agent.sites.create({
+    const replace = auditAction === "sites.replace";
+    const body = {
       domain,
       mode: route.mode,
       upstream_port: route.upstreamPort,
       folder_path: route.folderPath,
       force_www_redirect: forceWwwRedirect,
       issue_ssl: issueSsl,
-    });
-    db()
-      .prepare(
-        `INSERT INTO sites (domain, mode, upstream_port, folder_path, force_www_redirect, ssl_requested, ssl_issued_at, last_ssl_error)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`,
-      )
-      .run(
-        domain,
-        route.mode,
-        route.upstreamPort,
-        route.folderPath,
-        forceWwwRedirect ? 1 : 0,
-        issueSsl ? 1 : 0,
-      );
+      replace,
+    };
+    const resp = await agent.sites.create(body);
+    const conn = db();
+    conn.transaction(() => {
+      if (replace) conn.prepare(`DELETE FROM sites WHERE domain = ?`).run(domain);
+      conn
+        .prepare(
+          `INSERT INTO sites (domain, mode, upstream_port, folder_path, force_www_redirect, ssl_requested, ssl_issued_at, last_ssl_error)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          domain,
+          route.mode,
+          route.upstreamPort,
+          route.folderPath,
+          forceWwwRedirect ? 1 : 0,
+          issueSsl ? 1 : 0,
+        );
+    })();
 
     if (issueSsl && resp.task_id) {
       pollSslTaskAndReconcile(domain, resp.task_id, actorId);
@@ -231,7 +244,7 @@ async function ensureMailDomain(
           .filter(Boolean)
           .join(" ") || undefined,
     });
-    return null;
+    return resp.note ? `Mail for ${domain}: ${resp.note}` : null;
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     writeAudit({
@@ -359,25 +372,7 @@ export async function replaceSiteAction(
     return { ok: false, error: clash };
   }
 
-  const dnsBefore = await subdomainAddressRecords(domain);
-
-  try {
-    await agent.sites.delete(domain);
-  } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : String(e);
-    writeAudit({
-      actorId: s.userId,
-      action: "sites.replace",
-      target: domain,
-      result: "error",
-      message: `delete failed: ${msg}`,
-    });
-    return { ok: false, error: `could not clear agent state: ${msg}` };
-  }
-
-  db().prepare(`DELETE FROM sites WHERE domain = ?`).run(domain);
-
-  const created = await doCreate(
+  return doCreate(
     s.userId,
     domain,
     { mode: route.mode, upstreamPort: route.upstreamPort, folderPath: route.folderPath },
@@ -385,11 +380,6 @@ export async function replaceSiteAction(
     issueSsl,
     "sites.replace",
   );
-  if (created.ok && !created.taskId && dnsBefore) {
-    const w = await restoreSubdomainRecords(s.userId, domain, dnsBefore);
-    if (w) return { ...created, warnings: [w] };
-  }
-  return created;
 }
 
 export async function adoptSiteAction(
@@ -473,10 +463,16 @@ export async function siteFormDispatchAction(
   return createSiteAction(prev, fd);
 }
 
+function showWarningOnDomains(warning: string): never {
+  redirect(`/domains?warning=${encodeURIComponent(warning)}`);
+}
+
 export async function removeAgentOnlySiteAction(domain: string): Promise<ActionResult> {
   const s = await requireAdmin();
+  let warning: string | undefined;
   try {
-    await agent.sites.delete(domain);
+    const deleted = await agent.sites.delete(domain);
+    warning = deleted.warning;
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     writeAudit({
@@ -493,8 +489,10 @@ export async function removeAgentOnlySiteAction(domain: string): Promise<ActionR
     action: "sites.remove_agent_only",
     target: domain,
     result: "ok",
+    message: warning,
   });
   revalidatePath("/domains");
+  if (warning) showWarningOnDomains(warning);
   return { ok: true };
 }
 
@@ -508,8 +506,10 @@ export async function deleteSiteAction(domain: string): Promise<ActionResult> {
       )}`,
     );
   }
+  let warning: string | undefined;
   try {
-    await agent.sites.delete(domain);
+    const deleted = await agent.sites.delete(domain);
+    warning = deleted.warning;
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     writeAudit({
@@ -528,9 +528,11 @@ export async function deleteSiteAction(domain: string): Promise<ActionResult> {
     action: "sites.delete",
     target: domain,
     result: "ok",
+    message: warning,
   });
   revalidatePath("/domains");
   revalidatePath(`/domains/${encodeURIComponent(domain)}`);
+  if (warning) showWarningOnDomains(warning);
   return { ok: true };
 }
 

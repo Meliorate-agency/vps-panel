@@ -167,7 +167,16 @@ fn is_valid_cron_item(item: &str, lo: u32, hi: u32) -> bool {
 }
 
 fn escape_percent(command: &str) -> String {
-    command.replace('%', "\\%")
+    let mut out = String::with_capacity(command.len());
+    let mut backslashes = 0;
+    for c in command.chars() {
+        if c == '%' && backslashes % 2 == 0 {
+            out.push('\\');
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out
 }
 
 fn parse_job_line(line: &str) -> Option<(String, String, String)> {
@@ -262,5 +271,16 @@ mod tests {
     #[test]
     fn percent_is_escaped_for_cron() {
         assert_eq!(escape_percent("date +%F"), "date +\\%F");
+    }
+
+    #[test]
+    fn a_percent_sign_that_is_escaped_already_stays_as_it_is() {
+        assert_eq!(escape_percent(r"date +\%F"), r"date +\%F");
+        assert_eq!(escape_percent(r"printf \\%s"), r"printf \\\%s");
+        assert_eq!(escape_percent("%%"), r"\%\%");
+        for typed in ["date +%F", r"printf \\%s"] {
+            let line = format!("0 3 * * * root {}", escape_percent(typed));
+            assert_eq!(parse_job_line(&line).unwrap().2, typed);
+        }
     }
 }

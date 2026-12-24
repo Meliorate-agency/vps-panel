@@ -22,9 +22,9 @@ export type ActionResult<T = undefined> =
   | { ok: false; error: string };
 
 export async function createMailboxAction(
-  _prev: ActionResult<{ password: string }> | null,
+  _prev: ActionResult<{ password: string; note?: string }> | null,
   fd: FormData,
-): Promise<ActionResult<{ password: string }>> {
+): Promise<ActionResult<{ password: string; note?: string }>> {
   const s = await requireAdmin();
   const email = String(fd.get("email") ?? "").trim().toLowerCase();
   const password = String(fd.get("password") ?? "").trim() || undefined;
@@ -46,19 +46,28 @@ export async function createMailboxAction(
     };
   }
 
+  let note = "";
   try {
     const existingDomains = await agent.mail.listDomains().catch(() => []);
     if (!existingDomains.some((d) => d.name === domain)) {
-      await agent.mail.createDomain(domain);
-      writeAudit({ actorId: s.userId, action: "mail.domains.create", target: domain, result: "ok" });
+      const created = await agent.mail.createDomain(domain);
+      writeAudit({
+        actorId: s.userId,
+        action: "mail.domains.create",
+        target: domain,
+        result: "ok",
+        message: created.note || undefined,
+      });
+      note = created.note;
     }
 
     const resp = await agent.mail.createMailbox({ email, password, quota_mb: quota });
     writeAudit({ actorId: s.userId, action: "mail.mailboxes.create", target: email, result: "ok" });
     revalidatePath("/mailboxes");
-    return { ok: true, data: { password: resp.initial_password } };
+    return { ok: true, data: { password: resp.initial_password, note: note || undefined } };
   } catch (e: unknown) {
-    return { ok: false, error: agentErrorMessage(e).replace(/^(conflict|invalid input): /, "") };
+    const error = agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
+    return { ok: false, error: note ? `${error} ${note}` : error };
   }
 }
 

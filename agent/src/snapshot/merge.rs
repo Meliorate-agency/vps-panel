@@ -95,8 +95,9 @@ pub fn merge_panel_part_a(conn: &Connection, snapshot_db: &Path) -> rusqlite::Re
 
 type AuditRow = (String, Option<i64>, String, Option<String>, Option<String>, String, Option<String>);
 
-pub fn merge_panel_part_b(conn: &Connection, snapshot_db: &Path, replaces_old: bool) -> rusqlite::Result<()> {
+pub fn merge_panel_part_b(conn: &Connection, snapshot_db: &Path, replaces_old: bool) -> rusqlite::Result<usize> {
     with_attached(conn, snapshot_db, |conn| {
+        let keys = add_mcp_keys(conn)?;
         let ours: Vec<AuditRow> =
             if table_exists(conn, "main", "audit_log")? {
                 let mut stmt = conn.prepare(
@@ -140,8 +141,25 @@ pub fn merge_panel_part_b(conn: &Connection, snapshot_db: &Path, replaces_old: b
             "INSERT OR REPLACE INTO main.settings (key, value) VALUES ('panel.setup_complete', 'true')",
             [],
         )?;
-        Ok(())
+        Ok(keys)
     })
+}
+
+fn add_mcp_keys(conn: &Connection) -> rusqlite::Result<usize> {
+    if !table_exists(conn, "main", "mcp_keys")? || !table_exists(conn, "src", "mcp_keys")? {
+        return Ok(0);
+    }
+    let there = columns(conn, "src", "mcp_keys")?;
+    let shared: Vec<String> =
+        columns(conn, "main", "mcp_keys")?.iter().filter(|c| *c != "id" && there.contains(c)).map(|c| quote(c)).collect();
+    let cols = shared.join(", ");
+    conn.execute(&format!("INSERT OR IGNORE INTO main.mcp_keys ({cols}) SELECT {cols} FROM src.mcp_keys ORDER BY id"), [])
+}
+
+pub fn has_mcp_keys(snapshot_db: &Path) -> bool {
+    Connection::open_with_flags(snapshot_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| c.query_row("SELECT EXISTS (SELECT 1 FROM mcp_keys)", [], |r| r.get::<_, bool>(0)))
+        .unwrap_or(false)
 }
 
 fn with_attached<T>(
@@ -408,6 +426,40 @@ mod tests {
         )
         .unwrap();
         c
+    }
+
+    #[test]
+    fn mcp_keys_of_the_old_server_are_added_to_the_ones_here() {
+        const KEYS: &str = "CREATE TABLE mcp_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE, scope TEXT NOT NULL DEFAULT 'full', disabled_tools TEXT NOT NULL DEFAULT '[]');";
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.db");
+        let src = panel_db(&src_path);
+        let here = panel_db(&dir.path().join("here.db"));
+        here.execute_batch(KEYS).unwrap();
+        here.execute("INSERT INTO mcp_keys (name, token_hash) VALUES ('mine', 'h1')", []).unwrap();
+        assert!(!has_mcp_keys(&src_path));
+        assert_eq!(merge_panel_part_b(&here, &src_path, false).unwrap(), 0);
+
+        src.execute_batch(KEYS).unwrap();
+        assert!(!has_mcp_keys(&src_path));
+        src.execute_batch(
+            "INSERT INTO mcp_keys (name, token_hash, scope, disabled_tools) VALUES ('agent', 'h2', 'read', '[\"apps_stop\"]');
+             INSERT INTO mcp_keys (name, token_hash) VALUES ('same', 'h1');",
+        )
+        .unwrap();
+        assert!(has_mcp_keys(&src_path));
+        assert_eq!(merge_panel_part_b(&here, &src_path, false).unwrap(), 1);
+        assert_eq!(merge_panel_part_b(&here, &src_path, false).unwrap(), 0);
+        let rows: Vec<(String, String, String)> = here
+            .prepare("SELECT name, scope, disabled_tools FROM mcp_keys ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        assert_eq!(rows, [row("mine", "full", "[]"), row("agent", "read", "[\"apps_stop\"]")]);
     }
 
     #[test]

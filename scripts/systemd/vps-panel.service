@@ -1,8 +1,9 @@
 [Unit]
 Description=VPS Panel Next.js UI
-After=network-online.target vps-panel-agent.service
-Wants=network-online.target
+After=network-online.target vps-panel-agent.service vps-panel.socket
+Wants=network-online.target vps-panel.socket
 Requires=vps-panel-agent.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -10,14 +11,14 @@ User=vps-panel
 Group=vps-panel
 EnvironmentFile=/etc/vps-panel/.env
 WorkingDirectory=/opt/vps-panel/app
-ExecStart=/usr/bin/npm run start
+ExecStart=/usr/bin/env node --require /opt/vps-panel/app/scripts/panel-socket.cjs node_modules/next/dist/bin/next start -H 127.0.0.1 -p 10000
 Restart=on-failure
 RestartSec=2s
 LimitNOFILE=65536
 Environment=PORT=10000
 Environment=NEXT_TELEMETRY_DISABLED=1
 # Only nginx talks to the panel. `next start` ignores HOSTNAME, so the bind
-# address is the -H flag in package.json's start script; without it the
+# address is the -H flag above and in vps-panel.socket; without it the
 # panel listened on every interface, where a direct request skips nginx
 # (TLS, the access allowlist) and can set its own X-Real-IP.
 # UMask: panel.db sidecars (-wal/-shm) and other files it creates are not

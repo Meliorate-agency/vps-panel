@@ -1,5 +1,5 @@
 import { notFound } from "next/navigation";
-import { agent, type GitStatusResp } from "@/lib/agent";
+import { agent, AgentError, type GitStatusResp } from "@/lib/agent";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import Table from "@/components/Table/Table";
 import styles from "@/components/page.module.css";
@@ -37,6 +37,8 @@ import DeployForm from "../new/DeployForm";
 import UpdatesPanel from "./UpdatesPanel";
 import DockerImagePanel from "./DockerImagePanel";
 import DockerForm from "../new/DockerForm";
+import { envText } from "../envText";
+import { withoutLogin } from "../repoUrl";
 
 export const dynamic = "force-dynamic";
 
@@ -52,8 +54,19 @@ export default async function AppDetailPage({
   let app;
   try {
     app = await agent.apps.get(name);
-  } catch {
-    notFound();
+  } catch (e) {
+    if (e instanceof AgentError && (e.status === 404 || e.status === 400)) notFound();
+    return (
+      <div>
+        <div className={styles.head}>
+          <h1 className={styles.title}>{name}</h1>
+        </div>
+        <div role="alert" className={styles.error}>
+          This app could not be read right now. This does not mean it is gone. Reload the page in a
+          moment.
+        </div>
+      </div>
+    );
   }
   if (!app) notFound();
 
@@ -65,7 +78,7 @@ export default async function AppDetailPage({
   const savedRepoUrl = (await getAppRepoUrl(name)) ?? "";
   const initialRepoUrl = isAdmin
     ? savedRepoUrl
-    : savedRepoUrl.replace(/^(https?:\/\/)[^/@]*@/i, "$1");
+    : withoutLogin(savedRepoUrl);
   const updateEntrypoint = updateAppEntrypointAction.bind(null, name);
   const initialEntrypoint = await getAppEntrypoint(name);
   const updateBeforeRestart = updateAppBeforeRestartAction.bind(null, name);
@@ -211,7 +224,9 @@ export default async function AppDetailPage({
       agent.docker.status().catch(() => ({ installed: false, running: false, version: null })),
     ]);
     const canManage = session?.role === "admin";
-    const env = canManage ? await agent.apps.getEnv(name).then((r) => r.env).catch(() => []) : [];
+    const savedEnv = canManage
+      ? await agent.apps.getEnv(name).then((r) => envText(r.env)).catch(() => null)
+      : null;
     const spec = info?.spec;
     return (
       <div>
@@ -336,18 +351,18 @@ export default async function AppDetailPage({
               imageInfo={dockerImageInfoAction}
               buildInfo={dockerBuildInfoAction}
               docker={dockerStatus}
+              savedEnv={savedEnv}
               initial={{
                 source: spec.build ? "git" : "image",
                 image: spec.image,
                 repo_url: initialRepoUrl,
                 context: spec.build?.context ?? ".",
                 dockerfile: spec.build?.dockerfile ?? "Dockerfile",
-                build_args: (spec.build?.args ?? []).map((kv) => `${kv.key}=${kv.value}`).join("\n"),
+                build_args: envText(spec.build?.args ?? []),
                 container_port: String(spec.container_port),
                 volumes: spec.volumes.join("\n"),
                 memory_mb: String(spec.memory_mb),
                 cpus: String(spec.cpus),
-                env: env.map((kv) => `${kv.key}=${kv.value}`).join("\n"),
               }}
             />
           </div>

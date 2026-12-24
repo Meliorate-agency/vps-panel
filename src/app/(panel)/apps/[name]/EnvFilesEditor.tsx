@@ -12,6 +12,8 @@ import styles from "@/components/page.module.css";
 
 const APPS_BASE_DIR = "/srv/apps";
 
+const NO_ANSWER = "The panel did not answer. Check your connection and try again.";
+
 const MONO = "var(--font-mono, ui-monospace, SFMono-Regular, monospace)";
 
 const cardStyle: React.CSSProperties = {
@@ -46,10 +48,15 @@ export default function EnvFilesEditor({
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const r = await listAppEnvFilesAction(name);
-    if (r.ok) setData(r.data);
-    else setError(r.error);
-    setLoading(false);
+    try {
+      const r = await listAppEnvFilesAction(name);
+      if (r.ok) setData(r.data);
+      else setError(r.error);
+    } catch {
+      setError(NO_ANSWER);
+    } finally {
+      setLoading(false);
+    }
   }, [name]);
 
   useEffect(() => {
@@ -197,26 +204,36 @@ function FileCard({
   const save = async (restart: boolean) => {
     setStatus({ kind: "saving" });
     const body = content;
-    const r = await saveAppEnvFileAction(name, file.path, body, restart);
-    if (r.ok) {
-      setSaved(body);
-      setStatus({ kind: "ok", msg: savedMessage(restart, r.restarted, preDeploy) });
-    } else {
-      setStatus({ kind: "err", msg: r.error });
+    try {
+      const r = await saveAppEnvFileAction(name, file.path, body, restart);
+      if (r.ok) {
+        setSaved(body);
+        setStatus({ kind: "ok", msg: savedMessage(restart, r.restarted, preDeploy) });
+      } else {
+        setStatus({ kind: "err", msg: r.error });
+      }
+    } catch {
+      setStatus({ kind: "err", msg: NO_ANSWER });
     }
   };
 
   const onDelete = async () => {
     setDeleting(true);
     setDelErr(null);
-    const r = await deleteAppEnvFileAction(name, file.path, false);
-    setDeleting(false);
-    if (r.ok) {
-      setConfirmOpen(false);
-      await onDeleted();
-    } else {
-      setDelErr(r.error);
+    try {
+      const r = await deleteAppEnvFileAction(name, file.path, false);
+      if (!r.ok) {
+        setDelErr(r.error);
+        return;
+      }
+    } catch {
+      setDelErr(NO_ANSWER);
+      return;
+    } finally {
+      setDeleting(false);
     }
+    setConfirmOpen(false);
+    await onDeleted();
   };
 
   const rows = Math.min(24, Math.max(6, content.split("\n").length + 1));
@@ -450,15 +467,20 @@ function CreateForm({
       return;
     }
     setStatus({ kind: "saving" });
-    const r = await saveAppEnvFileAction(name, trimmed, content, restart);
-    if (r.ok) {
+    try {
+      const r = await saveAppEnvFileAction(name, trimmed, content, restart);
+      if (!r.ok) {
+        setStatus({ kind: "err", msg: r.error });
+        return;
+      }
       setStatus({ kind: "ok", msg: savedMessage(restart, r.restarted, preDeploy) });
-      setContent("");
-      setPath(".env");
-      await onCreated();
-    } else {
-      setStatus({ kind: "err", msg: r.error });
+    } catch {
+      setStatus({ kind: "err", msg: NO_ANSWER });
+      return;
     }
+    setContent("");
+    setPath(".env");
+    await onCreated();
   };
 
   const saving = status.kind === "saving";

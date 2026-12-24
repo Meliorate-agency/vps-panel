@@ -70,7 +70,16 @@ pub fn plan_sections(facts: &Facts, opts: &PlanOptions) -> Vec<Section> {
             roots: vec![
                 Root::with(
                     "/etc/vps-panel",
-                    ChildFilter::Except(names(&[".env", "agent.token", "backup.key"])),
+                    ChildFilter::Except(names(&[
+                        ".env",
+                        "agent.token",
+                        "backup.key",
+                        "installed-commit",
+                        "installed-commit.pending",
+                        "failed-update",
+                        "firewall-set",
+                        "panel-vhost.saved",
+                    ])),
                 ),
                 Root::with(
                     "/etc/nginx",
@@ -332,6 +341,9 @@ mod tests {
             assert!(!vps.children.keeps(secret), "{secret}");
         }
         assert!(vps.children.keeps("certs"));
+        for of_this_server in ["installed-commit", "failed-update", "firewall-set", "panel-vhost.saved"] {
+            assert!(!vps.children.keeps(of_this_server), "{of_this_server}");
+        }
         let units = roots.iter().find(|r| r.path == Path::new("/etc/systemd/system")).unwrap();
         assert!(units.children.keeps("vps-app-shop.service"));
         assert!(units.children.keeps("vps-app-shop.service.d"));

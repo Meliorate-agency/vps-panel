@@ -23,18 +23,24 @@ The sender is A, the receiver B. Every arrow between them is a signed peer POST 
    notification. B checks again itself: what A says about B's check is never used.
 3. B: Accept runs the check again (refused when nothing can be installed or the request expired), sets `accepted`
    and sends `answer` (`accepted` / `declined`). A then starts its agent's export with a fresh random passphrase
-   (`packing`). Decline sets `declined` on both sides.
+   (`packing`). Decline sets `declined` on both sides. When the answer
+   does not get through, B asks again every minute (`sendAnswer`); only a clear no fails the row. The row is stored
+   as not confirmed (`NO_ANSWER_YET`) together with `accepted` and cleared once A has taken the answer, so a restart in
+   between does not lose it.
 4. A (driver): when packing is done it makes a pull link (`createLink(bundle, 24 h, …, "/api/transfer-pull/")`)
    and sends `start` with the link, its secret and the passphrase, then keeps only the link (`installing`, the
-   passphrase is cleared). If B cannot be reached it retries for an hour, then fails. A failed packing sends
-   `start` with `abort`, which fails B's row.
+   passphrase is cleared). If B cannot be reached it retries for an hour from the end of packing, with the same link,
+   then fails. A 409 that says B is already pulling counts as taken (`stateThere`). A failed packing sends `start`
+   with `abort`, which fails B's row (`giveUp`). A task the agent does not know any more (404) fails the row after
+   10 minutes; any other failed question is asked again.
 5. B (driver): `start` begins the agent's pull (`pulling`). When the download is done it reads the bundle's
    manifest with the agent's `/transfers/manifest` and refuses it unless every item in it was in the request that
    was accepted (A cannot slip in more than B agreed to). Then the import (`installing`), and at the end `done` or
    `failed` with the per-item results. The passphrase is cleared after a successful import; it is kept after a
    failure so Try again can resume.
-6. A (driver): polls `status` while `installing` and copies B's final state and results. Then it deletes its
-   bundle and revokes the link.
+6. A (driver): polls `status` while `installing` and copies B's final state and results. Once B is `done` or
+   discarded it, it deletes its bundle and revokes the link. After a failure on B the bundle and the link stay until
+   the link runs out (24 hours), so B can try again; the row is watched for a week and follows B (`followFailed`).
 
 Progress. Each driver tick turns the running agent task's last log line into a `TransferProgress` (`progressOf`:
 `stage` packing / downloading / installing, `percent` from a `progress N% | ...` line, else null, and the line)
@@ -60,6 +66,13 @@ names them). `groupByDomain` puts zones, the sites and apps under them and their
 zone here comes back in `otherSites`, `otherApps`, `otherMail`. `selectionCount`, `cleanSelection` (drops
 unknown keys and duplicates), `humanBytes`.
 
+## `src/lib/transfers/clean.ts`
+
+What the other server says is read here before anything is stored or shown: `cleanManifest`, `cleanCheck` and
+`cleanResults` keep only the known fields with their types, limit lengths and counts, and take control characters
+out. A manifest that does not fit is refused as a whole with a sentence. Rows already stored go through the same
+functions when they are read (`parseManifest`, `parseResults`).
+
 ## `src/lib/transfers/store.ts`
 
 The `transfers` table (one row per transfer and direction, primary key `id, direction`). `insertTransfer` is
@@ -77,8 +90,9 @@ Everything in "How a transfer runs". `TransferError` carries a message meant for
 it with 409; anything else is a 500 with a generic text). `peerOf` / `requireMember` refuse a server that is not
 (or no longer) in that network. `startTransfers` starts the driver (every 5 s; `tickOut` and `tickIn`, each guarded
 so ticks never overlap). Also `retryIncoming` (runs the pull or the import again, depending on how far it got),
-`discardIncoming` (the agent's discard, then `discarded`), and `incomingForMcp` (unfinished incoming requests
-with sender, items, sizes and B's check). Audit lines: `transfer.request`, `transfer.accept`, `transfer.decline`,
+`discardIncoming` (the agent's discard, then `discarded`; asked again while it goes on in the background), and `incomingForMcp` (unfinished incoming requests
+with sender, items, sizes and B's check). The driver also clears the address of whoever used a link a week after it ended (`forgetOldAddresses` in
+`serverSnapshots/links.ts`), every 6 hours. Audit lines: `transfer.request`, `transfer.accept`, `transfer.decline`,
 `transfer.declined`, `transfer.send`, `transfer.receive`, `transfer.retry`, `transfer.discard`.
 
 Mail sync rows (`kind = 'mailsync'`, `parent_id` = the transfer) use the same table, links and driver. A's
@@ -94,7 +108,7 @@ servers (from the agent's `ns-pair`); A keeps them in `cutover_json`.
 - `pointDns`: for the names that moved (`movedNames`: app domains, site domains and `mail.<domain>` of moved mail
   domains, minus what B did not install), finds the zone each lives in here (`zoneFor`, the longest suffix), and
   changes every enabled A record holding the source's IPv4 (and AAAA holding its IPv6) to B's address
-  (`planDns`). Records pointing anywhere else are left alone. The changes are kept in `cutover_json.dns`, so
+  (`planDns`). Records pointing anywhere else are left alone. Nothing is changed when the records of a zone cannot be read. The changes are kept in `cutover_json.dns`, so
   `pointDnsBack` can set exactly those records back (only where they still hold B's address). Names with no
   record here are reported. When a zone moved too, the card shows B's name servers to set at the registrar.
 - Every enabled A/AAAA record in a zone that moved (and was installed on B) and holds the source's address is
@@ -105,7 +119,8 @@ servers (from the agent's `ns-pair`); A keeps them in `cutover_json`.
   tick, off by default and shown only when a zone moves, "Redirect … from here until the registrar changes the name
   servers". It is kept as `cutover_json.autoDns` from the moment the request is sent. `tickCutover` runs `pointDns`
   by itself (`autoRedirect`, audit line marked "redirect until the name servers change") as soon as the transfer is
-  `done` and B's address is known, and stores `autoDnsAt` / `autoDnsError`. `setRedirect(id, on)` turns it on or
+  `done` and B's address is known, and stores `autoDnsAt` / `autoDnsError`. A failure is tried again, each time after
+  5 minutes more, up to 12 times (`redirectDue`). `setRedirect(id, on)` turns it on or
   off: on an unfinished transfer it only sets the flag, on a finished one it runs `pointDns` or `pointDnsBack` now
   (audit `transfer.redirect_dns`).
 - Name server watch: while records are redirected and B's name servers are known, `tickCutover` asks 1.1.1.1 and

@@ -12,7 +12,7 @@ type FetchKeyResult =
 
 type SaveResult =
   | { ok: true; fingerprint?: string | null }
-  | { ok: false; error: string };
+  | { ok: false; error: string; needsForce?: boolean };
 
 type ModalKind =
   | { kind: "none" }
@@ -59,19 +59,21 @@ export default function KeyActionsMenu({
   authorized: boolean;
   fetchPublic: (user: string, fp: string) => Promise<FetchKeyResult>;
   fetchPrivate: (user: string, name: string) => Promise<FetchKeyResult>;
-  savePublic: (user: string, fp: string, content: string) => Promise<SaveResult>;
+  savePublic: (user: string, fp: string, content: string, force?: boolean) => Promise<SaveResult>;
   savePrivate: (user: string, name: string, content: string) => Promise<SaveResult>;
   deleteAction: (
     user: string,
     fp: string,
     purgeKeypair?: string,
-  ) => Promise<{ ok: true } | { ok: false; error: string }>;
+    force?: boolean,
+  ) => Promise<{ ok: true } | { ok: false; error: string; needsForce?: boolean }>;
 }) {
   const [menuPos, setMenuPos] = useState<MenuPosition | null>(null);
   const menuOpen = menuPos !== null;
   const [modal, setModal] = useState<ModalKind>({ kind: "none" });
   const [deletePending, startDelete] = useTransition();
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteAnyway, setDeleteAnyway] = useState(false);
   const [purgeFiles, setPurgeFiles] = useState(false);
   const [copiedField, setCopiedField] = useState<"public" | "private" | null>(
     null,
@@ -134,6 +136,7 @@ export default function KeyActionsMenu({
   const onAskDelete = () => {
     setMenuPos(null);
     setDeleteError(null);
+    setDeleteAnyway(false);
     setPurgeFiles(false);
     setModal({ kind: "confirmDelete" });
   };
@@ -146,9 +149,11 @@ export default function KeyActionsMenu({
           user,
           fingerprint,
           keypairName && (purgeFiles || !authorized) ? keypairName : undefined,
+          deleteAnyway,
         );
         if (!res.ok) {
           setDeleteError(res.error);
+          setDeleteAnyway(res.needsForce === true);
           return;
         }
         setModal({ kind: "none" });
@@ -251,8 +256,8 @@ export default function KeyActionsMenu({
             onClose={closeModal}
             onSavePublic={
               authorized
-                ? async (content) => {
-                    const r = await savePublic(user, currentFp, content);
+                ? async (content, force) => {
+                    const r = await savePublic(user, currentFp, content, force);
                     if (r.ok && r.fingerprint) {
                       setCurrentFp(r.fingerprint);
                     }
@@ -272,7 +277,7 @@ export default function KeyActionsMenu({
       <ConfirmDialog
         open={modal.kind === "confirmDelete"}
         title={authorized ? "Remove SSH key?" : "Delete keypair?"}
-        confirmLabel={authorized ? "Remove key" : "Delete keypair"}
+        confirmLabel={deleteAnyway ? "Remove anyway" : authorized ? "Remove key" : "Delete keypair"}
         cancelLabel={authorized ? "Keep key" : "Keep keypair"}
         tone="danger"
         pending={deletePending}
@@ -451,7 +456,7 @@ function KeypairView({
   copiedField: "public" | "private" | null;
   onCopy: (text: string, which: "public" | "private") => void;
   onClose: () => void;
-  onSavePublic: ((content: string) => Promise<SaveResult>) | null;
+  onSavePublic: ((content: string, force: boolean) => Promise<SaveResult>) | null;
   onSavePrivate: ((content: string) => Promise<SaveResult>) | null;
 }) {
   return (
@@ -531,7 +536,7 @@ function EditableKeySection({
   error?: string;
   onCopy: (text: string) => void;
   copied: boolean;
-  onSave: ((content: string) => Promise<SaveResult>) | null;
+  onSave: ((content: string, force: boolean) => Promise<SaveResult>) | null;
   danger?: boolean;
   rows: number;
 }) {
@@ -539,6 +544,7 @@ function EditableKeySection({
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveAnyway, setSaveAnyway] = useState(false);
 
   useEffect(() => {
     setValue(initialContent);
@@ -554,8 +560,9 @@ function EditableKeySection({
     setSaving(true);
     setSaveError(null);
     setSavedAt(null);
-    const r = await onSave(value);
+    const r = await onSave(value, saveAnyway);
     setSaving(false);
+    setSaveAnyway(!r.ok && r.needsForce === true);
     if (r.ok) {
       setSavedAt(Date.now());
       setTimeout(() => setSavedAt(null), 3000);
@@ -624,7 +631,10 @@ function EditableKeySection({
       </div>
       <textarea
         value={value}
-        onChange={(e) => setValue(e.target.value)}
+        onChange={(e) => {
+          setValue(e.target.value);
+          setSaveAnyway(false);
+        }}
         rows={rows}
         spellCheck={false}
         readOnly={!onSave}
@@ -706,7 +716,7 @@ function EditableKeySection({
                   : "Save changes"
             }
           >
-            {saving ? "Saving…" : "Save"}
+            {saving ? "Saving…" : saveAnyway ? "Save anyway" : "Save"}
           </button>
         </div>
       )}

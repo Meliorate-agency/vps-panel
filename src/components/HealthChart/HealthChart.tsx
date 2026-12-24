@@ -14,7 +14,7 @@ export default function HealthChart({
   scaleMax,
   unit = "",
 }: {
-  fetchValue: () => Promise<number>;
+  fetchValue: () => Promise<number | null>;
   label: string;
   color?: string;
   intervalMs?: number;
@@ -23,6 +23,7 @@ export default function HealthChart({
   unit?: string;
 }) {
   const [samples, setSamples] = useState<Sample[]>([]);
+  const [unread, setUnread] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -31,11 +32,15 @@ export default function HealthChart({
       try {
         const v = await fetchValue();
         if (cancelled) return;
-        setSamples((prev) => {
-          const next = [...prev, { ts: Date.now(), v }];
-          return next.slice(-max);
-        });
+        setUnread(v === null);
+        if (v !== null) {
+          setSamples((prev) => {
+            const next = [...prev, { ts: Date.now(), v }];
+            return next.slice(-max);
+          });
+        }
       } catch {
+        if (!cancelled) setUnread(true);
       }
       if (!cancelled) timer = setTimeout(tick, intervalMs);
     }
@@ -54,16 +59,18 @@ export default function HealthChart({
     .map((s, i) => `${((i / Math.max(samples.length - 1, 1)) * w).toFixed(1)},${y(s.v).toFixed(1)}`)
     .join(" ");
 
-  const last = samples.at(-1)?.v ?? 0;
+  const last = samples.at(-1)?.v;
+  const reading = unread
+    ? "No reading"
+    : last === undefined
+      ? "-"
+      : `${last.toFixed(unit === "%" ? 1 : 2)}${unit}`;
 
   return (
     <div className={styles.box}>
       <div className={styles.head}>
         <span className={styles.label}>{label}</span>
-        <span className={styles.value}>
-          {last.toFixed(unit === "%" ? 1 : 2)}
-          {unit}
-        </span>
+        <span className={styles.value}>{reading}</span>
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className={styles.svg}>
         <line x1="0" y1={y(top / 2)} x2={w} y2={y(top / 2)} className={styles.grid} />

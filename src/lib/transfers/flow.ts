@@ -1,9 +1,9 @@
 import "server-only";
 import crypto from "node:crypto";
-import { agent, type TaskState } from "../agent";
+import { agent, AgentError, type TaskState } from "../agent";
 import { writeAudit } from "../audit";
 import { agentErrorMessage } from "../redirects";
-import { createLink, revokeLink } from "../serverSnapshots/links";
+import { createLink, forgetOldAddresses, getLink, linkState, revokeLink } from "../serverSnapshots/links";
 import { nodeIdentity, ownName } from "../networks/identity";
 import { PeerError, peerRequest } from "../networks/peer";
 import { MAX_BODY, cleanName, randomToken } from "../networks/protocol";
@@ -37,10 +37,19 @@ import {
   type TransferProgress,
   type TransferSelection,
 } from "./types";
+import { cleanCheck, cleanManifest, cleanResults } from "./clean";
 
 const PEER_TIMEOUT_MS = 60_000;
 const START_RETRY_MS = 60 * 60_000;
+const GONE_MS = 10 * 60_000;
+const STATUS_WAIT_MS = 60 * 60_000;
+const ANSWER_RETRY_MS = 60_000;
+const WATCH_EVERY_MS = 60_000;
+const WATCH_MS = 7 * 24 * 3600_000;
 const LINK_HOURS = 24;
+const CLEAN_EVERY_MS = 6 * 3600_000;
+const LINK_SECRET = /^[A-Za-z0-9_-]{43}$/;
+const NO_ANSWER_YET = "the other server has not confirmed yet; it is asked again every minute";
 
 export class TransferError extends Error {}
 
@@ -101,9 +110,9 @@ export async function preflight(
   const body = { network: net.id, manifest };
   fitsPeer(body);
   try {
-    const data = await call<{ check: TransferCheck }>(member, "/api/peer/transfer/preflight", body);
-    if (!data.check || !Array.isArray(data.check.items)) throw new TransferError("the other server sent no check result");
-    return { manifest, check: data.check };
+    const check = cleanCheck((await call(member, "/api/peer/transfer/preflight", body)).check);
+    if (!check) throw new TransferError("the other server sent no check result");
+    return { manifest, check };
   } catch (e) {
     if (e instanceof TransferError) throw e;
     throw new TransferError(`${member.live_name || member.name}: ${errText(e)}`);
@@ -132,8 +141,8 @@ export async function send(networkId: string, to: string, selection: TransferSel
   });
   if (redirectDns && manifest.zones.length) updateTransfer(id, "out", { cutover_json: JSON.stringify({ autoDns: true }) });
   try {
-    const data = await call<{ check?: TransferCheck }>(member, "/api/peer/transfer/request", body);
-    if (data.check) updateTransfer(id, "out", { check_json: JSON.stringify(data.check) });
+    const check = cleanCheck((await call(member, "/api/peer/transfer/request", body)).check);
+    if (check) updateTransfer(id, "out", { check_json: JSON.stringify(check) });
   } catch (e) {
     const msg = errText(e);
     updateTransfer(id, "out", { state: "failed", error: `the request did not reach ${member.url}: ${msg}` });
@@ -155,21 +164,24 @@ function requireMember(networkId: unknown, key: string): { net: NetworkRow; memb
   return peerOf(networkId, key);
 }
 
-function cleanManifest(raw: unknown): TransferManifest {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new TransferError("no item list");
-  const m = raw as TransferManifest;
-  if (m.kind !== "vps-panel-transfer" || typeof m.id !== "string" || !TRANSFER_ID.test(m.id)) {
-    throw new TransferError("not a transfer item list");
-  }
-  for (const k of ["apps", "sites", "zones", "postgres", "mariadb", "keypairs", "mail", "ssh_keys"] as const) {
-    if (m[k] !== undefined && !Array.isArray(m[k])) throw new TransferError("malformed item list");
-  }
+function readManifest(raw: unknown): TransferManifest {
+  const m = cleanManifest(raw);
+  if (typeof m === "string") throw new TransferError(m);
   return m;
+}
+
+function saidNo(e: unknown): boolean {
+  return e instanceof PeerError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+}
+
+export function stateThere(e: unknown): string | null {
+  if (!(e instanceof PeerError) || e.status !== 409) return null;
+  return /^this transfer is ([a-z]{1,20}) here$/.exec(e.message)?.[1] ?? null;
 }
 
 export async function onPreflight(key: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   requireMember(body.network, key);
-  const manifest = cleanManifest(body.manifest);
+  const manifest = readManifest(body.manifest);
   try {
     return { check: await agent.transfers.check(manifest) };
   } catch (e) {
@@ -179,7 +191,7 @@ export async function onPreflight(key: string, body: Record<string, unknown>): P
 
 export async function onRequest(key: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const { net, member } = requireMember(body.network, key);
-  const manifest = cleanManifest(body.manifest);
+  const manifest = readManifest(body.manifest);
   if (manifestItems(manifest).length === 0) throw new TransferError("the request holds no items");
   const senderName = (() => {
     try {
@@ -192,6 +204,7 @@ export async function onRequest(key: string, body: Record<string, unknown>): Pro
   try {
     check = await agent.transfers.check(manifest);
   } catch (e) {
+    if (e instanceof AgentError && (e.status === 400 || e.status === 422)) throw new TransferError(errText(e));
     check = { general: [{ kind: "general", name: "check", level: "warn", message: errText(e), new_port: null }], items: [], can_accept: false, free_bytes: null };
   }
   const stored = insertTransfer({
@@ -244,9 +257,11 @@ export async function accept(id: string, actorId: number | null, via: string): P
     throw new TransferError("this request has expired; ask the other server to send it again");
   }
   const { member } = requireMember(row.network_id, row.peer_key);
+  const manifest = parseManifest(row);
+  if (manifestItems(manifest).length === 0) throw new TransferError("this request cannot be read; ask the other server to send it again");
   let check: TransferCheck;
   try {
-    check = await agent.transfers.check(parseManifest(row));
+    check = await agent.transfers.check(manifest);
   } catch (e) {
     throw new TransferError(errText(e));
   }
@@ -255,14 +270,17 @@ export async function accept(id: string, actorId: number | null, via: string): P
     const why = [...check.general, ...check.items].find((c) => c.level === "block")?.message;
     throw new TransferError(`nothing of it can be installed here${why ? `: ${why}` : ""}`);
   }
-  if (!updateTransfer(id, "in", { state: "accepted", error: null, expires_at: Date.now() + REQUEST_TTL_MS }, ["pending"])) {
+  if (!updateTransfer(id, "in", { state: "accepted", error: NO_ANSWER_YET, expires_at: Date.now() + REQUEST_TTL_MS }, ["pending"])) {
     throw new TransferError("this transfer was answered already");
   }
   try {
     await call(member, "/api/peer/transfer/answer", { network: row.network_id, id, answer: "accepted" });
+    updateTransfer(id, "in", { error: null }, ["accepted"]);
   } catch (e) {
-    updateTransfer(id, "in", { state: "pending" }, ["accepted"]);
-    throw new TransferError(`the sending server did not take the answer: ${errText(e)}`);
+    if (saidNo(e)) {
+      updateTransfer(id, "in", { state: "pending", error: null, expires_at: row.expires_at }, ["accepted"]);
+      throw new TransferError(`the sending server did not take the answer: ${errText(e)}`);
+    }
   }
   writeAudit({
     actorId,
@@ -298,12 +316,27 @@ export async function onAnswer(key: string, body: Record<string, unknown>): Prom
   const row = getTransfer(id, "out");
   if (!row || row.peer_key !== key) throw new TransferError("no such transfer");
   if (body.answer === "declined") {
-    updateTransfer(id, "out", { state: "declined" }, ["waiting"]);
-    writeAudit({ actorId: null, action: "transfer.declined", target: row.peer_url, result: "ok", message: `transfer ${id} declined by ${row.peer_name}` });
+    if (updateTransfer(id, "out", { state: "declined" }, ["waiting"])) {
+      writeAudit({ actorId: null, action: "transfer.declined", target: row.peer_url, result: "ok", message: `transfer ${id} declined by ${row.peer_name}` });
+    }
     return { ok: true };
   }
   if (body.answer !== "accepted") throw new TransferError("unknown answer");
+  if (["packing", "installing", "done"].includes(row.state)) return { ok: true };
   if (row.state !== "waiting") throw new TransferError(`this transfer is ${row.state} here`);
+  let started = starting.get(id);
+  if (!started) {
+    started = startPacking(row).finally(() => starting.delete(id));
+    starting.set(id, started);
+  }
+  await started;
+  return { ok: true };
+}
+
+const starting = new Map<string, Promise<void>>();
+
+async function startPacking(row: TransferRow): Promise<void> {
+  const { id } = row;
   const selection = JSON.parse(row.selection_json ?? "{}") as TransferSelection;
   const passphrase = randomToken(30);
   try {
@@ -314,7 +347,6 @@ export async function onAnswer(key: string, body: Record<string, unknown>): Prom
     updateTransfer(id, "out", { state: "failed", error: `packing did not start: ${msg}` }, ["waiting"]);
     throw new TransferError(`the sending server could not start packing: ${msg}`);
   }
-  return { ok: true };
 }
 
 function acceptSync(key: string, body: Record<string, unknown>, id: string): void {
@@ -359,12 +391,16 @@ export async function onStart(key: string, body: Record<string, unknown>): Promi
     updateTransfer(id, "in", { state: "failed", error: `the sending server stopped: ${body.abort.slice(0, 400)}`, passphrase: null }, ["accepted", "pulling"]);
     return { ok: true };
   }
-  if (row.state !== "accepted") throw new TransferError(`this transfer is ${row.state} here`);
   const url = typeof body.url === "string" ? body.url : "";
   const secret = typeof body.secret === "string" ? body.secret : "";
   const passphrase = typeof body.passphrase === "string" ? body.passphrase : "";
-  if (!url.startsWith(`${row.peer_url}/api/transfer-pull/`) || !/^[A-Za-z0-9_-]{43}$/.test(secret) || passphrase.length < 20) {
+  if (!["accepted", "pulling", "installing", "done"].includes(row.state)) throw new TransferError(`this transfer is ${row.state} here`);
+  if (!url.startsWith(`${row.peer_url}/api/transfer-pull/`) || !LINK_SECRET.test(secret) || passphrase.length < 20) {
     throw new TransferError("the start message is incomplete");
+  }
+  if (row.state !== "accepted") {
+    updateTransfer(id, "in", { pull_url: url, pull_secret: secret }, ["pulling"]);
+    return { ok: true };
   }
   try {
     const { task_id } = await agent.transfers.pull(id, url, secret);
@@ -387,7 +423,7 @@ export async function onStatus(key: string, body: Record<string, unknown>): Prom
   }
   const live = parseProgress(row);
   const progress = (row.state === "pulling" && live?.stage === "downloading") || (row.state === "installing" && live?.stage === "installing") ? live : null;
-  return { state: row.state, error: row.error, results: row.results_json ? JSON.parse(row.results_json) : null, addresses, progress };
+  return { state: row.state, error: row.error, results: row.results_json ? parseResults(row) : null, addresses, progress };
 }
 
 export function onProgress(key: string, body: Record<string, unknown>): Record<string, unknown> {
@@ -400,9 +436,14 @@ export function onProgress(key: string, body: Record<string, unknown>): Record<s
   return { ok: true };
 }
 
-async function task(id: string | null): Promise<TaskState | null> {
-  if (!id) return null;
-  return agent.tasks.get(id).catch(() => null);
+async function task(id: string | null): Promise<TaskState | "gone" | null> {
+  if (!id) return "gone";
+  return agent.tasks.get(id).catch((e) => (e instanceof AgentError && e.status === 404 ? "gone" : null));
+}
+
+function finishedAt(t: TaskState): number {
+  const at = Date.parse(t.finished_at ?? "");
+  return Number.isFinite(at) ? at : Date.now();
 }
 
 function lastLine(t: TaskState | null): string {
@@ -434,89 +475,156 @@ async function pushProgress(row: TransferRow, p: TransferProgress): Promise<void
   }).catch(() => {});
 }
 
-async function sendStart(row: TransferRow): Promise<void> {
+async function dropBundle(row: TransferRow): Promise<void> {
+  if (row.link_id) revokeLink(row.link_id);
+  await agent.transfers.deleteBundle(bundleName(row.id)).catch(() => {});
+}
+
+async function giveUp(row: TransferRow, error: string): Promise<void> {
+  updateTransfer(row.id, "out", { state: "failed", error, passphrase: null, link_id: null, pull_url: null, pull_secret: null });
+  await dropBundle(row);
   const member = getMember(row.network_id, row.peer_key);
-  if (!member || !row.passphrase) {
-    updateTransfer(row.id, "out", { state: "failed", error: "the other server left the network", passphrase: null });
-    return;
-  }
+  if (member) await call(member, "/api/peer/transfer/start", { network: row.network_id, id: row.id, abort: error }).catch(() => {});
+}
+
+function startLink(row: TransferRow): { id: string; url: string; secret: string } {
+  const old = row.link_id && row.pull_url && row.pull_secret ? getLink(row.link_id) : undefined;
+  if (old && ["open", "in use"].includes(linkState(old))) return { id: old.id, url: row.pull_url!, secret: row.pull_secret! };
   const link = createLink(bundleName(row.id), LINK_HOURS, row.created_by, "/api/transfer-pull/");
   const [url, secret] = link.url.split("#");
+  updateTransfer(row.id, "out", { link_id: link.id, pull_url: url, pull_secret: secret });
+  return { id: link.id, url, secret };
+}
+
+async function sendStart(row: TransferRow, packedAt: number): Promise<void> {
+  const member = getMember(row.network_id, row.peer_key);
+  if (!member || !row.passphrase) {
+    await giveUp(row, member ? "the passphrase of the packed files is gone; send it again" : "the other server left the network");
+    return;
+  }
+  const link = startLink(row);
+  const sent = { ...row, link_id: link.id };
+  const taken = () =>
+    updateTransfer(row.id, "out", { state: "installing", passphrase: null, pull_url: null, pull_secret: null, error: null }, ["packing"]);
   try {
     const extra =
       row.kind === "mailsync" ? { kind: "mailsync", parent: row.parent_id, domains: parseManifest(row).mail.map((d) => d.name) } : {};
-    await call(member, "/api/peer/transfer/start", { network: row.network_id, id: row.id, url, secret, passphrase: row.passphrase, ...extra });
-    updateTransfer(row.id, "out", { state: "installing", link_id: link.id, passphrase: null, error: null }, ["packing"]);
+    await call(member, "/api/peer/transfer/start", {
+      network: row.network_id,
+      id: row.id,
+      url: link.url,
+      secret: link.secret,
+      passphrase: row.passphrase,
+      ...extra,
+    });
+    taken();
   } catch (e) {
-    revokeLink(link.id);
-    if (Date.now() - row.updated_at > START_RETRY_MS) {
-      updateTransfer(row.id, "out", { state: "failed", error: `the other server did not take the start: ${errText(e)}`, passphrase: null });
-      await agent.transfers.deleteBundle(bundleName(row.id)).catch(() => {});
+    const there = stateThere(e);
+    if (there === "pulling" || there === "installing" || there === "done") {
+      taken();
+    } else if (there && there !== "accepted" && there !== "pending") {
+      await giveUp(sent, `the other server stopped the transfer: it is ${there} there`);
+    } else if (Date.now() - packedAt > START_RETRY_MS) {
+      await giveUp(sent, `the other server did not take the start: ${errText(e)}`);
     } else {
       updateTransfer(row.id, "out", { error: `retrying: ${errText(e)}` });
     }
   }
 }
 
-async function tickOut(): Promise<void> {
+const watched = new Map<string, number>();
+
+function dueToWatch(row: TransferRow, now: number): boolean {
+  if (now - (watched.get(row.id) ?? 0) < WATCH_EVERY_MS) return false;
+  watched.set(row.id, now);
+  return true;
+}
+
+async function followOther(row: TransferRow): Promise<void> {
+  const member = getMember(row.network_id, row.peer_key);
+  if (!member) return;
+  let data: { state?: unknown; error?: unknown; results?: unknown; addresses?: Record<string, unknown> | null; progress?: unknown };
+  try {
+    data = await call(member, "/api/peer/transfer/status", { network: row.network_id, id: row.id });
+  } catch {
+    return;
+  }
+  const progress = cleanProgress(data.progress);
+  if (progress && progress.stage !== "packing") setProgress(row.id, "out", progress);
+  const patch: Parameters<typeof updateTransfer>[2] = {};
+  if (data.results) {
+    const results = JSON.stringify(cleanResults(data.results));
+    if (results !== row.results_json) patch.results_json = results;
+  }
+  if (data.state === "done" || data.state === "discarded") {
+    patch.state = data.state === "done" ? "done" : "failed";
+    patch.error = data.state === "done" ? null : "discarded on the other server";
+    patch.link_id = null;
+    await dropBundle(row);
+    if (data.state === "done" && data.addresses && row.kind === "transfer") {
+      const a = data.addresses;
+      const str = (v: unknown) => (typeof v === "string" && v.length < 64 ? v : null);
+      patch.cutover_json = JSON.stringify({
+        ...parseCutover(getTransfer(row.id, "out") ?? row),
+        ipv4: str(a.ipv4),
+        ipv6: str(a.ipv6),
+        ns: Array.isArray(a.ns) ? a.ns.map(str).filter((x): x is string => !!x).slice(0, 4) : [],
+      });
+    }
+  } else if (data.state === "failed") {
+    const error = typeof data.error === "string" ? data.error.slice(0, 500) : null;
+    if (row.kind === "mailsync") {
+      patch.state = "failed";
+      patch.link_id = null;
+      await dropBundle(row);
+    } else if (row.state !== "failed") {
+      patch.state = "failed";
+    }
+    if (error !== row.error) patch.error = error;
+  } else if (row.state === "failed" && (data.state === "pulling" || data.state === "installing")) {
+    patch.state = "installing";
+    patch.error = null;
+  }
+  if (Object.keys(patch).length) updateTransfer(row.id, "out", patch, ["installing", "failed"]);
+}
+
+async function followFailed(row: TransferRow, now: number): Promise<void> {
+  if (now - row.updated_at > WATCH_MS) {
+    updateTransfer(row.id, "out", { link_id: null }, ["failed"]);
+    await dropBundle(row);
+    return;
+  }
+  const link = getLink(row.link_id!);
+  if (link && ["expired", "done"].includes(linkState(link, now))) await dropBundle(row);
+  await followOther(row);
+}
+
+export async function tickOut(): Promise<void> {
   const now = Date.now();
   for (const row of rowsInState("out", ["waiting"])) {
     if (row.expires_at && row.expires_at <= now) updateTransfer(row.id, "out", { state: "expired" }, ["waiting"]);
   }
   for (const row of rowsInState("out", ["packing"])) {
     const t = await task(row.task_id);
-    if (t && (t.status === "pending" || t.status === "running")) {
+    if (!t) continue;
+    if (t === "gone") {
+      if (now - row.updated_at > GONE_MS) await giveUp(row, "packing was interrupted; send it again");
+      continue;
+    }
+    if (t.status === "pending" || t.status === "running") {
       const p = progressOf("packing", t);
       if (!sameProgress(parseProgress(row), p)) {
         setProgress(row.id, "out", p);
         await pushProgress(row, p);
       }
-    }
-    if (!t || t.status === "pending" || t.status === "running") {
-      if (!t && now - row.updated_at > 10 * 60_000) {
-        updateTransfer(row.id, "out", { state: "failed", error: "the packing task is gone (agent restarted?)", passphrase: null });
-      }
       continue;
     }
-    if (t.status === "succeeded") {
-      await sendStart(row);
-    } else {
-      const why = lastLine(t);
-      updateTransfer(row.id, "out", { state: "failed", error: `packing failed: ${why}`, passphrase: null });
-      const member = getMember(row.network_id, row.peer_key);
-      if (member) await call(member, "/api/peer/transfer/start", { network: row.network_id, id: row.id, abort: `packing failed: ${why}` }).catch(() => {});
-    }
+    if (t.status === "succeeded") await sendStart(row, finishedAt(t));
+    else await giveUp(row, `packing failed: ${lastLine(t)}`);
   }
-  for (const row of rowsInState("out", ["installing"])) {
-    const member = getMember(row.network_id, row.peer_key);
-    if (!member) continue;
-    let data: { state?: string; error?: string | null; results?: StoredResults | null; addresses?: Record<string, unknown> | null; progress?: unknown };
-    try {
-      data = await call(member, "/api/peer/transfer/status", { network: row.network_id, id: row.id });
-    } catch {
-      continue;
-    }
-    const progress = cleanProgress(data.progress);
-    if (progress && progress.stage !== "packing") setProgress(row.id, "out", progress);
-    const patch: Parameters<typeof updateTransfer>[2] = {};
-    if (data.results) patch.results_json = JSON.stringify(data.results);
-    if (data.state === "done" || data.state === "failed" || data.state === "discarded") {
-      patch.state = data.state === "done" ? "done" : "failed";
-      patch.error = data.state === "discarded" ? "discarded on the other server" : (data.error ?? null);
-      if (row.link_id) revokeLink(row.link_id);
-      await agent.transfers.deleteBundle(bundleName(row.id)).catch(() => {});
-      if (data.state === "done" && data.addresses && row.kind === "transfer") {
-        const a = data.addresses;
-        const str = (v: unknown) => (typeof v === "string" && v.length < 64 ? v : null);
-        patch.cutover_json = JSON.stringify({
-          ...parseCutover(row),
-          ipv4: str(a.ipv4),
-          ipv6: str(a.ipv6),
-          ns: Array.isArray(a.ns) ? a.ns.map(str).filter((x): x is string => !!x).slice(0, 4) : [],
-        });
-      }
-    }
-    if (Object.keys(patch).length) updateTransfer(row.id, "out", patch);
+  for (const row of rowsInState("out", ["installing"])) await followOther(row);
+  for (const row of rowsInState("out", ["failed"])) {
+    if (row.link_id && dueToWatch(row, now)) await followFailed(row, now);
   }
 }
 
@@ -573,10 +681,28 @@ async function startImport(row: TransferRow): Promise<void> {
   }
 }
 
-async function finishImport(row: TransferRow, t: TaskState): Promise<void> {
+const INTERRUPTED = "it was interrupted; try again";
+
+async function sendAnswer(row: TransferRow): Promise<void> {
+  const member = getMember(row.network_id, row.peer_key);
+  if (!member) return;
+  try {
+    await call(member, "/api/peer/transfer/answer", { network: row.network_id, id: row.id, answer: "accepted" });
+  } catch (e) {
+    const there = stateThere(e);
+    if (there !== "packing" && there !== "installing" && there !== "done") {
+      if (saidNo(e)) updateTransfer(row.id, "in", { state: "failed", error: `the sending server did not take the answer: ${errText(e)}` }, ["accepted"]);
+      return;
+    }
+  }
+  updateTransfer(row.id, "in", { error: null }, ["accepted"]);
+}
+
+async function finishImport(row: TransferRow, t: TaskState | null): Promise<void> {
+  const why = t ? lastLine(t) : INTERRUPTED;
   if (row.kind === "mailsync") {
-    const ok = t.status === "succeeded";
-    const line = (t.log ?? []).findLast((l) => l.startsWith("mail sync")) ?? lastLine(t);
+    const ok = t?.status === "succeeded";
+    const line = (t?.log ?? []).findLast((l) => l.startsWith("mail sync")) ?? why;
     updateTransfer(row.id, "in", {
       state: ok ? "done" : "failed",
       error: ok ? null : line.slice(0, 400),
@@ -588,12 +714,13 @@ async function finishImport(row: TransferRow, t: TaskState): Promise<void> {
     return;
   }
   const st = await agent.transfers.status(row.id).catch(() => null);
+  if (!st && Date.now() - (t ? finishedAt(t) : row.updated_at) < STATUS_WAIT_MS) return;
   const j = st?.journal;
   const results: StoredResults = { results: j?.results ?? {}, skipped: j?.skipped ?? {}, notes: j?.notes ?? [] };
-  const ok = t.status === "succeeded" && !!j?.finished;
+  const ok = (!t || t.status === "succeeded") && !!j?.finished;
   updateTransfer(row.id, "in", {
     state: ok ? "done" : "failed",
-    error: ok ? null : lastLine(t),
+    error: ok ? null : why,
     results_json: JSON.stringify(results),
     passphrase: ok ? null : row.passphrase,
     pull_secret: ok ? null : row.pull_secret,
@@ -604,19 +731,30 @@ async function finishImport(row: TransferRow, t: TaskState): Promise<void> {
     target: row.peer_url,
     request: Object.keys(results.results),
     result: ok ? "ok" : "error",
-    message: `transfer ${row.id} from ${row.peer_name}: ${ok ? "installed" : `stopped: ${lastLine(t)}`}; ${Object.keys(results.results).length} installed, ${Object.keys(results.skipped).length} not installed`,
+    message: `transfer ${row.id} from ${row.peer_name}: ${ok ? "installed" : `stopped: ${why}`}; ${Object.keys(results.results).length} installed, ${Object.keys(results.skipped).length} not installed`,
   });
 }
 
-async function tickIn(): Promise<void> {
+const answered = new Map<string, number>();
+
+export async function tickIn(): Promise<void> {
   const now = Date.now();
   for (const row of rowsInState("in", ["pending", "accepted"])) {
     if (row.expires_at && row.expires_at <= now) {
       updateTransfer(row.id, "in", { state: row.state === "pending" ? "expired" : "failed", error: row.state === "accepted" ? "the sending server did not start within 24 hours" : null }, [row.state]);
     }
   }
+  for (const row of rowsInState("in", ["accepted"])) {
+    if (!row.error || now - (answered.get(row.id) ?? row.updated_at) < ANSWER_RETRY_MS) continue;
+    answered.set(row.id, now);
+    await sendAnswer(row);
+  }
   for (const row of rowsInState("in", ["pulling"])) {
     const t = await task(row.task_id);
+    if (t === "gone") {
+      if (now - row.updated_at > GONE_MS) updateTransfer(row.id, "in", { state: "failed", error: `the download was not finished: ${INTERRUPTED}` });
+      continue;
+    }
     if (t && (t.status === "pending" || t.status === "running")) setProgress(row.id, "in", progressOf("downloading", t));
     if (!t || t.status === "pending" || t.status === "running") continue;
     if (t.status === "succeeded") await startImport(row);
@@ -624,6 +762,10 @@ async function tickIn(): Promise<void> {
   }
   for (const row of rowsInState("in", ["installing"])) {
     const t = await task(row.task_id);
+    if (t === "gone") {
+      if (now - row.updated_at > GONE_MS) await finishImport(row, null);
+      continue;
+    }
     if (t && (t.status === "pending" || t.status === "running")) setProgress(row.id, "in", progressOf("installing", t));
     if (!t || t.status === "pending" || t.status === "running") continue;
     await finishImport(row, t);
@@ -633,7 +775,9 @@ async function tickIn(): Promise<void> {
 export async function retryIncoming(id: string, actorId: number | null): Promise<void> {
   const row = getTransfer(id, "in");
   if (!row || row.kind !== "transfer" || row.state !== "failed") throw new TransferError("only a failed transfer can be tried again");
-  const st = await agent.transfers.status(id).catch(() => null);
+  const st = await agent.transfers.status(id).catch((e) => {
+    throw new TransferError(errText(e));
+  });
   if (st?.journal && !st.journal.finished && !st.journal.discarded && st.arrived) {
     if (!row.passphrase) throw new TransferError("the passphrase is gone; discard it and ask the other server to send it again");
     const { task_id } = await agent.transfers.import(id, row.passphrase).catch((e) => {
@@ -662,6 +806,8 @@ export async function discardIncoming(id: string, actorId: number | null): Promi
     throw new TransferError(errText(e));
   }
   updateTransfer(id, "in", { state: "discarded", passphrase: null, pull_secret: null, pull_url: null });
+  const member = row.state === "accepted" ? getMember(row.network_id, row.peer_key) : undefined;
+  if (member) await call(member, "/api/peer/transfer/answer", { network: row.network_id, id, answer: "declined" }).catch(() => {});
   writeAudit({ actorId, action: "transfer.discard", target: row.peer_url, result: "ok", message: `transfer ${id}: what it installed was removed` });
 }
 
@@ -694,7 +840,16 @@ export function startTransfers(): void {
   const g = globalThis as { __vpsTransfers?: ReturnType<typeof setInterval> };
   if (g.__vpsTransfers) return;
   let busy = false;
+  let cleaned = 0;
   g.__vpsTransfers = setInterval(() => {
+    if (Date.now() - cleaned > CLEAN_EVERY_MS) {
+      cleaned = Date.now();
+      try {
+        forgetOldAddresses();
+      } catch (e) {
+        console.error("[transfers] old link addresses were not cleared:", e);
+      }
+    }
     if (busy) return;
     busy = true;
     Promise.allSettled([tickOut(), tickIn(), import("./cutover").then((c) => c.tickCutover())])

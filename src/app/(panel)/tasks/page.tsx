@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { getPanelTimezone } from "@/lib/audit";
+import { formatLongDay, getPanelTimezone } from "@/lib/audit";
 import {
   formatTaskTs,
   listTaskDays,
@@ -14,18 +14,6 @@ import { requireSession } from "@/lib/auth";
 export const dynamic = "force-dynamic";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-function formatLongDate(day: string, tz: string): string {
-  const d = new Date(`${day}T12:00:00Z`);
-  if (Number.isNaN(d.getTime())) return day;
-  return d.toLocaleDateString(undefined, {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-    timeZone: tz,
-  });
-}
 
 export default async function TasksPage({
   searchParams,
@@ -108,7 +96,7 @@ export default async function TasksPage({
           }}
         >
           <strong style={{ fontSize: 15 }}>
-            {formatLongDate(currentDay, tz)}
+            {formatLongDay(currentDay)}
           </strong>
           <span className={styles.muted} style={{ fontSize: 12 }}>
             {currentDay}

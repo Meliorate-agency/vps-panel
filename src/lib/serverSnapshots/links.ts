@@ -8,6 +8,7 @@ import { randomToken } from "@/lib/networks/protocol";
 export const LINK_ID = /^[A-Za-z0-9_-]{22}$/;
 export const LINK_TTLS_HOURS = [1, 24, 72, 168] as const;
 const MAX_LINK_FAILURES = 10;
+const KEEP_ADDRESS_MS = 7 * 24 * 3600_000;
 
 export type LinkRow = {
   id: string;
@@ -113,6 +114,16 @@ export function revokeLinksFor(snapshot: string) {
   db()
     .prepare(`UPDATE snapshot_links SET revoked_at = ? WHERE snapshot = ? AND revoked_at IS NULL`)
     .run(Date.now(), snapshot);
+}
+
+export function forgetOldAddresses(now = Date.now()): number {
+  return db()
+    .prepare(
+      `UPDATE snapshot_links SET claimed_ip = NULL
+       WHERE claimed_ip IS NOT NULL
+         AND MIN(expires_at, COALESCE(completed_at, expires_at), COALESCE(revoked_at, expires_at)) < ?`,
+    )
+    .run(now - KEEP_ADDRESS_MS).changes;
 }
 
 export function listLinks(): LinkView[] {

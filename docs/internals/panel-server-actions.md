@@ -30,6 +30,7 @@ Runs one app's `git fetch` comparison (`agent.apps.gitStatus`). It backs the Upd
 
 The Node deploy form. A form with `runtime=docker` is handed to `deployDockerApp`.
 
+- `envChangedMeanwhile` compares the saved variables with the text the form opened with (`env_before`); when they were changed elsewhere, or cannot be read, nothing is saved and the operator is told.
 - `env`: only a form that has an `env` field replaces the env file. The deploy form has none, and sending `[]` used to make the agent empty `/etc/vps-panel/apps/<name>.env` (and the build's variables) on every deploy; `undefined` keeps the file.
 - `step`: comes from the clicked submit button's value (`name="step"`). It is validated against the allowed set `pull`, `install`, `build`, `deploy`, `all` (anything else becomes `all`) to keep junk out of the agent request body.
 - Defaults: `exec_start` `/usr/bin/npm start`, `runtime` `node`; `subdomain` is lowercased.
@@ -57,7 +58,7 @@ Asks the registry (through `agent.apps.imageStatus`) whether a Docker app's imag
 
 ### `deleteAppAction`
 
-Redirects to `/apps` once the app is gone. A refusal from the agent comes back as `{ ok: false, error }` for the dialog, because thrown its message would be replaced by Next in a production build. On success it deletes the `apps` and `app_comments` rows; `wipe` decides whether the agent removes the source directory (audit message `wiped source directory` / `kept source directory`).
+Redirects to `/apps` once the app is gone. A refusal from the agent comes back as `{ ok: false, error }` for the dialog, because thrown its message would be replaced by Next in a production build. On success it deletes the `apps` and `app_comments` rows; `wipe` decides whether the agent removes the folder and data. When the agent could not remove the folder (`folder_kept`), the app is gone all the same and `/apps?folder_left=<name>` says that the folder is still there.
 
 ### `getAppRepoUrl`
 
@@ -72,7 +73,7 @@ Why root's git would refuse this Repository URL, or null. It is the same rule as
 
 ### `updateAppRepoUrlAction`
 
-Validates with `repoUrlProblem`. An empty value stores null (the operator wants to disconnect); a non-empty one is kept as is. Audit `apps.repo_url.update`, message the URL or `(cleared)`.
+Validates with `repoUrlProblem`. An empty value stores null (the operator wants to disconnect); a non-empty one is kept as is. Audit `apps.repo_url.update`, message the URL without a login in it (`withoutLogin`) or `(cleared)`.
 
 ### `getAppBeforeRestart`, `updateAppBeforeRestartAction`
 
@@ -136,11 +137,11 @@ Deletes a `.env*` file from the app's source directory through the agent, which 
 
 ### `checkAppSourceStateAction`
 
-Probes whether `/srv/apps/<name>/` exists and has entries. The deploy form uses it to disable the Deploy button until the operator has pulled (or otherwise filled) the source folder; Deploy would otherwise write a systemd unit pointing at an empty folder. Returns the agent's classification verbatim (`"missing"`, `"empty"`, `"populated"`), with a quiet null fallback on transport errors so the client can treat any failure as "unknown" without throwing. The name is checked first against the same regex the agent enforces, `^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$`, rejecting early so a 400 does not show up in the network log while the operator is mid-keystroke.
+Probes whether `/srv/apps/<name>/` exists and has entries. The deploy form uses it to disable the Deploy button until the operator has pulled (or otherwise filled) the source folder; Deploy would otherwise write a systemd unit pointing at an empty folder. Returns the agent's classification verbatim (`"missing"`, `"empty"`, `"populated"`), with a quiet null fallback on transport errors so the client can treat any failure as "unknown" without throwing. The name is checked first with `isAppName` (`apps/appName.ts`, the agent's rule), rejecting early so a 400 does not show up in the network log while the operator is mid-keystroke.
 
-### `parseEnv`
+### `envFromForm`
 
-Splits text on newlines, trims, drops blank lines and `#` comments, splits on the first `=` (a line without `=` is a key with an empty value), and keeps only keys matching `^[A-Za-z_][A-Za-z0-9_]*$`. Values are not trimmed.
+Reads the `env` field with `readEnvText` (`apps/envText.ts`): a line that is not `NAME=value` refuses the whole save and is named by its number. No field, or an empty one on a form that did not show the saved text, means "leave the variables as they are".
 
 ## `src/server-actions/auth.ts`
 
@@ -275,22 +276,22 @@ Deletes the PowerDNS zone, and only then the `domains` row. Revalidates `/domain
 
 ### `adoptZoneAction`, `adoptZoneActionForm`
 
-Adopt inserts the `domains` row for a zone that already exists in PowerDNS; it refuses ("zone not present in PowerDNS") when `agent.dns.listZones()` does not list it (a failed list counts as empty). The form variant reads the `zone` field.
+Adopt inserts the `domains` row for a zone that already exists in PowerDNS; it refuses ("zone not present in PowerDNS") when `agent.dns.listZones()` does not list it (when the zones cannot be read it says so and changes nothing). The form variant reads the `zone` field.
 
 ### `reconcileZoneAction`
 
-Runs the agent's reconcile; the audit message summarizes it as `+added ~updated =unchanged extras:non_standard_extras`.
+Runs the agent's reconcile; the audit message summarizes it as `+added -removed ~updated =unchanged extras:non_standard_extras`.
 
 ### `deleteDomainAction`
 
 The cascade delete of a whole domain. Ordered steps:
 
 0. Refusal: the cascade wipes every site vhost under the zone. If one of them is an app's routing slot (an `apps` row whose `subdomain` is the zone or ends in `.<zone>`; `%` and `_` are escaped in the LIKE pattern), the app must be unassigned first, otherwise its unit keeps listening for a name that no longer routes anywhere. It redirects to `/domains?error=...` with "<zone> still routes to an app: <subdomain> (app <name>), ... Remove the domain on the app page first."
-1. Sites: it collects every nginx vhost under the zone, both the panel `sites` rows and the agent's list, so the cascade also wipes agent-only files (the `mail.<zone>` ACME helpers, manually deployed external vhosts, etc.), not just panel rows. Otherwise `/domains` kept showing a "parent only" synthetic apex with an orphan "Remove from agent" row under it after the cascade. From the agent list only kinds `site` and `external` are taken, mirroring the UI's `canRemove` logic in the domains `page.tsx`: the panel-host vhost cannot be deleted through `/sites/:domain` (the agent refuses), and app vhosts are managed through `/apps`, so removing them here would orphan the backing systemd unit. Each site is deleted on the agent; a 404 (the vhost was not on disk) is treated as missing and the loop keeps going so the panel rows are still purged. Each site's `sites` and `redirects` rows are deleted as soon as the server no longer has that site: left for step 3, a failure further down used to keep the rows of every site removed up to then, so `/domains` listed sites, and `/redirects` rules, that nothing served any more. A non-404 failure stops the cascade with "Could not remove the site <domain>: <msg>" plus `(already removed: a, b)` naming the sites already gone.
+1. Sites: it collects every nginx vhost under the zone, both the panel `sites` rows and the agent's list, so the cascade also wipes agent-only files (the `mail.<zone>` ACME helpers, manually deployed external vhosts, etc.), not just panel rows. When the agent's list cannot be read, nothing is deleted. Otherwise `/domains` kept showing a "parent only" synthetic apex with an orphan "Remove from agent" row under it after the cascade. From the agent list only kinds `site` and `external` are taken, mirroring the UI's `canRemove` logic in the domains `page.tsx`: the panel-host vhost cannot be deleted through `/sites/:domain` (the agent refuses), and app vhosts are managed through `/apps`, so removing them here would orphan the backing systemd unit. Each site is deleted on the agent; a 404 (the vhost was not on disk) is treated as missing and the loop keeps going so the panel rows are still purged. Each site's `sites` and `redirects` rows are deleted as soon as the server no longer has that site: left for step 3, a failure further down used to keep the rows of every site removed up to then, so `/domains` listed sites, and `/redirects` rules, that nothing served any more. A non-404 failure stops the cascade with "Could not remove the site <domain>: <msg>" plus `(already removed: a, b)` naming the sites already gone.
 2. DNS: drops the PowerDNS zone, which wipes the zone and every record inside it (apex A, www, mail, ns1, ns2, MX, SPF, DMARC, DKIM TXT, ...), so subdomain records need no separate enumeration. A 404 counts as missing; any other failure stops with "Could not remove the DNS zone ..." plus the already removed list.
 3. Panel rows: purges the `sites` and `redirects` rows for the apex and every subdomain, and the `domains` row. Mailboxes, DKIM key files, `/var/vmail` data and any Let's Encrypt certificate under `/etc/vps-panel/certs/` are intentionally left in place: the operator may add the domain again later and wants the mailbox archive and the reusable certificate to survive.
 
-Audit `domain.delete_cascade` with `sites_deleted=N site=<deleted|missing> dns=<deleted|missing>`.
+Audit `domain.delete_cascade` with `sites_deleted=N site=<deleted|missing> dns=<deleted|missing>`. A warning from the agent (files removed, nginx not reloaded) goes to `/domains?warning=...`.
 
 ### `signZoneAction`
 
@@ -365,6 +366,10 @@ The port form's result. `needsForce`: the agent refused to block a port the serv
 
 The button actions below (`unbanIpAction`, `unbanAllAction`, `enableUfwAction`, `restartFail2banAction`, `toggleFail2banAction`) return a failure as `{ ok: false, error }` through this helper, which also writes the error audit row. Thrown, the message is replaced by Next in a production build and the operator gets the page's error screen instead of the agent's reason.
 
+### `enableUfwAction`
+
+Sends `ssh_from` to the agent: `ask` first, then `anywhere` or `rules` from the button the operator picked. A 409 on `ask` comes back as `limitedSsh: true` with the agent's sentence.
+
 ### `unbanAllAction`
 
 Revalidates `/firewall` on failure too: some of the bans may be gone already.
@@ -430,7 +435,7 @@ Mailboxes, forwarders, delivery tracking, the mail certificate, and which IP pro
 
 Email trimmed and lowercased; `quota_mb` defaults to 1024; a blank password lets the agent generate one (returned as `initial_password`). The domain must be one of `mailboxDomains()`; a subdomain of one gets "<domain> is a subdomain: create the mailbox on <parent> instead.", anything else "... is not a domain on this server. Add it on the Domains page first."
 
-It auto-registers the domain as a mail domain when it is not one yet, because the agent's `create_mailbox` requires the domain to exist in `virtual_domains` (audit `mail.domains.create`). Agent refusals come back as the agent's sentence with `conflict: ` / `invalid input: ` stripped, e.g. "x@y.com already exists. Use Edit to change its password or quota."
+It auto-registers the domain as a mail domain when it is not one yet, because the agent's `create_mailbox` requires the domain to exist in `virtual_domains` (audit `mail.domains.create`). What the agent notes about the domain's mail records then comes back as `note`, also when creating the mailbox itself fails (added to the error). Agent refusals come back as the agent's sentence with `conflict: ` / `invalid input: ` stripped, e.g. "x@y.com already exists. Use Edit to change its password or quota."
 
 ### `updateMailboxAction`
 
@@ -842,8 +847,8 @@ Success may carry `taskId` (an SSL order to follow) and `warnings` (DNS or mail 
 
 Turns the form's mode into a route.
 
-- `port`: 1..65535. Ports 80 and 443 are refused, mirroring the agent's `build_route` in the same words: nginx listens on 80 and 443, so such a site would proxy to itself ("... use the port the app listens on"). It is refused here so that Replace stops before its delete instead of failing in the create after it.
-- `folder`: defaults to `/var/www/<domain>`; must match `FOLDER_RE`, contain no `..` segment and be at most 256 characters. Then it mirrors the agent's `is_safe_folder_path`: the folder is chowned to `www-data`, so only a folder of its own under `/var/www/` or `/srv/drive/` is allowed (a path directly naming one of those roots is not), and nothing under `/var/www/vps-panel-acme` (the ACME challenge folder).
+- `port`: 1..65535. Port 10000 is refused (the panel itself). Ports 80 and 443 are refused, mirroring the agent's `build_route` in the same words: nginx listens on 80 and 443, so such a site would proxy to itself ("... use the port the app listens on").
+- `folder`: defaults to `/var/www/<domain>`; must match `FOLDER_RE`, contain no `..` segment and be at most 256 characters. Then it mirrors the agent's `is_safe_folder_path`: the folder is chowned to `www-data`, so only a folder of its own under `/var/www/` or `/srv/drive/` is allowed (a path directly naming one of those roots is not), and nothing under `/var/www/vps-panel-acme` (the ACME challenge folder) or `/srv/drive/restores` (restored backups).
 - `dns_only`: no vhost.
 
 ### `ParsedForm`, `parseAndValidate`
@@ -856,7 +861,7 @@ Reads the Add domain form. `ipv6` is IPv6 for a new zone; undefined means the se
 
 ### `doCreate`
 
-Creates the vhost on the agent and inserts the `sites` row (`ssl_requested` from `issueSsl`, `ssl_issued_at` and `last_ssl_error` NULL).
+Creates the vhost on the agent (with `replace` for Replace) and inserts the `sites` row, in one transaction with the removal of the old row for Replace (`ssl_requested` from `issueSsl`, `ssl_issued_at` and `last_ssl_error` NULL).
 
 - No UFW rule is opened for a port-mode site's upstream: nginx reaches it on 127.0.0.1, which UFW does not filter. Opening the port (as this used to) only made the app reachable on `<ip>:<port>`, past nginx and HTTPS.
 - With SSL requested and a task id, `pollSslTaskAndReconcile` runs fire-and-forget: it polls the agent's task until it settles so the `/domains` row flips out of "issuing..." to either a real certificate badge or a Retry button with the actual failure reason.
@@ -865,7 +870,7 @@ Creates the vhost on the agent and inserts the `sites` row (`ssl_requested` from
 
 ### `ensureMailDomain`
 
-Like `ensureDnsZone`: never throws, returns a sentence ("Mail for <domain> was not set up: ...") when mail setup failed. Audit message includes the agent's note and the mail SSL task id.
+Like `ensureDnsZone`: never throws, returns a sentence ("Mail for <domain> was not set up: ...") when mail setup failed, or the agent's note when it left existing records alone ("Mail for <domain>: ..."). Audit message includes the agent's note and the mail SSL task id.
 
 ### `createSiteAction`
 
@@ -887,18 +892,15 @@ What `GET /sites/<d>/status` reports about the www name besides the certificate.
 
 ### `wwwClashBeforeReplace`
 
-The reason the agent would refuse to create `domain` again after Replace has deleted it, or null. Asked with a status read, which changes nothing. If the status read fails, the replace does not start, because without the answer it could end with the site deleted and not created again ("could not check <d> on the server before replacing it, so nothing was changed: ..."). With Force www on and `www_served_by` set: `www.<d>` is served by its own vhost, so nginx would ignore Force www on `<d>`; remove the `www.<d>` site first or replace with Force www off. With `force_www_parent` set: the parent already serves this name through Force www; turn Force www off on the parent first.
+The reason a replace of `domain` cannot work, or null. Asked with a status read, which changes nothing. If the status read fails, the replace does not start ("could not check <d> on the server before replacing it, so nothing was changed: ..."). With Force www on and `www_served_by` set: `www.<d>` is served by its own vhost, so nginx would ignore Force www on `<d>`; remove the `www.<d>` site first or replace with Force www off. With `force_www_parent` set: the parent already serves this name through Force www; turn Force www off on the parent first.
 
 ### `replaceSiteAction`
 
 Replace an existing vhost (the `agent_only` conflict). Not for `dns_only`.
 
 1. App collision check.
-2. `wwwClashBeforeReplace`: the agent's create refuses a www clash, but only after the delete below has run, so the operator would be left with no site at all. The same conditions are asked first, and nothing is deleted while one holds.
-3. Remember the name's address records (`subdomainAddressRecords`): the agent's site delete also removes the name's A/AAAA records from a panel-managed parent zone, and its create only writes them again while ordering a certificate.
-4. Delete the site on the agent ("could not clear agent state: ..." on failure), then any stale panel row so the INSERT in `doCreate` does not collide.
-5. `doCreate` with audit `sites.replace`.
-6. When no SSL order is running (no task id), restore the remembered records (`restoreSubdomainRecords`), so a replace with SSL off, or with a certificate that is kept, does not leave the site without DNS. With an SSL order running, its DNS check writes the records itself. A restore failure becomes a warning.
+2. `wwwClashBeforeReplace`, so a www clash is explained before anything starts.
+3. `doCreate` with audit `sites.replace` and `replace: true`: one step on the agent, which writes the new vhost over the old one and puts the old one back when nginx refuses it. Redirects, custom directives and DNS records stay.
 
 ### `adoptSiteAction`
 
@@ -914,7 +916,7 @@ The actions below that a button runs directly (Delete, Remove, Renew, Retry, Ins
 
 ### `removeAgentOnlySiteAction`
 
-Deletes a vhost that exists only on the agent (no panel row).
+Deletes a vhost that exists only on the agent (no panel row). A warning from the agent goes to `/domains?warning=...`, as in `deleteSiteAction`.
 
 ### `deleteSiteAction`
 
@@ -973,7 +975,7 @@ Checks the user with `isKnownSystemUser` ("no such Linux user: ..."), then adds 
 
 ### `removeSshKeyAction`
 
-Returns the agent's refusal: thrown, its message is replaced by Next in a production build and the delete dialog used to show a generic text. `purgeKeypair` (a keypair name) also deletes the keypair files: audit message "purged keypair files ~/.ssh/<name> (+ .pub, config Host block)".
+A removal after which nobody could log in over SSH comes back with `needsForce` (`isLockoutWarning`); the second try passes `force`. Returns the agent's refusal: thrown, its message is replaced by Next in a production build and the delete dialog used to show a generic text. `purgeKeypair` (a keypair name) also deletes the keypair files: audit message "purged keypair files ~/.ssh/<name> (+ .pub, config Host block)".
 
 ### `fetchSshPublicKeyAction`
 
@@ -985,11 +987,11 @@ Private-key reads are audit-logged (`ssh.keys.view_private`, success and failure
 
 ### `updateSshPublicKeyAction`, `updateSshPrivateKeyAction`
 
-Rewrite a key; the public-key update returns the new fingerprint (audit `new_fp=...`).
+Rewrite a key; the public-key update returns the new fingerprint (audit `new_fp=...`) and can answer `needsForce` like a removal.
 
 ### `fetchSshFile`, `saveSshFile` and their four wrappers
 
-Read or overwrite a user's `authorized_keys` or `~/.ssh/config` whole. A save is audited `ssh.files.<which>.write` with the byte count only, and revalidates `/ssh-keys` because the key table on that page is read from these files. Wrappers: `fetchAuthorizedKeysFileAction`, `saveAuthorizedKeysFileAction`, `fetchSshConfigFileAction`, `saveSshConfigFileAction`.
+Read or overwrite a user's `authorized_keys` or `~/.ssh/config` whole. The read returns `seen`, which the save hands back: the agent refuses when the file changed meanwhile, and `force` does not override that. A save of `authorized_keys` can answer `needsForce` like a key removal. A save is audited `ssh.files.<which>.write` with the byte count only, and revalidates `/ssh-keys` because the key table on that page is read from these files. Wrappers: `fetchAuthorizedKeysFileAction`, `saveAuthorizedKeysFileAction`, `fetchSshConfigFileAction`, `saveSshConfigFileAction`.
 
 ### `KEYPAIR_NAME_RE`, `generateSshKeypairAction`
 
@@ -1143,7 +1145,7 @@ Resets the OS-level `root` password through the agent; audit-logged (`users.root
 
 #### `listSystemUsers`
 
-Read helper for the `/users` page: every Linux user the agent's filter considers a candidate (root plus UID >= 33, minus a service blocklist). The page splits them into "human" (root plus UID >= 1000) and service users for display. An empty list on a socket or agent error, so the page still renders.
+Read helper for the `/users` page: every Linux user the agent's filter considers a candidate (root plus UID >= 33, minus a service blocklist). The page splits them into "human" (root plus UID >= 1000) and service users for display. Null on a socket or agent error, so the page still renders and says the list could not be read.
 
 #### `createSystemUserAction`
 
@@ -1155,4 +1157,4 @@ Resets an existing Linux user's password. Admin-only. Refuses `root` ("use the R
 
 #### `deleteSystemUserAction`
 
-Deletes a Linux account through the agent's `userdel` wrapper. Admin-only. `removeHome = true` passes `-r`, which wipes `/home/<name>` and the mail spool; the default false leaves the home directory in place in case the operator changes their mind. The agent itself refuses to touch `root` and reserved system accounts; the panel mirrors the `root` refusal (and the name check) for a faster, clearer error. Audit message `remove_home=<bool>`.
+Deletes a Linux account through the agent's `userdel` wrapper. Admin-only. `removeHome = true` passes `-r`, which wipes `/home/<name>` and the mail spool; the default false leaves the home directory in place in case the operator changes their mind. The agent itself refuses to touch `root` and reserved system accounts; the panel mirrors the `root` refusal (and the name check) for a faster, clearer error. When it is the last account that can log in over SSH the agent answers 409, returned as `needsForce`; the second try passes `force`. Audit message `remove_home=<bool>`.

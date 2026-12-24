@@ -108,14 +108,6 @@ async fn authorized_keys_of(user: &str) -> Vec<(String, String)> {
     out
 }
 
-fn key_parts(line: &str) -> (String, String) {
-    let opts_free = line.find("ssh-").or_else(|| line.find("ecdsa-")).or_else(|| line.find("sk-")).map(|i| &line[i..]).unwrap_or(line);
-    let mut parts = opts_free.splitn(3, ' ');
-    let kt = parts.next().unwrap_or("").to_string();
-    let _ = parts.next();
-    (kt, parts.next().unwrap_or("").trim().to_string())
-}
-
 async fn root_keypairs() -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(ROOT_SSH).await {
@@ -242,7 +234,7 @@ pub async fn inventory(State(state): State<AppState>) -> AgentResult<Json<Invent
             keys: keys
                 .into_iter()
                 .map(|(fingerprint, line)| {
-                    let (key_type, comment) = key_parts(&line);
+                    let (key_type, comment) = crate::handlers::ssh::key_type_and_comment(&line);
                     InvKey { fingerprint, key_type, comment }
                 })
                 .collect(),
@@ -407,6 +399,7 @@ pub async fn build_manifest(state: &AppState, sel: &Selection) -> AgentResult<Ma
     let mut folders = BTreeSet::new();
 
     let mut apps_seen = BTreeSet::new();
+    let left_stopped = read_left_stopped(&left_stopped_file());
     for name in &sel.apps {
         crate::validate::validate_name(name)?;
         if !apps_seen.insert(name.clone()) {
@@ -470,6 +463,12 @@ pub async fn build_manifest(state: &AppState, sel: &Selection) -> AgentResult<Ma
                 }
             }
         }
+        let unit = format!("vps-app-{name}.service");
+        let stopped = !left_stopped.contains(name)
+            && stopped_on_purpose(
+                &crate::handlers::apps::unit_prop(&unit, "ActiveState").await,
+                &crate::handlers::apps::unit_prop(&unit, "UnitFileState").await,
+            );
         let mut item = AppItem {
             name: name.clone(),
             source_dir,
@@ -491,6 +490,7 @@ pub async fn build_manifest(state: &AppState, sel: &Selection) -> AgentResult<Ma
             keypair,
             stop_during_copy: sel.stop_apps.contains(name) || sel.keep_stopped.contains(name),
             keep_stopped: sel.keep_stopped.contains(name),
+            stopped,
             ..Default::default()
         };
         item.bytes = du(&app_paths(&item)).await;
@@ -652,7 +652,7 @@ pub async fn build_manifest(state: &AppState, sel: &Selection) -> AgentResult<Ma
         let Some((fingerprint, line)) = keys.into_iter().find(|(fp, _)| *fp == pick.fingerprint) else {
             return Err(AgentError::Invalid(format!("{} has no login key {}", pick.user, pick.fingerprint)));
         };
-        let (key_type, comment) = key_parts(&line);
+        let (key_type, comment) = crate::handlers::ssh::key_type_and_comment(&line);
         m.ssh_keys.push(SshKeyItem { user: pick.user.clone(), fingerprint, line, key_type, comment });
     }
 
@@ -664,6 +664,12 @@ pub async fn build_manifest(state: &AppState, sel: &Selection) -> AgentResult<Ma
         + m.mariadb.iter().map(|d| d.bytes).sum::<u64>()
         + m.mail.iter().map(|d| d.bytes).sum::<u64>();
     for a in &m.apps {
+        if a.stopped {
+            m.warnings.push(format!(
+                "app {}: it is stopped here, so it is installed on the other server but not started there",
+                a.name
+            ));
+        }
         if a.runtime == "docker" && !a.docker_volumes.is_empty() && !a.stop_during_copy {
             m.warnings.push(format!(
                 "app {}: its Docker volumes are copied while it runs; stop it during the copy if it keeps a database in them",
@@ -702,7 +708,7 @@ pub async fn export(State(state): State<AppState>, Json(req): Json<ExportReq>) -
     manifest.id = req.id.clone();
     check_manifest(&manifest).map_err(AgentError::Invalid)?;
     crate::snapshot::export::ensure_private_dir(Path::new(OUT_DIR)).await?;
-    let task = state.tasks.create_alone(&format!("transfers.export:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
+    let task = state.tasks.create_alone(&format!("transfers.export:{}", req.id), &["backups.", "snapshots.", "transfers.", crate::handlers::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -734,6 +740,119 @@ pub(super) struct Staged {
     pub path: PathBuf,
 }
 
+pub(crate) fn stopped_on_purpose(active: &str, enabled: &str) -> bool {
+    enabled == "disabled" && matches!(active, "inactive" | "failed")
+}
+
+fn left_stopped_file() -> PathBuf {
+    Path::new(OUT_DIR).join("apps-left-stopped.json")
+}
+
+fn read_left_stopped(file: &Path) -> BTreeSet<String> {
+    std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+async fn note_left_stopped(file: &Path, app: &str, left: bool) -> AgentResult<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
+    let mut apps = read_left_stopped(file);
+    let changed = if left { apps.insert(app.to_string()) } else { apps.remove(app) };
+    if changed {
+        crate::fs_atomic::write(file, &serde_json::to_vec(&apps).unwrap_or_default(), 0o600).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn switched_by_a_person(app: &str) {
+    if let Err(e) = note_left_stopped(&left_stopped_file(), app, false).await {
+        tracing::warn!("app {app}: the note that a transfer left it stopped was not cleared: {e}");
+    }
+}
+
+fn stopped_marker(id: &str) -> PathBuf {
+    Path::new(OUT_DIR).join(format!("{STOPPED_MARKER}{id}.json"))
+}
+
+const STOPPED_MARKER: &str = ".stopped-";
+
+async fn stop_for_copy(m: &Manifest, task: &TaskHandle) -> AgentResult<Vec<String>> {
+    let mut running = Vec::new();
+    for a in m.apps.iter().filter(|a| a.stop_during_copy) {
+        let state = crate::handlers::apps::unit_prop(&format!("vps-app-{}.service", a.name), "ActiveState").await;
+        if state == "inactive" || state == "failed" {
+            task.log(format!("app {} is stopped already", a.name));
+        } else {
+            running.push(a.name.clone());
+        }
+    }
+    if running.is_empty() {
+        return Ok(running);
+    }
+    crate::fs_atomic::write(&stopped_marker(&m.id), &serde_json::to_vec(&running).unwrap_or_default(), 0o600).await?;
+    for app in &running {
+        task.log(format!("stopping app {app} for the copy"));
+        if let Err(e) = unit_cmd("stop", app).await {
+            task.log(format!("  could not stop it ({e}); it is copied while it runs"));
+        }
+    }
+    Ok(running)
+}
+
+async fn run_again(m: &Manifest, running: &[String], packed: bool, task: &TaskHandle) {
+    for a in m.apps.iter().filter(|a| a.stop_during_copy) {
+        if a.keep_stopped && packed {
+            match exec::run("systemctl", ["disable", "--now", &format!("vps-app-{}.service", a.name)]).await {
+                Ok(_) => {
+                    task.log(format!("app {} stays stopped here, as asked", a.name));
+                    if running.contains(&a.name) {
+                        if let Err(e) = note_left_stopped(&left_stopped_file(), &a.name, true).await {
+                            task.log(format!("app {}: it could not be noted that this transfer stopped it: {e}", a.name));
+                        }
+                    }
+                }
+                Err(e) => task.log(format!("app {}: could not be kept stopped: {e}", a.name)),
+            }
+            continue;
+        }
+        if !running.contains(&a.name) {
+            continue;
+        }
+        if let Err(e) = unit_cmd("start", &a.name).await {
+            task.log(format!("app {}: could not start it again: {e}", a.name));
+        } else {
+            task.log(format!("app {} runs again here", a.name));
+        }
+    }
+    let _ = tokio::fs::remove_file(stopped_marker(&m.id)).await;
+}
+
+pub async fn startup_cleanup() {
+    let Ok(mut rd) = tokio::fs::read_dir(OUT_DIR).await else { return };
+    let mut markers = Vec::new();
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let path = e.path();
+        if name.starts_with(STOPPED_MARKER) {
+            markers.push(path);
+        } else if name.starts_with(".staging-") {
+            let _ = tokio::fs::remove_dir_all(&path).await;
+        } else if name.ends_with(".part") {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+    for path in markers {
+        let Ok(b) = tokio::fs::read(&path).await else { continue };
+        let apps: Vec<String> = serde_json::from_slice(&b).unwrap_or_default();
+        for app in &apps {
+            match unit_cmd("start", app).await {
+                Ok(()) => tracing::warn!("app {app} runs again after an interrupted transfer"),
+                Err(e) => tracing::warn!("app {app} could not be started after an interrupted transfer: {e}"),
+            }
+        }
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+}
+
 async fn unit_cmd(action: &str, app: &str) -> AgentResult<()> {
     exec::run("systemctl", [action, &format!("vps-app-{app}.service")]).await.map(|_| ())
 }
@@ -761,25 +880,9 @@ async fn run_export(state: &AppState, m: &Manifest, passphrase: &str, staging: &
             crate::snapshot::export::human(free)
         )));
     }
-    let stopped: Vec<String> = m.apps.iter().filter(|a| a.stop_during_copy).map(|a| a.name.clone()).collect();
-    for app in &stopped {
-        task.log(format!("stopping app {app} for the copy"));
-        if let Err(e) = unit_cmd("stop", app).await {
-            task.log(format!("  could not stop it ({e}); it is copied while it runs"));
-        }
-    }
+    let running = stop_for_copy(m, task).await?;
     let result = pack(state, m, passphrase, staging, task).await;
-    for a in m.apps.iter().filter(|a| a.stop_during_copy) {
-        if a.keep_stopped && result.is_ok() {
-            task.log(format!("app {} stays stopped here, as asked", a.name));
-            continue;
-        }
-        if let Err(e) = unit_cmd("start", &a.name).await {
-            task.log(format!("app {}: could not start it again: {e}", a.name));
-        } else {
-            task.log(format!("app {} runs again here", a.name));
-        }
-    }
+    run_again(m, &running, result.is_ok(), task).await;
     result
 }
 
@@ -1149,6 +1252,28 @@ mod tests {
         assert!(!out.contains("other"));
         assert!(!out.contains("GRANT"));
         assert!(out.starts_with("SET "));
+    }
+
+    #[test]
+    fn only_an_app_switched_off_on_the_panel_counts_as_stopped() {
+        assert!(stopped_on_purpose("inactive", "disabled"));
+        assert!(stopped_on_purpose("failed", "disabled"));
+        for (active, enabled) in [("active", "enabled"), ("failed", "enabled"), ("inactive", "enabled"), ("active", "disabled"), ("", "")] {
+            assert!(!stopped_on_purpose(active, enabled), "{active} {enabled}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_a_transfer_left_stopped_is_remembered_until_a_person_switches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("apps-left-stopped.json");
+        for app in ["shop", "blog", "shop"] {
+            note_left_stopped(&file, app, true).await.unwrap();
+        }
+        assert_eq!(read_left_stopped(&file), ["blog".to_string(), "shop".to_string()].into());
+        note_left_stopped(&file, "shop", false).await.unwrap();
+        note_left_stopped(&file, "other", false).await.unwrap();
+        assert_eq!(read_left_stopped(&file), ["blog".to_string()].into());
     }
 
     #[test]

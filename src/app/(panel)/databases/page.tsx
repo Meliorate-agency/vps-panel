@@ -3,6 +3,7 @@ import Table from "@/components/Table/Table";
 import QuickInstallStrip from "@/components/QuickInstallStrip/QuickInstallStrip";
 import ServiceIcon from "@/components/ServiceIcon/ServiceIcon";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import { getServerAddress } from "@/lib/serverAddress";
 import { uploadLimitMb } from "@/lib/uploadLimit";
 import styles from "@/components/page.module.css";
@@ -64,12 +65,15 @@ const DB_GUI_SLUGS = [
 
 export default async function DatabasesPage() {
   await requireSession();
-  const [users, dbs, recipes, addr] = await Promise.all([
-    agent.databases.listUsers().catch(() => []),
-    agent.databases.listDatabases().catch(() => []),
-    agent.quickInstall.list().catch(() => []),
+  const [userList, dbList, recipeList, addr] = await Promise.all([
+    agent.databases.listUsers().catch(() => null),
+    agent.databases.listDatabases().catch(() => null),
+    agent.quickInstall.list().catch(() => null),
     getServerAddress(),
   ]);
+  const users = userList ?? [];
+  const dbs = dbList ?? [];
+  const recipes = recipeList ?? [];
   const serverAddress = addr.domain ?? addr.ip ?? null;
   const mariadb = recipes.find((r) => r.slug === "mariadb");
   const postgres = recipes.find((r) => r.slug === "postgresql");
@@ -80,15 +84,17 @@ export default async function DatabasesPage() {
       (r.slug !== "pgvector" || (postgres?.installed ?? false)),
   );
 
-  const [pgRoles, pgDbs, pgvector] = postgres?.installed
+  const [pgRoleList, pgDbList, pgvector] = postgres?.installed
     ? await Promise.all([
-        agent.postgres.listUsers().catch(() => []),
-        agent.postgres.listDatabases().catch(() => []),
+        agent.postgres.listUsers().catch(() => null),
+        agent.postgres.listDatabases().catch(() => null),
         agent.postgres
           .pgvectorStatus()
           .catch(() => ({ available: false, enabled: [] as string[] })),
       ])
     : [[], [], { available: false, enabled: [] as string[] }];
+  const pgRoles = pgRoleList ?? [];
+  const pgDbs = pgDbList ?? [];
 
   return (
     <div>
@@ -104,6 +110,12 @@ export default async function DatabasesPage() {
           </div>
         </div>
       </div>
+
+      {!recipeList && (
+        <div style={{ marginTop: 12, marginBottom: 24 }}>
+          <ReadFailed what="The database engines" />
+        </div>
+      )}
 
       {dbRecipes.length > 0 && (
         <div style={{ marginTop: 12, marginBottom: 24 }}>
@@ -127,14 +139,14 @@ export default async function DatabasesPage() {
       <EngineHeader
         slug="mariadb"
         name="MariaDB"
-        installed={mariadb?.installed ?? false}
+        installed={recipeList ? (mariadb?.installed ?? false) : null}
         description="User and database management on the local MariaDB instance. All actions run as root@localhost via the mysql socket."
       />
 
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 360px), 1fr))",
           gap: 16,
           alignItems: "stretch",
           marginBottom: 18,
@@ -156,83 +168,91 @@ export default async function DatabasesPage() {
         </div>
       </div>
 
-      <Table
-        columns={[
-          { key: "name", label: "MariaDB database" },
-          { key: "users", label: "Granted users" },
-          { key: "actions", label: "", width: "100px" },
-        ]}
-        rowKey={(_row, i) => dbs[i].name}
-        rows={dbs.map((d) => ({
-          name: <span className={styles.code}>{d.name}</span>,
-          users: (
-            <GrantedUsers
-              database={d.name}
-              users={d.users}
-              revokeAction={revokeDbGrantAction}
-            />
-          ),
-          actions: (
-            <ConfirmDeleteButton
-              action={deleteDatabaseAction.bind(null, d.name)}
-              buttonLabel="Drop"
-              confirmLabel="Drop database"
-              title={`Drop MariaDB database ${d.name}?`}
-              body={
-                <p>
-                  This permanently deletes the database{" "}
-                  <span className={styles.code}>{d.name}</span> and{" "}
-                  <strong>all tables and data inside it</strong>. The grants
-                  users have on it are removed too, so a database created later
-                  under the same name starts with none. This cannot be undone.
-                </p>
-              }
-            />
-          ),
-        }))}
-        empty="No MariaDB databases yet."
-      />
+      {dbList ? (
+        <Table
+          columns={[
+            { key: "name", label: "MariaDB database" },
+            { key: "users", label: "Granted users" },
+            { key: "actions", label: "", width: "100px" },
+          ]}
+          rowKey={(_row, i) => dbs[i].name}
+          rows={dbs.map((d) => ({
+            name: <span className={styles.code}>{d.name}</span>,
+            users: (
+              <GrantedUsers
+                database={d.name}
+                users={d.users}
+                revokeAction={revokeDbGrantAction}
+              />
+            ),
+            actions: (
+              <ConfirmDeleteButton
+                action={deleteDatabaseAction.bind(null, d.name)}
+                buttonLabel="Drop"
+                confirmLabel="Drop database"
+                title={`Drop MariaDB database ${d.name}?`}
+                body={
+                  <p>
+                    This permanently deletes the database{" "}
+                    <span className={styles.code}>{d.name}</span> and{" "}
+                    <strong>all tables and data inside it</strong>. The grants
+                    users have on it are removed too, so a database created later
+                    under the same name starts with none. This cannot be undone.
+                  </p>
+                }
+              />
+            ),
+          }))}
+          empty="No MariaDB databases yet."
+        />
+      ) : (
+        <ReadFailed what="The MariaDB databases" />
+      )}
 
       <div className={styles.section} style={{ marginTop: 18 }}>
         <h2 className={styles.sectionTitle}>Create MariaDB user</h2>
         <CreateUserForm action={createDbUserAction} />
       </div>
 
-      <Table
-        columns={[
-          { key: "user", label: "MariaDB user" },
-          { key: "host", label: "Host" },
-          { key: "actions", label: "", width: "200px" },
-        ]}
-        rowKey={(_row, i) => `${users[i].user}@${users[i].host}`}
-        rows={users.map((u) => ({
-          user: <span className={styles.code}>{u.user}</span>,
-          host: u.host,
-          actions: (
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-              <ChangePasswordButton
-                identity={`${u.user}@${u.host}`}
-                action={setDbUserPasswordAction.bind(null, u.user, u.host)}
-              />
-              <ConfirmDeleteButton
-                action={deleteDbUserAction.bind(null, u.user, u.host)}
-                buttonLabel="Drop"
-                confirmLabel="Drop user"
-                title={`Drop MariaDB user ${u.user}@${u.host}?`}
-                body={
-                  <p>
-                    This permanently removes the user{" "}
-                    <span className={styles.code}>{u.user}</span> and all its
-                    grants. Apps connecting as this user will stop
-                    authenticating. This cannot be undone.
-                  </p>
-                }
-              />
-            </div>
-          ),
-        }))}
-        empty="No MariaDB users yet."
-      />
+      {userList ? (
+        <Table
+          columns={[
+            { key: "user", label: "MariaDB user" },
+            { key: "host", label: "Host" },
+            { key: "actions", label: "", width: "200px" },
+          ]}
+          rowKey={(_row, i) => `${users[i].user}@${users[i].host}`}
+          rows={users.map((u) => ({
+            user: <span className={styles.code}>{u.user}</span>,
+            host: u.host,
+            actions: (
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <ChangePasswordButton
+                  identity={`${u.user}@${u.host}`}
+                  action={setDbUserPasswordAction.bind(null, u.user, u.host)}
+                />
+                <ConfirmDeleteButton
+                  action={deleteDbUserAction.bind(null, u.user, u.host)}
+                  buttonLabel="Drop"
+                  confirmLabel="Drop user"
+                  title={`Drop MariaDB user ${u.user}@${u.host}?`}
+                  body={
+                    <p>
+                      This permanently removes the user{" "}
+                      <span className={styles.code}>{u.user}</span> and all its
+                      grants. Apps connecting as this user will stop
+                      authenticating. This cannot be undone.
+                    </p>
+                  }
+                />
+              </div>
+            ),
+          }))}
+          empty="No MariaDB users yet."
+        />
+      ) : (
+        <ReadFailed what="The MariaDB users" />
+      )}
 
       <div className={styles.section} style={{ marginTop: 18 }}>
         <h2 className={styles.sectionTitle}>Grant MariaDB privileges</h2>
@@ -242,7 +262,7 @@ export default async function DatabasesPage() {
       <EngineHeader
         slug="postgresql"
         name="PostgreSQL"
-        installed={postgres?.installed ?? false}
+        installed={recipeList ? (postgres?.installed ?? false) : null}
         description="Role and database management on the local PostgreSQL instance. The agent runs psql as the postgres unix user via peer auth — no password needed."
       />
 
@@ -253,100 +273,108 @@ export default async function DatabasesPage() {
             <CreatePgDbForm action={createPgDatabaseAction} roles={pgRoles} />
           </div>
 
-          <Table
-            scrollX
-            columns={[
-              { key: "name", label: "Postgres database" },
-              { key: "owner", label: "Owner" },
-              { key: "pgvector", label: "pgvector", width: "150px" },
-              { key: "actions", label: "", width: "160px" },
-            ]}
-            rowKey={(_row, i) => pgDbs[i].name}
-            rows={pgDbs.map((d) => ({
-              name: <span className={styles.code}>{d.name}</span>,
-              owner: <span className={styles.code}>{d.owner}</span>,
-              pgvector: (
-                <PgVectorButton
-                  database={d.name}
-                  enabled={pgvector.enabled.includes(d.name)}
-                  available={pgvector.available}
-                  enableAction={enablePgvectorAction}
-                  disableAction={disablePgvectorAction}
-                />
-              ),
-              actions: (
-                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                  <PgDbEditButton
-                    db={d}
-                    roles={pgRoles.map((r) => r.user)}
-                    action={updatePgDatabaseAction}
+          {pgDbList ? (
+            <Table
+              scrollX
+              columns={[
+                { key: "name", label: "Postgres database" },
+                { key: "owner", label: "Owner" },
+                { key: "pgvector", label: "pgvector", width: "150px" },
+                { key: "actions", label: "", width: "160px" },
+              ]}
+              rowKey={(_row, i) => pgDbs[i].name}
+              rows={pgDbs.map((d) => ({
+                name: <span className={styles.code}>{d.name}</span>,
+                owner: <span className={styles.code}>{d.owner}</span>,
+                pgvector: (
+                  <PgVectorButton
+                    database={d.name}
+                    enabled={pgvector.enabled.includes(d.name)}
+                    available={pgvector.available}
+                    enableAction={enablePgvectorAction}
+                    disableAction={disablePgvectorAction}
                   />
-                  <ConfirmDeleteButton
-                    action={deletePgDatabaseAction.bind(null, d.name)}
-                    buttonLabel="Drop"
-                    confirmLabel="Drop database"
-                    title={`Drop Postgres database ${d.name}?`}
-                    body={
-                      <p>
-                        This permanently deletes the database{" "}
-                        <span className={styles.code}>{d.name}</span> and{" "}
-                        <strong>all tables and data inside it</strong>. Active
-                        connections are terminated. This cannot be undone.
-                      </p>
-                    }
-                  />
-                </div>
-              ),
-            }))}
-            empty="No Postgres databases yet."
-          />
+                ),
+                actions: (
+                  <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                    <PgDbEditButton
+                      db={d}
+                      roles={pgRoles.map((r) => r.user)}
+                      action={updatePgDatabaseAction}
+                    />
+                    <ConfirmDeleteButton
+                      action={deletePgDatabaseAction.bind(null, d.name)}
+                      buttonLabel="Drop"
+                      confirmLabel="Drop database"
+                      title={`Drop Postgres database ${d.name}?`}
+                      body={
+                        <p>
+                          This permanently deletes the database{" "}
+                          <span className={styles.code}>{d.name}</span> and{" "}
+                          <strong>all tables and data inside it</strong>. Active
+                          connections are terminated. This cannot be undone.
+                        </p>
+                      }
+                    />
+                  </div>
+                ),
+              }))}
+              empty="No Postgres databases yet."
+            />
+          ) : (
+            <ReadFailed what="The Postgres databases" />
+          )}
 
           <div className={styles.section} style={{ marginTop: 18 }}>
             <h2 className={styles.sectionTitle}>Create Postgres role</h2>
             <CreatePgUserForm action={createPgRoleAction} />
           </div>
 
-          <Table
-            scrollX
-            columns={[
-              { key: "user", label: "Postgres role" },
-              { key: "flags", label: "Flags" },
-              { key: "actions", label: "", width: "200px" },
-            ]}
-            rowKey={(_row, i) => pgRoles[i].user}
-            rows={pgRoles.map((r) => ({
-              user: <span className={styles.code}>{r.user}</span>,
-              flags: r.superuser ? (
-                <StatusBadge text="superuser" tone="warn" />
-              ) : (
-                <span className={styles.muted}>—</span>
-              ),
-              actions: (
-                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                  <ChangePasswordButton
-                    identity={r.user}
-                    action={setPgRolePasswordAction.bind(null, r.user)}
-                  />
-                  <ConfirmDeleteButton
-                    action={deletePgRoleAction.bind(null, r.user)}
-                    buttonLabel="Drop"
-                    confirmLabel="Drop role"
-                    title={`Drop Postgres role ${r.user}?`}
-                    body={
-                      <p>
-                        This removes the role{" "}
-                        <span className={styles.code}>{r.user}</span>. Objects it
-                        owns are reassigned to{" "}
-                        <span className={styles.code}>postgres</span> first so the
-                        drop can proceed. This cannot be undone.
-                      </p>
-                    }
-                  />
-                </div>
-              ),
-            }))}
-            empty="No Postgres roles yet."
-          />
+          {pgRoleList ? (
+            <Table
+              scrollX
+              columns={[
+                { key: "user", label: "Postgres role" },
+                { key: "flags", label: "Flags" },
+                { key: "actions", label: "", width: "200px" },
+              ]}
+              rowKey={(_row, i) => pgRoles[i].user}
+              rows={pgRoles.map((r) => ({
+                user: <span className={styles.code}>{r.user}</span>,
+                flags: r.superuser ? (
+                  <StatusBadge text="superuser" tone="warn" />
+                ) : (
+                  <span className={styles.muted}>-</span>
+                ),
+                actions: (
+                  <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                    <ChangePasswordButton
+                      identity={r.user}
+                      action={setPgRolePasswordAction.bind(null, r.user)}
+                    />
+                    <ConfirmDeleteButton
+                      action={deletePgRoleAction.bind(null, r.user)}
+                      buttonLabel="Drop"
+                      confirmLabel="Drop role"
+                      title={`Drop Postgres role ${r.user}?`}
+                      body={
+                        <p>
+                          This removes the role{" "}
+                          <span className={styles.code}>{r.user}</span>. Objects it
+                          owns are reassigned to{" "}
+                          <span className={styles.code}>postgres</span> first so the
+                          drop can proceed. This cannot be undone.
+                        </p>
+                      }
+                    />
+                  </div>
+                ),
+              }))}
+              empty="No Postgres roles yet."
+            />
+          ) : (
+            <ReadFailed what="The Postgres roles" />
+          )}
 
           <div className={styles.section} style={{ marginTop: 18 }}>
             <h2 className={styles.sectionTitle}>Grant Postgres privileges</h2>
@@ -357,14 +385,14 @@ export default async function DatabasesPage() {
             />
           </div>
         </>
-      ) : (
+      ) : recipeList ? (
         <div className={styles.section}>
           <div className={styles.muted}>
             PostgreSQL is not installed on this server. Install it from the
             strip above to enable role and database management here.
           </div>
         </div>
-      )}
+      ) : null}
 
       {pgadmin?.installed && (
         <div className={styles.section}>
@@ -412,7 +440,7 @@ function EngineHeader({
 }: {
   slug: string;
   name: string;
-  installed: boolean;
+  installed: boolean | null;
   description: string;
 }) {
   return (
@@ -444,10 +472,12 @@ function EngineHeader({
         >
           {name}
         </h2>
-        <StatusBadge
-          text={installed ? "installed" : "not installed"}
-          tone={installed ? "ok" : "muted"}
-        />
+        {installed !== null && (
+          <StatusBadge
+            text={installed ? "installed" : "not installed"}
+            tone={installed ? "ok" : "muted"}
+          />
+        )}
       </div>
       <div className={styles.muted} style={{ fontSize: 12, marginLeft: 36 }}>
         {description}

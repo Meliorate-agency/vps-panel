@@ -248,10 +248,18 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
 
 - `write` creates a temp file with `O_EXCL` beside the target, fsyncs it and renames it over the target,
   so a reader never sees half a file and a planted temp name is not followed.
-- `reject_untrusted_symlinks` refuses a path that passes through a symlink owned by anyone but root.
-  Call it before root writes into a folder a less trusted user owns.
-- `chmod` never follows a symlink; ownership is changed with `lchown`; `ensure_dir` applies the mode to
+- `Dir` is an opened folder. Files in folders a less trusted user owns are read, written, moved and
+  removed relative to it, so swapping the path meanwhile changes nothing. A symlink on the way is followed
+  only when root owns it.
+- `chmod` never follows a symlink; ownership changes never follow one either; `ensure_dir` applies the mode to
   every directory it creates instead of relying on the umask.
+
+### Install and update scripts (`scripts/`)
+
+- `common.sh` is shared by `install.sh` and `update.sh`: build, set the running panel aside, restart and
+  watch, roll back, record the installed or failed commit, wait for running tasks. Both take the same lock.
+- `vps-panel.socket` holds `127.0.0.1:10000`. `vps-panel.service` preloads `panel-socket.cjs`, which makes
+  Next.js listen on the socket systemd hands over; without one it opens the port itself.
 
 ### Paths and names
 
@@ -295,7 +303,14 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   `handlers/app_git.rs`). The working checkout is updated as its owner through `runuser ... env -i`,
   with that mirror added to the owner's `safe.directory`, so root never runs git hooks or config from a
   folder an app user can write.
-- npm steps run as `apps` through `sudo -u apps -H` with `umask 022`, each bounded by `NPM_STEP_LIMIT`.
+- npm steps run as `apps` (`exec::run_streaming_as_user`, no shell) with `umask 022`, each bounded by
+  `NPM_STEP_LIMIT`.
+- `/srv/apps` belongs to `root:apps` and the home of `apps` is `/var/lib/vps-panel-apps`
+  (`handlers/apps/folder.rs`, checked at every agent start, before each deploy or update and before a
+  command in an app's folder).
+- A deploy that fails puts back the unit, the env file, the build and the commit that ran before
+  (`handlers/apps/previous.rs`). An app that was stopped is left stopped by Update all and started by its
+  own Update (`handlers/apps/after_update.rs`).
 - Before an update or a build, `ArtifactSnapshot` saves the current build output as a real copy and
   `node_modules` as hard links, and remembers the commit. When the pull, install, build, the command
   before restart, the restart or the start check fails, all of it is put back: the build, the packages
@@ -331,7 +346,8 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
 ### Firewall and SSH
 
 - `handlers/firewall.rs`: before ufw is enabled the real sshd ports are allowed, so enabling it cannot
-  lock the owner out. Closing an SSH, 80 or 443 port needs `force` (otherwise 409). The policy file only
+  lock the owner out; when only a rule for some addresses or one network card lets SSH in, the owner is
+  asked first (409). Closing an SSH, 80 or 443 port needs `force` (otherwise 409). The policy file only
   writes the jails in `KNOWN_JAILS` (`sshd`, `postfix-sasl`, `dovecot`) and drops `RETIRED_JAILS`. An
   unban goes only to a jail fail2ban is running (`require_running_jail`), because names such as
   `logtarget`, `dbfile` and `loglevel` are fail2ban commands, not jails. The fail2ban policy is written to
@@ -342,11 +358,12 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   first, so its values win (sshd keeps the first value it reads). A change that would lock out every
   login, in the config or in the authorised keys, is refused without `force`. A port change opens the
   new port in the firewall before it closes the old one. `sshd -t` must pass before a config is
-  applied. Writes under `~/.ssh` go through `reject_untrusted_symlinks`, and a key pair name must match
+  applied. Files under `~/.ssh` are read with `read_user_file` and written through `Dir`, one change at a
+  time (`lock_key_files`), and a key pair name must match
   `KEYPAIR_NAME_RE` and not be one of sshd's own file names (`authorized_keys`, `config`, ...).
 - sshd may be socket activated: a port change then regenerates the socket unit, and `sshd -T` needs
   the privilege separation directory to exist. Old `Port` lines are commented out, not deleted.
-  `authorized_keys` reads refuse symlinks and do not treat non-UTF-8 content as empty. A pasted key line
+  `authorized_keys` reads refuse a user's symlinks and do not treat non-UTF-8 content as empty. A pasted key line
   may not contain a newline; a generated key's comment is `<name>@<user>`.
 - fail2ban `jail.d` sort order is `zz-vps-panel.conf`, then `zz-vps-panel-operator.conf`, then
   `zzz-vps-panel-policy.conf` (`-` sorts before `.`), then `zzz-vps-panel-sshd-port.conf` (the sshd
@@ -379,7 +396,9 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
 
 - `handlers/sites.rs`: a vhost change is rolled back to the previous file when `nginx -t` fails. Force
   www is refused when the `www` name already has its own vhost, and a site for a name another site
-  already serves through Force www is refused. The panel's own host cannot be added as a site and its
+  already serves through Force www is refused, as is a name another nginx file or an app serves. Port 10000
+  and folders with private files of the server are refused. `replace` swaps the vhost in one step and puts
+  the old one back if nginx refuses the new one. The panel's own host cannot be added as a site and its
   vhost cannot be deleted. `handlers/redirects.rs` only renders what the
   panel stored.
 - `handlers/ssl.rs`: one ACME order at a time per certificate primary name (`cert_order_lock`); the certificate and key are installed
@@ -397,8 +416,9 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   that redirects to itself is refused, and the include glob stays in place permanently.
 - Custom nginx directives (`handlers/nginx_custom.rs`): free text per site or app domain in
   `vps-redirects/<domain>/custom.conf`, so the same include glob puts it in the domain's server blocks.
-  Braces must balance (the text cannot close the server block); a save that fails `nginx -t` is rolled
-  back and nginx is not reloaded. Removed with the domain's vhost.
+  The text is read the way nginx reads it, and only directives on the `ALLOWED` list are taken, so it
+  cannot close the server block, add names or ports, or make nginx open files as root; a save that fails
+  `nginx -t` is rolled back and nginx is not reloaded. Removed with the domain's vhost.
 - nginx (`handlers/nginx.rs`): `ensure_http_defaults` sets `server_names_hash_bucket_size` to 128,
   because names longer than 46 characters fail otherwise. The first-line markers
   (`# vps-app:<name>`, `# vps-site:<domain>`, `# vps-panel-host:`) and the Sites file name
@@ -408,7 +428,8 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
 - Privacy logging: `nginx.conf`'s own `access_log` is commented out with a marker and declared again in
   a drop-in (otherwise every request is logged twice). Turning masking on writes our file first, turning
   it off writes `nginx.conf` first. The nginx IP mask matches `privacy::mask_ip`.
-- `agent/src/nginx_template.rs`: `/api/peer/` and `/api/snapshot-pull/` bypass the panel IP allowlist
+- `agent/src/nginx_template.rs`: `/api/peer/`, `/api/snapshot-pull/` and `/api/transfer-pull/` bypass the
+  panel IP allowlist
   (other servers must reach them), accept only plain request paths, and rely on the signature or
   one-time link checks in the panel.
 - Privacy (`handlers/privacy.rs`, `handlers/privacy_subject.rs`, `handlers/nginx.rs`): masked logging

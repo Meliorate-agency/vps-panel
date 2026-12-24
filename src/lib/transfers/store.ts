@@ -12,6 +12,7 @@ import {
   type TransferView,
   cleanProgress,
 } from "./types";
+import { cleanCheck, cleanManifest, cleanResults, type CleanResults } from "./clean";
 
 export type Direction = "in" | "out";
 
@@ -43,11 +44,7 @@ export type TransferRow = {
   progress_json: string | null;
 };
 
-export type StoredResults = {
-  results: Record<string, string>;
-  skipped: Record<string, string>;
-  notes: string[];
-};
+export type StoredResults = CleanResults;
 
 export const ACTIVE_OUT = ["waiting", "packing", "installing"];
 export const ACTIVE_IN = ["pending", "accepted", "pulling", "installing"];
@@ -182,15 +179,21 @@ function liveProgress(row: TransferRow): TransferProgress | null {
 
 export function parseResults(row: TransferRow): StoredResults {
   try {
-    const r = JSON.parse(row.results_json ?? "") as Partial<StoredResults>;
-    return { results: r.results ?? {}, skipped: r.skipped ?? {}, notes: r.notes ?? [] };
+    return cleanResults(JSON.parse(row.results_json ?? ""));
   } catch {
-    return { results: {}, skipped: {}, notes: [] };
+    return cleanResults(null);
   }
 }
 
 export function parseManifest(row: TransferRow): TransferManifest {
-  return JSON.parse(row.manifest_json) as TransferManifest;
+  const empty = { kind: "vps-panel-transfer", id: row.id };
+  let raw: unknown = empty;
+  try {
+    raw = JSON.parse(row.manifest_json);
+  } catch {
+  }
+  const m = cleanManifest(raw);
+  return typeof m === "string" ? (cleanManifest(empty) as TransferManifest) : m;
 }
 
 export const EMPTY_CUTOVER: CutoverState = {
@@ -206,6 +209,8 @@ export const EMPTY_CUTOVER: CutoverState = {
   autoDns: false,
   autoDnsAt: null,
   autoDnsError: null,
+  autoDnsTries: 0,
+  autoDnsTriedAt: null,
   nsCheckedAt: null,
   nsMoved: [],
 };
@@ -227,9 +232,15 @@ export function movedNames(m: TransferManifest, skipped: Record<string, string>)
   return [...names].sort();
 }
 
+export function arrived(r: StoredResults, kind: string, name: string): boolean {
+  const key = `${kind}:${name}`;
+  if (r.skipped[key] !== undefined) return false;
+  return kind === "keypair" || r.results[key] !== undefined || Object.keys(r.results).length === 0;
+}
+
 function cutoverView(row: TransferRow, m: TransferManifest, r: StoredResults): CutoverView {
   const items = manifestItems(m);
-  const removable = items.filter((i) => r.skipped[`${i.kind}:${i.name}`] === undefined);
+  const removable = items.filter((i) => arrived(r, i.kind, i.name));
   return {
     ...parseCutover(row),
     names: movedNames(m, r.skipped),
@@ -250,7 +261,7 @@ function cutoverView(row: TransferRow, m: TransferManifest, r: StoredResults): C
 
 export function parseCheck(row: TransferRow): TransferCheck | null {
   try {
-    return row.check_json ? (JSON.parse(row.check_json) as TransferCheck) : null;
+    return row.check_json ? cleanCheck(JSON.parse(row.check_json)) : null;
   } catch {
     return null;
   }

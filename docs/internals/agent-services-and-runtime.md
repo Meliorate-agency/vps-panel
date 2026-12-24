@@ -155,6 +155,7 @@ A server that is logged in changes settings, connects or logs out; it does not l
 5. Four futures race: the CLI run (each output line is logged and fed to `LinkWatcher`; a found link is stored in `LOGIN.auth_url` if `LOGIN` still names this task; exit 0 is `Connected`, other codes `CliExit`, spawn errors `CliError`); `logged_in` (because `up` itself can miss the moment, e.g. an expired key re-used the same link, so tailscaled's state is what counts); the cancel notifier; and a `LOGIN_WAIT` sleep.
 6. Results: `Connected` logs "Connected: <dns name or name> (<ips>) in <tailnet>" (or "Connected."), plus, with `exit_node`, that the exit node must be approved at `ADMIN_MACHINES` (this server > Edit route settings); `NeedsApproval` succeeds with a note that this tailnet approves new machines by hand at `ADMIN_MACHINES`; `CliExit`/`CliError` fail; `Cancelled` logs "Stopped: another login was started, or Log out was clicked."; `TimedOut` logs "Nobody logged in within 15 minutes. Click Log in again for a new link."
 7. On success without `exit_node`, `release_forwarding` runs.
+8. When the login did not work and the server is still logged out, a forwarding file this login wrote is removed again.
 
 ### `prepare_login`
 
@@ -207,6 +208,8 @@ Starts tailscaled if needed and, when it was disconnected (`Stopped`), brings it
 ### `logout`
 
 Logs out, and cancels a login still waiting for its link first ("Stopped the login that was waiting."). Then `tailscale logout`. tailscaled keeps an unused login link through `tailscale logout`, and whoever opens it can still add this server to their tailnet. The link only lives in tailscaled's memory, so a restart ends it; nothing is connected at this point, so nothing is cut off. So when status still shows an `AuthURL`, the handler runs `systemctl restart <daemon_unit>` (logged as "the unused login link stops working"). The unit comes from `daemon_unit` because the snap's unit has another name: restarting `tailscaled` there failed the logout that had just worked, and the link stayed valid.
+
+The forwarding file goes too (`remove_forwarding`), as it does when Tailscale is uninstalled.
 
 ### `ensure_daemon`
 
@@ -313,7 +316,7 @@ Each request is an independent `bash -lc`. Nothing persists between commands: no
 - `command`.
 - `timeout_secs`: wall-clock limit, clamped to `[1, MAX_TIMEOUT_SECS]`; default `DEFAULT_TIMEOUT_SECS`.
 - `run_as`: run the command as this Linux user instead of root. It exists because running an app's own tooling as root is a quiet footgun: `npm run build`, a migration that regenerates a client, or anything else writing into `/srv/apps/<app>` leaves root-owned files that the service (which runs as `apps` with `ProtectSystem=strict`) then cannot write. The deploy path already drops to `apps` for exactly this reason (`apps::run_npm`); this lets the terminal match it. Empty or `root` means root.
-- `env_files`: files to `source` before the command, in order. Missing ones are skipped rather than failing the run. Sourcing always happens as ROOT, before dropping to `run_as`. That is load-bearing: `/etc/vps-panel/apps/` is `0750 root:root`, so the `apps` user cannot read an app's EnvironmentFile itself; systemd reads it as root before dropping privileges, and so does this.
+- `env_files`: env files whose variables the command gets, in order. Missing ones are skipped rather than failing the run. The agent reads them as data, no shell runs their lines (`load_env_files`): an app's own `/etc/vps-panel/apps/<app>.env` the way systemd or docker reads it, a project's `.env` as a dotenv file. The agent reads them because the `apps` user cannot open `/etc/vps-panel/apps/`. A command run as root gets only `/etc/vps-panel/apps/<app>.env`: a file an app can write is not used for root.
 
 ### Constants
 
@@ -341,11 +344,11 @@ The home directory of `user` via `getpwnam`, or `Invalid("no such user: ...")`: 
 
 ### `build_script`
 
-Assembles the shell script for one run. Everything is composed into a single `bash -lc` script rather than nested argv, because the env sourcing has to happen in the same shell that later hands the environment down to `runuser`.
+Assembles the shell script for one run. Everything is composed into a single `bash -lc` script rather than nested argv.
 
-- Each env file becomes `set -a; . '<file>'; set +a`. `set -a` exports everything the file defines, which is what makes it visible to the command (and to `runuser`).
+- The variables arrive as one block of quoted `export` lines in `VPS_PANEL_APP_ENV` (`ENV_VAR`); the shell that runs the command evaluates and unsets it first, so a login shell's profile does not change them.
 - Without `run_as` the command follows as is.
-- With `run_as` the last line is `exec runuser -u '<user>' -p -- env HOME='<home>' bash -lc '<umask 022; command>'`. `-p` preserves the environment just sourced; `HOME` is then set explicitly so npm/pip/cargo caches land in the target user's home instead of `/root`, which they could not write anyway. `umask 022` mirrors what the deploy path uses so file modes stay consistent.
+- With `run_as` the last line is `exec runuser -u '<user>' -p -- env HOME='<home>' bash -lc '<load the variables; umask 022; command>'`. `-p` preserves the environment; `HOME` is then set explicitly so npm/pip/cargo caches land in the target user's home instead of `/root`, which they could not write anyway. `umask 022` mirrors what the deploy path uses so file modes stay consistent.
 
 ### `exec`
 
@@ -353,10 +356,10 @@ Assembles the shell script for one run. Everything is composed into a single `ba
 2. `cwd` is canonicalized and must be a directory. There is no jail here on purpose (see above); this only resolves the directory and proves it exists, so a typoed cwd fails with a clear error instead of silently running somewhere else.
 3. The timeout is clamped.
 4. `run_as` is resolved up front (name validated, home looked up) so an unknown user fails cleanly here rather than as a confusing shell error mid-stream.
-5. Env files that are not regular files are skipped: an app with no `.env.local` is normal, and failing the whole run over it would be useless.
+5. Env files that are not there are skipped silently: an app with no `.env.local` is normal, and failing the whole run over it would be useless. One that is not used (a project file for a root command, more than `MAX_ENV_BYTES` = 96 KiB together, not readable) is named in a notice "env not loaded".
 6. A preamble of notices ("running as <user>", "loaded env: <files>") is echoed back so the operator can see what the command actually ran with. "It worked in my shell" is usually an env difference, and this makes the difference visible instead of guessable.
 7. The command: `bash -lc <script>` in `cwd`, stdin `/dev/null` (not a pipe: a command that reads stdin gets EOF and exits instead of hanging until the timeout), stdout and stderr piped, `HOME=/root`, `USER=root`, `TERM=dumb` (nothing here can interpret escape codes, and `TERM=dumb` stops tools from emitting them or trying to open a pager), `PAGER=cat`, `GIT_PAGER=cat`, `DEBIAN_FRONTEND=noninteractive`, `kill_on_drop`.
-8. When the command runs as another user, every name in `crate::exec::AGENT_SECRET_ENV` is removed from its environment: `runuser -p` hands it this whole environment, and it is an app's own build or migration script. They are removed before the env files are sourced, so an app's own `JWT_SECRET` still arrives. Root can read them anyway, so root runs keep them.
+8. When the command runs as another user, every name in `crate::exec::AGENT_SECRET_ENV` is removed from its environment: `runuser -p` hands it this whole environment, and it is an app's own build or migration script. The app's variables are loaded after that, so an app's own `JWT_SECRET` still arrives. Root can read them anyway, so root runs keep them.
 9. On unix the child goes into its own process group (`process_group(0)`; pgid 0 means "use my own pid"), so `killpg` reaches the whole tree. This replaced a `pre_exec(setsid)` closure: `process_group` is a safe `setpgid` that tokio performs itself, so none of the agent's code has to run in the window between fork and exec, where almost nothing is legal.
 10. A supervisor task drains both pipes to completion (one `pump` each, through a channel of 256 frames), THEN reaps the child and sends the exit frame, so the exit frame is always last. No exit code means it died on a signal, which is what the agent's own timeout and disconnect kills look like; it is reported as `-1`.
 11. The response stream owns the `ProcessGroup` (moved into the generator, not borrowed): when the response body is dropped (client closed the tab, navigated away, hit Stop) it drops with it and the process group dies. It yields the preamble, then frames until the exit frame. After `MAX_LINES` forwarded frames it kills the group and yields the notice "stopped after 20000 lines of output - process killed" and `exit -1`. If the channel closes without an exit frame, the supervisor task itself died: it reports `exit -1` rather than hanging. On the deadline it kills the group and yields "timed out after <N>s - process killed" and `exit -1`. (The source strings use an em dash where this doc writes `-`.)
@@ -370,9 +373,7 @@ Forwards one pipe, a line at a time, as `Out` or `Err` frames. Hand-rolled rathe
 
 - `frames_are_one_json_object_per_line`: exact encodings.
 - `frame_payloads_are_json_escaped`: command output is arbitrary bytes; a newline or quote inside it must not be able to forge a second frame.
-- `env_files_are_sourced_before_the_command`.
-- `run_as_sources_env_as_root_then_drops_privileges`: order matters, because `/etc/vps-panel/apps` is `0750 root:root` and the `apps` user could not source that file itself; checks the exact `runuser` line and `umask 022`.
-- `shell_metacharacters_in_paths_and_users_are_quoted`: a filename with a quote in it must not be able to break out of the sourcing line and become its own command.
+- `shell_metacharacters_in_paths_and_users_are_quoted`: a value or name with a quote in it must not be able to end its quoting and become its own command.
 - `usernames_are_validated_against_linux_naming`.
 - `timeout_is_clamped_to_a_sane_window`.
 
@@ -472,7 +473,7 @@ A message of several lines (an error with its hint, a command's stderr) becomes 
 
 ### `TaskHandle::finish`, `NOTIFY_TAIL_LINES`, `unsaved_log`, `TaskTracker::settle`
 
-`finish` sets the final status and `finished_at`, broadcasts `done`, notifies (`notify::task_succeeded`, or `notify::task_failed` with the last `NOTIFY_TAIL_LINES` = 15 log lines), stores the final status with `settle`, then removes the task from the live map (in that order, so a replay after eviction always finds a terminal row). `unsaved_log` returns the log to store, or `None` when `panel.db` already has every line of it (`saved == pushed`); `settle` then updates only status and `finished_at`.
+`finish` sets the final status and `finished_at`, broadcasts `done`, notifies (`notify::task_succeeded`, or `notify::task_failed` with the last `NOTIFY_TAIL_LINES` = 15 log lines), stores the final status with `settle`, then removes the task from the live map (in that order, so a replay after eviction always finds a terminal row). When `panel.db` cannot be written just then (a full disk), the end of the task waits in `unsettled` and is written again after 1 s, then in growing steps up to a minute; until then `get` and `list` answer from there. `unsaved_log` returns the log to store, or `None` when `panel.db` already has every line of it (`saved == pushed`); `settle` then updates only status and `finished_at`.
 
 ### `Drop for TaskHandle`
 
@@ -508,7 +509,7 @@ Order at startup:
    - `handlers::ssl::renewal_loop`.
    - `handlers::system::finalize_self_update`: settles a panel self-update that restarted this agent part-way through.
    - `handlers::files::ensure_drive_dir()` (awaited): backfills `/srv/drive` on boxes installed before the Drive root existed.
-   - `handlers::apps::ensure_app_unit_defaults()` (awaited).
+   - `handlers::apps::ensure_app_unit_defaults()` (awaited): also makes `/srv/apps` root's own and moves repository logins out of the shared Git copies.
    - `handlers::apps::recover_interrupted_builds`: an install or build the last agent was stopped in the middle of.
    - `handlers::nginx::ensure_http_defaults()` (awaited): server names longer than 46 characters fail `nginx -t` without it.
    - `handlers::quick_install::ensure_roundcube_managesieve`: webmail filters and Out of Office; spawned so a slow docker cannot hold up the socket.
@@ -565,16 +566,20 @@ My Networks: the `/api/peer/` location every server block that proxies to the pa
 
 Server snapshots: another server pulls a snapshot with a one-time link (`/api/snapshot-pull/<id>`), from any address, past Settings > Panel access; the panel checks the link's secret. The block (its own nginx `#` comments are part of the string) has `allow all`; only that exact link path passes (`$request_uri` must match `^/api/snapshot-pull/[A-Za-z0-9_-]{22}$`, else 404), and only GET (and HEAD, which nginx's `limit_except GET` allows) and DELETE. The file is many gigabytes, so nothing is buffered (`proxy_buffering off`) and timeouts are long (`proxy_read_timeout 600s`, `proxy_send_timeout 3600s`); `client_max_body_size 1k`. Copies: `scripts/nginx/panel.conf.template` and the `update.sh` backfill.
 
+### `TRANSFER_PULL_LOCATION`
+
+Server transfers: the other server pulls the packed app at `/api/transfer-pull/<id>`, from any address, past Settings > Panel access; the panel checks the secret. The same rules and timeouts as `SNAPSHOT_PULL_LOCATION`, and the same copies.
+
 ### `panel_public_locations`
 
-The locations other servers reach a panel's server blocks at, past the access list: My Networks and server snapshot pulls (the two constants concatenated).
+The locations other servers reach a panel's server blocks at, past the access list: My Networks, server snapshot pulls and transfer pulls (the three constants concatenated).
 
 ### `AppVhostTemplate`, `PanelVhostTemplate`, `SiteVhostTemplate`
 
 Templates `app_vhost.conf`, `panel_vhost.conf`, `site_vhost.conf`, rendered without escaping.
 
 - `PanelVhostTemplate::default_server`: port 80 as nginx's default server (see `system.rs::render_panel_vhost`, the one place this template is rendered).
-- `PanelVhostTemplate::peer_location`: `PEER_API_LOCATION` and `SNAPSHOT_PULL_LOCATION` (`panel_public_locations`).
+- `PanelVhostTemplate::peer_location`: `panel_public_locations`.
 - `SiteVhostTemplate::www_in_cert`: the certificate lists `www.<domain>`. Without it the www block is left out on 443, because it would answer with a certificate for another name.
 
 ### Tests
@@ -613,7 +618,7 @@ A task kind as an operator reads it, e.g. "Certificate renewal for example.com".
 
 ### `reported`
 
-Tasks whose failure is not reported: `tailscale:up`, because a Tailscale login ends "failed" when it is cancelled, replaced by another or left unanswered for 15 minutes, and the operator who started it is watching it on the page; and the Update all queue task (`app_update_queue::QUEUE_TASK_KIND`), because each app it updates reports its own failure.
+Tasks whose failure is not reported: `tailscale:up`, because a Tailscale login ends "failed" when it is cancelled, replaced by another or left unanswered for 15 minutes, and the operator who started it is watching it on the page; and the Update all queue task (`app_update_queue::QUEUE_TASK_KIND`), because each app it updates reports its own failure, and the queue sends one `deploy.fail` for the apps that failed before they had a task of their own (`unreported`).
 
 ### `retried_daily`
 
@@ -714,11 +719,11 @@ Leaves the outcome of a delivery on the channel's row (`last_at`, `last_event`, 
 
 ### `notify`
 
-Sends `msg` to every channel subscribed to its event, in the background: the caller does not wait, and a slow channel does not hold up another (one spawned task per channel). Does nothing outside a tokio runtime. Failures are logged as warnings and recorded on saved channels.
+Sends `msg` to every channel subscribed to its event, in the background: the caller does not wait, and a slow channel does not hold up another (one spawned task per channel). Does nothing outside a tokio runtime. Failures are logged as warnings and recorded on saved channels. `report` is `notify` for a condition that is reported once: when no channel takes the message, the key becomes unreported again and may be sent after 5 minutes, 15 minutes, 1 hour, 6 hours, then daily (`not_sent`, `AGAIN_AFTER_MINUTES`); with no channel subscribed it stays unreported, so a channel added later still hears of it.
 
 ### `ensure_schema` (`notify_state`)
 
-The table behind "once per occurrence": `key` PK, `since`, `seen` (consecutive scans seen), `reported`, `value`. `reported`: 0 seen but not yet reported (waiting for a second look), 1 reported, 2 already so when the agent first looked (never reported, so its end is not either). `value` holds a scan's position (the OOM watch). Key families: `problem:<key>`, `task:<kind>`, `baseline:<family>`, `unit.failed:`, `svc.down:`, `disk:`, `mail.queue`, `oom.*`.
+The table behind "once per occurrence": `key` PK, `since`, `seen` (consecutive scans seen), `reported`, `value`. `reported`: 0 seen but not yet reported (waiting for a second look), 1 reported, 2 already so when the agent first looked (never reported, so its end is not either). `value` holds a scan's position (the OOM watch), or for a reported key how its delivery stands: `sending:<tries>`, then NULL once a channel took it, or `again:<tries>:<time>`. `ensure_schema` runs at agent start and lets an interrupted `sending` be reported again. Key families: `problem:<key>`, `task:<kind>`, `baseline:<family>`, `unit.failed:`, `svc.down:`, `disk:`, `mail.queue`, `oom.*`.
 
 ### `parse_time`, `mark_once`, `unmark`
 
@@ -876,6 +881,7 @@ Methods:
 
 - `on_interface(ip)`.
 - `device_of(ip)`: the device an address is configured on.
+- `connected`: the server has a public address of its own or a default route.
 - `own_public`: the server's own public address: `default_source` when it is public and on an interface, else the first public one on an interface. A private default source (a VPN, a NAT gateway) says nothing.
 - `address`: this server's IPv4 by the rule at `resolve_ipv4`: a named address on an interface; else own public; else the first named; else the first interface address.
 - `foreign`: the address the panel hostname resolves to, when that is not this server (a proxy in front of the panel, or the server the name used to point at). `None` when a named address is on an interface or the server has no public address of its own (NAT).
@@ -885,7 +891,7 @@ Methods:
 
 ### `ipv4_facts`
 
-`config_host` is the panel hostname the agent started with; the one `.env` has now is used (`panel_host_now`). After Settings > Panel hostname the old name used to be looked up until the agent restarted, and once that name was gone a server behind NAT wrote its private address into new records. An IP literal host is its own `named`; otherwise the lookup is capped at 5 s, because the system resolver can take its full timeout when DNS is down, and only public answers are kept (`public_ipv4s`).
+`config_host` is the panel hostname the agent started with; the one `.env` has now is used (`panel_host_now`). After Settings > Panel hostname the old name used to be looked up until the agent restarted, and once that name was gone a server behind NAT wrote its private address into new records. An IP literal host is its own `named`; otherwise the lookup is capped at 5 s, because the system resolver can take its full timeout when DNS is down, and only public answers are kept (`public_ipv4s`). When it gives none, public resolvers are asked with `dig` (`public_dns_ipv4s`): `/etc/hosts` can hide the public answer for the server's own name.
 
 ### `resolve_ipv6`, `usable_ipv6`
 
@@ -926,7 +932,7 @@ What is known about this server's IPv6, for DNS records and outgoing mail: `host
 
 ### `ipv6s_on_interfaces`, `ipv6_devices`, `parse_interface_ipv6_devices`
 
-The global IPv6 addresses on this server's interfaces (with the device each is on), from `ip -6 -o addr show scope global`, whose lines look like `2: eth0    inet6 2001:db8::1/64 scope global dynamic mngtmpaddr \  valid_lft ...`. Left out: the `lo` device, unusable addresses, addresses still in duplicate address detection (`tentative`) or that failed it (`dadfailed`), and temporary (privacy) or deprecated ones, which go away on their own (flags read up to the `\` continuation). Deduplicated, first device kept. `parse_interface_ipv6s` (test only) drops the devices.
+The global IPv6 addresses on this server's interfaces (with the device each is on), from `ip -6 -o addr show scope global`, whose lines look like `2: eth0    inet6 2001:db8::1/64 scope global dynamic mngtmpaddr \  valid_lft ...`. Left out: the `lo` device, Docker's own devices (`is_docker_device`), unusable addresses, addresses still in duplicate address detection (`tentative`) or that failed it (`dadfailed`), and temporary (privacy) or deprecated ones, which go away on their own (flags read up to the `\` continuation). Deduplicated, first device kept. `parse_interface_ipv6s` (test only) drops the devices.
 
 ### `ipv4_devices`, `parse_interface_ipv4s`
 
@@ -935,6 +941,8 @@ Every IPv4 address on this server's interfaces with the device it is on, loopbac
 ### `route_field`, `default_source_ipv4`, `route_dev_from`
 
 `route_field` is the word after `key` in `ip route get` output. `default_source_ipv4`: the IPv4 address the kernel sends from when a program does not ask for one; `ip -4 route get 1.1.1.1` prints `1.1.1.1 via 172.31.1.1 dev eth0 src 203.0.113.5 uid 0`, and only asks the routing table: nothing is sent. `route_dev_from(addr)`: the device packets sent from `addr` leave through; `ip -4 route get 1.1.1.1 from 203.0.113.9` prints `1.1.1.1 from 203.0.113.9 via 172.31.1.1 dev eth0 uid 0`, following the routing rules for that source address. `None` when the kernel has no such route (the address is not on this server, or there is no default route).
+
+`has_no_ipv4_route`: the kernel says the network is unreachable over IPv4. Any other failure counts as not known, so nothing is switched off for it.
 
 ### `is_private_v4`, `public_ipv4s`
 

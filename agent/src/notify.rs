@@ -615,11 +615,23 @@ fn record(conn: &Connection, id: i64, event: &str, result: &Result<Option<String
 }
 
 pub fn notify(db: &PanelDb, msg: Message) {
+    send(db, None, msg);
+}
+
+fn report(db: &PanelDb, key: &str, msg: Message) {
+    send(db, Some(key.to_string()), msg);
+}
+
+fn send(db: &PanelDb, key: Option<String>, msg: Message) {
     debug_assert!(EVENTS.contains(&msg.event), "{} is not in EVENTS", msg.event);
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
         return;
     };
     let db = db.clone();
+    let key = key.map(|key| {
+        let before = db.with(|conn| start_sending(conn, &key)).unwrap_or(0);
+        (key, before)
+    });
     rt.spawn(async move {
         let channels: Vec<Channel> = db
             .with(|conn| read_channels(conn, None))
@@ -627,26 +639,86 @@ pub fn notify(db: &PanelDb, msg: Message) {
             .into_iter()
             .filter(|c| subscribes(&c.events, msg.event))
             .collect();
-        if channels.is_empty() {
-            return;
-        }
+        let nobody = channels.is_empty();
         let from = email_from(&db);
+        let mut sending = tokio::task::JoinSet::new();
         for ch in channels {
-            let (db, msg, from) = (db.clone(), msg.clone(), from.clone());
-            tokio::spawn(async move {
+            let (db, msg, from, key) = (db.clone(), msg.clone(), from.clone(), key.clone());
+            sending.spawn(async move {
                 let result = deliver(&ch, from.as_deref(), &msg, RETRY_DELAYS).await;
                 if let Err(e) = &result {
                     tracing::warn!(channel = %ch.channel, event = msg.event, error = %e, "notification not delivered");
                 }
-                if let Some(id) = ch.id {
-                    let _ = db.with(|conn| {
+                let _ = db.with(|conn| {
+                    if let Some(id) = ch.id {
                         record(conn, id, msg.event, &result);
-                        Ok(())
-                    });
-                }
+                    }
+                    match &key {
+                        Some((key, _)) if result.is_ok() => sent(conn, key),
+                        _ => Ok(()),
+                    }
+                });
+                result.is_ok()
             });
         }
+        let mut delivered = false;
+        while let Some(done) = sending.join_next().await {
+            delivered |= done.unwrap_or(false);
+        }
+        if let (false, Some((key, before))) = (delivered, key) {
+            let _ = db.with(|conn| not_sent(conn, &key, if nobody { None } else { Some(before + 1) }, Utc::now()));
+        }
     });
+}
+
+const SENDING: &str = "sending:";
+const AGAIN: &str = "again:";
+const AGAIN_AFTER_MINUTES: &[i64] = &[5, 15, 60, 360, 1440];
+
+fn tries(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.strip_prefix(AGAIN).or_else(|| v.strip_prefix(SENDING)))
+        .and_then(|v| v.split(':').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+fn may_report(value: Option<&str>, now: DateTime<Utc>) -> bool {
+    match value.and_then(|v| v.strip_prefix(AGAIN)).and_then(|v| v.split_once(':')) {
+        Some((_, at)) => parse_time(at) <= now,
+        None => true,
+    }
+}
+
+fn start_sending(conn: &Connection, key: &str) -> rusqlite::Result<usize> {
+    let value: Option<Option<String>> =
+        conn.query_row("SELECT value FROM notify_state WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+    let before = tries(value.flatten().as_deref());
+    conn.execute(
+        "UPDATE notify_state SET value = ?1 WHERE key = ?2 AND reported = 1",
+        params![format!("{SENDING}{before}"), key],
+    )?;
+    Ok(before)
+}
+
+fn sent(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE notify_state SET value = NULL WHERE key = ?1 AND reported = 1 AND value LIKE 'sending:%'",
+        [key],
+    )
+    .map(|_| ())
+}
+
+fn not_sent(conn: &Connection, key: &str, tried: Option<usize>, now: DateTime<Utc>) -> rusqlite::Result<()> {
+    let value = tried.map(|n| {
+        let minutes = AGAIN_AFTER_MINUTES[n.clamp(1, AGAIN_AFTER_MINUTES.len()) - 1];
+        format!("{AGAIN}{n}:{}", (now + chrono::Duration::minutes(minutes)).to_rfc3339())
+    });
+    conn.execute(
+        "UPDATE notify_state SET reported = 0, value = ?1 WHERE key = ?2 AND reported = 1 AND value LIKE 'sending:%'",
+        params![value, key],
+    )
+    .map(|_| ())
 }
 
 pub fn ensure_schema(db: &PanelDb) -> AgentResult<()> {
@@ -658,7 +730,8 @@ pub fn ensure_schema(db: &PanelDb) -> AgentResult<()> {
                 seen      INTEGER NOT NULL DEFAULT 1,
                 reported  INTEGER NOT NULL DEFAULT 0,
                 value     TEXT
-            );",
+            );
+            UPDATE notify_state SET reported = 0, value = NULL WHERE reported = 1 AND value LIKE 'sending:%';",
         )
     })
 }
@@ -668,10 +741,23 @@ fn parse_time(s: &str) -> DateTime<Utc> {
 }
 
 fn mark_once(conn: &Connection, key: &str, now: DateTime<Utc>) -> rusqlite::Result<bool> {
-    Ok(conn.execute(
-        "INSERT OR IGNORE INTO notify_state (key, since, reported) VALUES (?1, ?2, 1)",
-        params![key, now.to_rfc3339()],
-    )? == 1)
+    let known: Option<(i64, Option<String>)> = conn
+        .query_row("SELECT reported, value FROM notify_state WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    match known {
+        None => {
+            conn.execute(
+                "INSERT INTO notify_state (key, since, reported) VALUES (?1, ?2, 1)",
+                params![key, now.to_rfc3339()],
+            )?;
+            Ok(true)
+        }
+        Some((0, value)) if may_report(value.as_deref(), now) => {
+            conn.execute("UPDATE notify_state SET reported = 1 WHERE key = ?1", [key])?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+    }
 }
 
 fn unmark(conn: &Connection, key: &str) -> rusqlite::Result<Option<DateTime<Utc>>> {
@@ -705,13 +791,13 @@ fn reconcile(
         "INSERT OR IGNORE INTO notify_state (key, since, reported) VALUES (?1, ?2, 2)",
         params![format!("baseline:{family}"), now.to_rfc3339()],
     )? == 1;
-    let mut known: HashMap<String, (String, i64, i64)> = HashMap::new();
+    let mut known: HashMap<String, (String, i64, i64, Option<String>)> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT key, since, seen, reported FROM notify_state WHERE substr(key, 1, ?1) = ?2",
+            "SELECT key, since, seen, reported, value FROM notify_state WHERE substr(key, 1, ?1) = ?2",
         )?;
         let rows = stmt.query_map(params![family.len() as i64, family], |r| {
-            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         })?;
         for row in rows {
             let (k, v) = row?;
@@ -725,9 +811,9 @@ fn reconcile(
             continue;
         }
         match known.remove(&s.key) {
-            Some((since, n, reported)) => {
+            Some((since, n, reported, value)) => {
                 let n = n + 1;
-                let raise = reported == 0 && s.raise && n >= debounce;
+                let raise = reported == 0 && s.raise && n >= debounce && may_report(value.as_deref(), now);
                 conn.execute(
                     "UPDATE notify_state SET seen = ?1, reported = ?2 WHERE key = ?3",
                     params![n, if raise { 1 } else { reported }, s.key],
@@ -755,9 +841,9 @@ fn reconcile(
             None => {}
         }
     }
-    for (key, (since, _, reported)) in known {
+    for (key, (since, _, reported, value)) in known {
         conn.execute("DELETE FROM notify_state WHERE key = ?1", [&key])?;
-        if reported == 1 {
+        if reported == 1 && !value.is_some_and(|v| v.starts_with(SENDING)) {
             changes.cleared.push((key, parse_time(&since)));
         }
     }
@@ -777,8 +863,9 @@ fn reconcile_db(db: &PanelDb, family: &str, seen: &[Seen], debounce: i64) -> Opt
 }
 
 pub fn problem(db: &PanelDb, key: &str, msg: Message) {
-    if let Ok(true) = db.with(|conn| mark_once(conn, &format!("problem:{key}"), msg.since)) {
-        notify(db, msg);
+    let key = format!("problem:{key}");
+    if let Ok(true) = db.with(|conn| mark_once(conn, &key, Utc::now())) {
+        report(db, &key, msg);
     }
 }
 
@@ -809,6 +896,8 @@ pub fn task_failed(db: &PanelDb, kind: &str, id: &str, log_tail: &str) {
             Ok(false) => return,
             Ok(true) | Err(_) => {}
         }
+        report(db, &format!("task:{kind}"), task_message(kind, id, log_tail));
+        return;
     }
     notify(db, task_message(kind, id, log_tail));
 }
@@ -1079,8 +1168,9 @@ async fn check_failed_units(db: &PanelDb) {
             .await
             .map(|o| o.stdout)
             .unwrap_or_default();
-        notify(
+        report(
             db,
+            &key,
             Message::new(
                 "service.fail",
                 format!("{unit} failed"),
@@ -1212,8 +1302,9 @@ async fn check_required_services(db: &PanelDb) {
     for (key, since) in changes.raised {
         let Some((name, what)) = trouble.get(&key) else { continue };
         let unit = &key[DOWN.len()..];
-        notify(
+        report(
             db,
+            &key,
             Message::new(
                 "service.fail",
                 format!("{name} {}", what.split(':').next().unwrap_or(what)),
@@ -1343,7 +1434,7 @@ async fn check_disks(db: &PanelDb) {
                 ),
             )
         };
-        notify(db, msg.since(since).look("Dashboard", "/dashboard"));
+        report(db, &key, msg.since(since).look("Dashboard", "/dashboard"));
     }
     for (key, since) in changes.cleared {
         let Some((what, mount)) = key[DISK.len()..].split_once(':') else { continue };
@@ -1421,15 +1512,16 @@ async fn check_mail_queue(db: &PanelDb) {
     let Some(changes) = reconcile_db(db, MAILQ, &seen, 1) else {
         return;
     };
-    for (_, since) in changes.raised {
+    for (key, since) in changes.raised {
         let oldest = q
             .oldest
             .and_then(|t| DateTime::from_timestamp(t, 0))
             .map(|t| format!(" The oldest has waited since {}.", fmt_time(t)))
             .unwrap_or_default();
         let reasons: Vec<String> = q.reasons.iter().map(|(why, n)| format!("{n} x {why}")).collect();
-        notify(
+        report(
             db,
+            &key,
             Message::new(
                 "mail.fail",
                 format!("Mail is stuck: {} messages in the queue", q.waiting),
@@ -1799,6 +1891,67 @@ mod tests {
         assert_eq!(reconcile(&c, "svc.down:", &failed, 2, t1).unwrap(), Changes::default());
         let ch = reconcile(&c, "svc.down:", &[], 2, t1).unwrap();
         assert_eq!(keys(&ch.cleared), ["svc.down:nginx.service"]);
+    }
+
+    #[test]
+    fn a_problem_nobody_received_is_reported_again_later() {
+        let c = conn();
+        let t = Utc::now();
+        let disk = seen(&[("disk:space:/", true)]);
+        let look = |at| reconcile(&c, "disk:", &disk, 1, at).unwrap();
+        reconcile(&c, "disk:", &[], 1, t).unwrap();
+        assert_eq!(keys(&look(t).raised), ["disk:space:/"]);
+
+        assert_eq!(start_sending(&c, "disk:space:/").unwrap(), 0);
+        assert!(look(t).raised.is_empty());
+        not_sent(&c, "disk:space:/", Some(1), t).unwrap();
+        assert!(look(t + chrono::Duration::minutes(4)).raised.is_empty());
+        assert_eq!(keys(&look(t + chrono::Duration::minutes(6)).raised), ["disk:space:/"]);
+        assert_eq!(start_sending(&c, "disk:space:/").unwrap(), 1);
+        not_sent(&c, "disk:space:/", Some(2), t).unwrap();
+        assert!(look(t + chrono::Duration::minutes(14)).raised.is_empty());
+        let raised = look(t + chrono::Duration::minutes(16)).raised;
+        assert_eq!(raised[0].1.timestamp(), t.timestamp());
+
+        start_sending(&c, "disk:space:/").unwrap();
+        sent(&c, "disk:space:/").unwrap();
+        assert!(look(t + chrono::Duration::days(9)).raised.is_empty());
+        assert_eq!(keys(&reconcile(&c, "disk:", &[], 1, t).unwrap().cleared), ["disk:space:/"]);
+    }
+
+    #[test]
+    fn a_problem_that_ends_before_anyone_heard_of_it_sends_nothing() {
+        let c = conn();
+        let t = Utc::now();
+        let disk = seen(&[("disk:space:/", true)]);
+        reconcile(&c, "disk:", &[], 1, t).unwrap();
+        for tried in [None, Some(1)] {
+            assert_eq!(reconcile(&c, "disk:", &disk, 1, t).unwrap().raised.len(), 1);
+            start_sending(&c, "disk:space:/").unwrap();
+            not_sent(&c, "disk:space:/", tried, t).unwrap();
+            assert!(reconcile(&c, "disk:", &[], 1, t).unwrap().cleared.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_report_cut_off_by_a_restart_or_without_a_channel_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = PanelDb::open(&dir.path().join("panel.db")).unwrap();
+        ensure_schema(&db).unwrap();
+        let t = Utc::now();
+        let mark = || db.with(|c| mark_once(c, "problem:cert.expiry:example.com", t)).unwrap();
+        assert!(mark());
+        db.with(|c| start_sending(c, "problem:cert.expiry:example.com")).unwrap();
+        assert!(!mark());
+        ensure_schema(&db).unwrap();
+        assert!(mark());
+        db.with(|c| start_sending(c, "problem:cert.expiry:example.com")).unwrap();
+        db.with(|c| not_sent(c, "problem:cert.expiry:example.com", None, t)).unwrap();
+        assert!(mark());
+        db.with(|c| start_sending(c, "problem:cert.expiry:example.com")).unwrap();
+        db.with(|c| sent(c, "problem:cert.expiry:example.com")).unwrap();
+        ensure_schema(&db).unwrap();
+        assert!(!mark());
     }
 
     #[test]

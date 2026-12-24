@@ -2,6 +2,7 @@ import { agent } from "@/lib/agent";
 import { requireSession } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { getSetting } from "@/lib/settings";
+import ConfirmDeleteButton from "@/components/ConfirmDeleteButton/ConfirmDeleteButton";
 import Table from "@/components/Table/Table";
 import styles from "@/components/page.module.css";
 import {
@@ -178,9 +179,20 @@ export default async function NotificationsPage() {
                   : undefined
               }
             >
-              <form action={deleteNotificationAction.bind(null, r.id)}>
-                <button type="submit" className={styles.btnDanger}>Remove</button>
-              </form>
+              <ConfirmDeleteButton
+                action={deleteNotificationAction.bind(null, r.id)}
+                buttonLabel="Remove"
+                confirmLabel="Remove channel"
+                title="Remove this channel?"
+                body={
+                  <p>
+                    <strong style={{ overflowWrap: "anywhere" }}>{r.target}</strong> gets no more
+                    messages from this server.
+                    {r.channel === "telegram" &&
+                      " The saved bot token is deleted too: you need it again to add this channel back."}
+                  </p>
+                }
+              />
             </TestButton>
           ),
         }))}

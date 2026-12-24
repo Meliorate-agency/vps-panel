@@ -13,7 +13,7 @@ export default async function NginxCustomCard({ domain }: { domain: string }) {
   const inUse = current.directives.trim() !== "";
   return (
     <div className={styles.section}>
-      <details open={inUse}>
+      <details open={inUse || current.error !== null}>
         <summary style={{ cursor: "pointer", minHeight: 32 }}>
           <h2 className={styles.sectionTitle} style={{ margin: 0, display: "inline" }}>
             Custom nginx directives
@@ -26,7 +26,7 @@ export default async function NginxCustomCard({ domain }: { domain: string }) {
         </summary>
         <div style={{ marginTop: 12 }}>
           <NginxCustomForm
-            key={domain}
+            key={`${domain}:${current.error === null ? "read" : "unread"}`}
             domain={domain}
             initialDirectives={current.directives}
             readError={current.error}

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import styles from "@/components/page.module.css";
+import { DialogBusyContext } from "./dialogBusy";
 
 export default function FormDialogButton({
   label,
@@ -19,6 +20,7 @@ export default function FormDialogButton({
   buttonStyle?: React.CSSProperties;
 }) {
   const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
   return (
     <>
       <button
@@ -36,10 +38,11 @@ export default function FormDialogButton({
             open
             title={title}
             hideActions
+            pending={busy}
             onConfirm={() => setOpen(false)}
             onCancel={() => setOpen(false)}
           >
-            {children}
+            <DialogBusyContext.Provider value={setBusy}>{children}</DialogBusyContext.Provider>
           </ConfirmDialog>,
           document.body,
         )}

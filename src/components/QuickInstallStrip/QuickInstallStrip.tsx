@@ -250,11 +250,10 @@ export default function QuickInstallStrip({
                       updateAction={updateRoundcubeSettings}
                     />
                   </>
-                ) : (r.slug === "mariadb" || r.slug === "postgresql") &&
-                  r.bind !== null ? (
+                ) : r.slug === "mariadb" || r.slug === "postgresql" ? (
                   <DbBindForm
                     engine={r.slug}
-                    currentBind={r.bind ?? "127.0.0.1"}
+                    currentBind={r.bind}
                     port={r.default_port}
                     pending={bindBusy}
                     isReBindingThis={reBindingThis}
@@ -320,7 +319,7 @@ function BindForm({
   children,
 }: {
   slug: string;
-  currentBind: string;
+  currentBind: string | null;
   pending: boolean;
   isReBindingThis: boolean;
   bindFormAction: (fd: FormData) => void;
@@ -329,16 +328,16 @@ function BindForm({
   confirmLabel: string;
   children: React.ReactNode;
 }) {
-  const [value, setValue] = useState(currentBind);
+  const [value, setValue] = useState(currentBind ?? "");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const wasPending = useRef(pending);
 
   useEffect(() => {
-    setValue(currentBind);
+    setValue(currentBind ?? "");
   }, [currentBind]);
 
   useEffect(() => {
-    if (wasPending.current && !pending) setValue(currentBind);
+    if (wasPending.current && !pending) setValue(currentBind ?? "");
     wasPending.current = pending;
   }, [pending, currentBind]);
 
@@ -367,8 +366,17 @@ function BindForm({
           className={styles.bindSelect}
           disabled={pending}
           onChange={onSelect}
-          title={tooltip}
+          title={
+            currentBind === null
+              ? "Not running or not listening. Choose where it should listen to start it again."
+              : tooltip
+          }
         >
+          {currentBind === null && (
+            <option value="" disabled>
+              Not listening: choose where
+            </option>
+          )}
           <option value="127.0.0.1">Local 127.0.0.1</option>
           <option value="0.0.0.0">Public 0.0.0.0</option>
         </select>
@@ -407,7 +415,7 @@ function DbBindForm({
   bindFormAction,
 }: {
   engine: "mariadb" | "postgresql";
-  currentBind: string;
+  currentBind: string | null;
   port: number;
   pending: boolean;
   isReBindingThis: boolean;

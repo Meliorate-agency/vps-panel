@@ -595,7 +595,7 @@ async fn check_cname_rules(
     Ok(())
 }
 
-async fn insert_record<Q: Queryable>(
+pub(crate) async fn insert_record<Q: Queryable>(
     conn: &mut Q,
     domain_id: u32,
     name: &str,
@@ -636,7 +636,7 @@ pub async fn reconcile_zone(
         .ok_or(AgentError::NotFound)?;
 
     let (ns1, ns2) = ns_pair_for(&zone, &state.panel_db);
-    let own = own_addrs(&state).await;
+    let own = own_addrs_moving(&state).await;
     let server_ip = own.v4.clone();
     let has_mail = mail_domain_exists(&mut conn, &zone).await;
     let dkim_pubkey = if has_mail {
@@ -648,9 +648,10 @@ pub async fn reconcile_zone(
     let mut report = ReconcileResp::default();
 
     let soa_target_primary = ns1.as_str();
-    let existing_soa: Option<(u32, String)> = conn
+    let existing_soa: Option<(u32, String, i64)> = conn
         .exec_first(
-            "SELECT id, content FROM records WHERE domain_id = ? AND type = 'SOA' LIMIT 1",
+            "SELECT id, content, COALESCE(disabled, 0) FROM records \
+             WHERE domain_id = ? AND type = 'SOA' ORDER BY COALESCE(disabled, 0), id LIMIT 1",
             (domain_id,),
         )
         .await?;
@@ -661,15 +662,18 @@ pub async fn reconcile_zone(
         chrono::Utc::now().format("%Y%m%d%H")
     );
     match existing_soa {
-        Some((id, content)) => {
+        Some((id, content, off)) => {
             let existing_primary = content
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .trim_end_matches('.')
                 .to_lowercase();
-            if existing_primary == soa_target_primary {
+            if existing_primary == soa_target_primary && off == 0 {
                 report.unchanged.push(format!("SOA {zone}"));
+            } else if existing_primary == soa_target_primary {
+                enable_record(&mut conn, id).await?;
+                report.updated.push(format!("SOA {zone}"));
             } else {
                 conn.exec_drop(
                     "UPDATE records SET content = ?, ttl = 3600, disabled = 0 WHERE id = ?",
@@ -685,22 +689,25 @@ pub async fn reconcile_zone(
         }
     }
 
-    let existing_ns_contents: Vec<String> = conn
+    let existing_ns: Vec<(u32, String, i64)> = conn
         .exec(
-            "SELECT content FROM records WHERE domain_id = ? AND name = ? AND type = 'NS'",
+            "SELECT id, content, COALESCE(disabled, 0) FROM records \
+             WHERE domain_id = ? AND name = ? AND type = 'NS' ORDER BY COALESCE(disabled, 0), id",
             (domain_id, &zone),
         )
         .await?;
-    let existing_ns_lower: Vec<String> = existing_ns_contents
-        .iter()
-        .map(|c| c.trim_end_matches('.').to_lowercase())
-        .collect();
     for ns_host in [&ns1, &ns2] {
-        if existing_ns_lower.iter().any(|c| c == ns_host) {
-            report.unchanged.push(format!("NS {zone} → {ns_host}"));
-        } else {
-            insert_record(&mut conn, domain_id, &zone, "NS", ns_host, 0).await?;
-            report.added.push(format!("NS {zone} → {ns_host}"));
+        let label = format!("NS {zone} → {ns_host}");
+        match existing_ns.iter().find(|(_, c, _)| same_host(c, ns_host)) {
+            Some((_, _, 0)) => report.unchanged.push(label),
+            Some((id, _, _)) => {
+                enable_record(&mut conn, *id).await?;
+                report.updated.push(label);
+            }
+            None => {
+                insert_record(&mut conn, domain_id, &zone, "NS", ns_host, 0).await?;
+                report.added.push(label);
+            }
         }
     }
 
@@ -719,6 +726,10 @@ pub async fn reconcile_zone(
         for name in &addr_targets {
             upsert_single(&mut conn, domain_id, name, "A", ip, 0, &mut report).await?;
         }
+    } else {
+        report.non_standard_extras.push(format!(
+            "This server's public IPv4 address is not known, so the A records of {zone} were left as they are"
+        ));
     }
 
     let stored = stored_ipv6(&mut conn, domain_id).await?;
@@ -747,17 +758,6 @@ pub async fn reconcile_zone(
             ));
         }
     }
-    let server_ip_v6 = if ipv6_on {
-        own.v6.clone()
-    } else if removes_ipv6(stored) {
-        None
-    } else {
-        records
-            .iter()
-            .filter(|r| r.rtype == "TXT" && r.name == zone && txt_has_prefix(&r.content, "\"v=spf1"))
-            .find_map(|r| spf_own_ip6(&r.content, &own.own_v6))
-    };
-
     upsert_single(
         &mut conn,
         domain_id,
@@ -770,52 +770,8 @@ pub async fn reconcile_zone(
     .await?;
 
     if has_mail {
-        upsert_single(
-            &mut conn,
-            domain_id,
-            &zone,
-            "MX",
-            &format!("mail.{zone}"),
-            10,
-            &mut report,
-        )
-        .await?;
-        if !(ipv6_on && own.v6.is_none()) {
-            let spf_target = format_spf(server_ip.as_deref(), server_ip_v6.as_deref());
-            upsert_txt_by_prefix(
-                &mut conn,
-                domain_id,
-                &zone,
-                "\"v=spf1",
-                &spf_target,
-                &mut report,
-            )
-            .await?;
-        }
-        let dmarc_target = format!(
-            "\"v=DMARC1; p=none; rua=mailto:postmaster@{zone}\""
-        );
-        upsert_txt_by_prefix(
-            &mut conn,
-            domain_id,
-            &format!("_dmarc.{zone}"),
-            "\"v=DMARC1",
-            &dmarc_target,
-            &mut report,
-        )
-        .await?;
-        if let Some(pubkey) = &dkim_pubkey {
-            let dkim_target = format!("\"v=DKIM1; k=rsa; p={pubkey}\"");
-            upsert_txt_by_prefix(
-                &mut conn,
-                domain_id,
-                &format!("{DKIM_SELECTOR}._domainkey.{zone}"),
-                "\"v=DKIM1",
-                &dkim_target,
-                &mut report,
-            )
-            .await?;
-        }
+        let ipv6 = SpfIpv6::of(ipv6_on, stored);
+        publish_mail_set(&mut conn, domain_id, &zone, dkim_pubkey.as_deref(), &own, ipv6, &mut report).await?;
     }
 
     let all: Vec<(String, String, String)> = conn
@@ -828,18 +784,153 @@ pub async fn reconcile_zone(
         .await?;
     for (name, rtype, content) in &all {
         if !is_standard_record(name, rtype, content, &zone, &ns1, &ns2, has_mail) {
-            let truncated = if content.len() > 80 {
-                format!("{}…", &content[..80])
-            } else {
-                content.clone()
-            };
             report
                 .non_standard_extras
-                .push(format!("{rtype} {name} → {truncated}"));
+                .push(format!("{rtype} {name} → {}", shortened(content)));
         }
     }
 
     Ok(Json(report))
+}
+
+fn shortened(content: &str) -> String {
+    if content.chars().count() > 80 {
+        format!("{}…", content.chars().take(80).collect::<String>())
+    } else {
+        content.to_string()
+    }
+}
+
+fn same_host(content: &str, host: &str) -> bool {
+    content.trim().trim_end_matches('.').eq_ignore_ascii_case(host)
+}
+
+async fn enable_record(conn: &mut mysql_async::Conn, id: u32) -> AgentResult<()> {
+    conn.exec_drop("UPDATE records SET disabled = 0 WHERE id = ?", (id,)).await?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SpfIpv6 {
+    Add,
+    Remove,
+    Leave,
+}
+
+impl SpfIpv6 {
+    pub(crate) fn of(ipv6_on: bool, stored: Option<bool>) -> Self {
+        if ipv6_on {
+            SpfIpv6::Add
+        } else if removes_ipv6(stored) {
+            SpfIpv6::Remove
+        } else {
+            SpfIpv6::Leave
+        }
+    }
+}
+
+pub(crate) async fn publish_mail_set(
+    conn: &mut mysql_async::Conn,
+    domain_id: u32,
+    zone: &str,
+    dkim_pubkey: Option<&str>,
+    own: &OwnAddrs,
+    ipv6: SpfIpv6,
+    report: &mut ReconcileResp,
+) -> AgentResult<()> {
+    publish_mx(conn, domain_id, zone, report).await?;
+    upsert_txt_by_prefix(conn, domain_id, zone, "\"v=spf1", report, |spf| match spf {
+        Some(spf) => spf_for_server(spf, own, ipv6),
+        None => Some(format_spf(own.v4.as_deref(), own.v6.as_deref().filter(|_| ipv6 == SpfIpv6::Add))),
+    })
+    .await?;
+    upsert_txt_by_prefix(conn, domain_id, &format!("_dmarc.{zone}"), "\"v=DMARC1", report, |dmarc| {
+        Some(match dmarc {
+            Some(dmarc) => dmarc.to_string(),
+            None => format!("\"v=DMARC1; p=none; rua=mailto:postmaster@{zone}\""),
+        })
+    })
+    .await?;
+    if let Some(pubkey) = dkim_pubkey {
+        let name = format!("{DKIM_SELECTOR}._domainkey.{zone}");
+        upsert_txt_by_prefix(conn, domain_id, &name, "\"v=DKIM1", report, |_| {
+            Some(format!("\"v=DKIM1; k=rsa; p={pubkey}\""))
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum MxPlan {
+    Unchanged,
+    Enable(u32),
+    Add,
+    Elsewhere,
+}
+
+fn plan_mx(zone: &str, rows: &[(u32, String, bool)]) -> (MxPlan, Option<String>) {
+    let host = format!("mail.{zone}");
+    let others = rows
+        .iter()
+        .filter(|(_, content, off)| !off && !same_host(content, &host))
+        .map(|(_, content, _)| content.trim())
+        .collect::<Vec<_>>()
+        .join(", ");
+    match rows.iter().filter(|(_, content, _)| same_host(content, &host)).min_by_key(|(_, _, off)| *off) {
+        Some((_, _, false)) if others.is_empty() => (MxPlan::Unchanged, None),
+        Some((_, _, false)) => (
+            MxPlan::Unchanged,
+            Some(format!(
+                "MX {zone} also names {others}, which gets part of the mail for {zone}. \
+                 Delete that MX record if all mail should arrive on this server"
+            )),
+        ),
+        _ if !others.is_empty() => (
+            MxPlan::Elsewhere,
+            Some(format!(
+                "MX {zone} was left as it is: mail for {zone} arrives at {others}, not on this server. \
+                 To receive it here, change that MX record to {host}"
+            )),
+        ),
+        Some((id, _, _)) => (MxPlan::Enable(*id), None),
+        None => (MxPlan::Add, None),
+    }
+}
+
+async fn publish_mx(
+    conn: &mut mysql_async::Conn,
+    domain_id: u32,
+    zone: &str,
+    report: &mut ReconcileResp,
+) -> AgentResult<()> {
+    let rows: Vec<(u32, Option<String>, i64)> = conn
+        .exec(
+            "SELECT id, content, COALESCE(disabled, 0) FROM records \
+             WHERE domain_id = ? AND name = ? AND type = 'MX' ORDER BY prio, id",
+            (domain_id, zone),
+        )
+        .await?;
+    let rows: Vec<(u32, String, bool)> = rows
+        .into_iter()
+        .map(|(id, content, off)| (id, content.unwrap_or_default(), off != 0))
+        .collect();
+    let (plan, note) = plan_mx(zone, &rows);
+    let label = format!("MX {zone}");
+    match plan {
+        MxPlan::Unchanged => report.unchanged.push(label),
+        MxPlan::Enable(id) => {
+            enable_record(conn, id).await?;
+            report.updated.push(label);
+        }
+        MxPlan::Add => {
+            insert_record(conn, domain_id, zone, "MX", &format!("mail.{zone}"), 10).await?;
+            report.added.push(label);
+        }
+        MxPlan::Elsewhere => {}
+    }
+    report.non_standard_extras.extend(note);
+    Ok(())
 }
 
 async fn mail_domain_exists<Q: Queryable>(conn: &mut Q, zone: &str) -> bool {
@@ -873,6 +964,13 @@ pub(crate) async fn read_dkim_pubkey(zone: &str) -> AgentResult<String> {
     Ok(b64)
 }
 
+fn updated_label(label: String, old: Option<&str>, content: &str) -> String {
+    match old {
+        Some(old) if old != content => format!("{label} (was {})", shortened(old)),
+        _ => label,
+    }
+}
+
 async fn upsert_single(
     conn: &mut mysql_async::Conn,
     domain_id: u32,
@@ -888,28 +986,35 @@ async fn upsert_single(
             .push(format!("{rtype} {name} not written: {name} is a CNAME"));
         return Ok(());
     }
-    let existing: Option<(u32, String, u32)> = conn
-        .exec_first(
-            "SELECT id, content, prio FROM records \
+    let rows: Vec<(u32, Option<String>, Option<u32>, i64)> = conn
+        .exec(
+            "SELECT id, content, prio, COALESCE(disabled, 0) FROM records \
              WHERE domain_id = ? AND name = ? AND type = ? \
-             LIMIT 1",
+             ORDER BY COALESCE(disabled, 0), id",
             (domain_id, name, rtype),
         )
         .await?;
+    let right = |row: &&(u32, Option<String>, Option<u32>, i64)| {
+        row.1.as_deref() == Some(content) && row.2.unwrap_or(0) == prio
+    };
     let label = format!("{rtype} {name}");
-    match existing {
-        Some((id, existing_content, existing_prio)) => {
-            if existing_content == content && existing_prio == prio {
-                report.unchanged.push(label);
-            } else {
-                conn.exec_drop(
-                    "UPDATE records SET content = ?, prio = ?, ttl = 3600, disabled = 0 \
-                     WHERE id = ?",
-                    (content, prio, id),
-                )
-                .await?;
-                report.updated.push(label);
-            }
+    if rows.iter().any(|row| row.3 == 0 && right(&row)) {
+        report.unchanged.push(label);
+        return Ok(());
+    }
+    let chosen = match rows.first() {
+        Some(first) if first.3 != 0 => rows.iter().find(right).or(Some(first)),
+        first => first,
+    };
+    match chosen {
+        Some((id, old, _, off)) => {
+            conn.exec_drop(
+                "UPDATE records SET content = ?, prio = ?, ttl = 3600, disabled = 0 \
+                 WHERE id = ?",
+                (content, prio, id),
+            )
+            .await?;
+            report.updated.push(updated_label(label, old.as_deref().filter(|_| *off == 0), content));
         }
         None => {
             insert_record(conn, domain_id, name, rtype, content, prio).await?;
@@ -924,8 +1029,8 @@ async fn upsert_txt_by_prefix(
     domain_id: u32,
     name: &str,
     prefix: &str,
-    target_content: &str,
     report: &mut ReconcileResp,
+    wanted: impl Fn(Option<&str>) -> Option<String>,
 ) -> AgentResult<()> {
     if cname_at(conn, domain_id, name).await? {
         report
@@ -933,31 +1038,34 @@ async fn upsert_txt_by_prefix(
             .push(format!("TXT {name} not written: {name} is a CNAME"));
         return Ok(());
     }
-    let candidates: Vec<(u32, String)> = conn
+    let candidates: Vec<(u32, String, i64)> = conn
         .exec(
-            "SELECT id, content FROM records \
-             WHERE domain_id = ? AND name = ? AND type = 'TXT'",
+            "SELECT id, content, COALESCE(disabled, 0) FROM records \
+             WHERE domain_id = ? AND name = ? AND type = 'TXT' AND content IS NOT NULL \
+             ORDER BY COALESCE(disabled, 0), id",
             (domain_id, name),
         )
         .await?;
-    let matched = candidates.iter().find(|(_, c)| txt_has_prefix(c, prefix));
+    let matched = candidates.iter().find(|(_, c, _)| txt_has_prefix(c, prefix));
     let label = format!("TXT {name} ({})", prefix.trim_start_matches('"'));
+    let Some(target) = wanted(matched.map(|(_, c, _)| c.as_str())) else {
+        report
+            .non_standard_extras
+            .push(format!("{label} could not be read, so it was left as it is"));
+        return Ok(());
+    };
     match matched {
-        Some((id, content)) => {
-            if content == target_content {
-                report.unchanged.push(label);
-            } else {
-                conn.exec_drop(
-                    "UPDATE records SET content = ?, ttl = 3600, disabled = 0 \
-                     WHERE id = ?",
-                    (target_content, *id),
-                )
-                .await?;
-                report.updated.push(label);
-            }
+        Some((_, content, 0)) if *content == target => report.unchanged.push(label),
+        Some((id, _, _)) => {
+            conn.exec_drop(
+                "UPDATE records SET content = ?, disabled = 0 WHERE id = ?",
+                (&target, *id),
+            )
+            .await?;
+            report.updated.push(label);
         }
         None => {
-            insert_record(conn, domain_id, name, "TXT", target_content, 0).await?;
+            insert_record(conn, domain_id, name, "TXT", &target, 0).await?;
             report.added.push(label);
         }
     }
@@ -997,11 +1105,11 @@ fn is_standard_record(
             name == apex || name == www || name == mail || name == ns1 || name == ns2
         }
         "CAA" => name == apex && content.contains("letsencrypt.org"),
-        "MX" => has_mail && name == apex,
+        "MX" => has_mail && name == apex && same_host(content, &mail),
         "TXT" if has_mail => {
-            (name == apex && content.starts_with("\"v=spf1"))
-                || (name == dmarc && content.starts_with("\"v=DMARC1"))
-                || (name == dkim && content.starts_with("\"v=DKIM1"))
+            (name == apex && txt_has_prefix(content, "v=spf1"))
+                || (name == dmarc && txt_has_prefix(content, "v=DMARC1"))
+                || (name == dkim && txt_has_prefix(content, "v=DKIM1"))
         }
         _ => false,
     }
@@ -1353,38 +1461,6 @@ pub(crate) async fn point_name_here(
     Ok(log)
 }
 
-async fn upsert_record_basic(
-    conn: &mut mysql_async::Conn,
-    domain_id: u32,
-    name: &str,
-    rtype: &str,
-    content: &str,
-) -> AgentResult<()> {
-    if rtype != "CNAME" && cname_at(conn, domain_id, name).await? {
-        tracing::warn!(name, rtype, "not adding a record next to a CNAME");
-        return Ok(());
-    }
-    let existing: Option<u32> = conn
-        .exec_first(
-            "SELECT id FROM records WHERE domain_id = ? AND name = ? AND type = ? LIMIT 1",
-            (domain_id, name, rtype),
-        )
-        .await?;
-    match existing {
-        Some(id) => {
-            conn.exec_drop(
-                "UPDATE records SET content = ?, ttl = 3600, disabled = 0 WHERE id = ?",
-                (content, id),
-            )
-            .await?;
-        }
-        None => {
-            insert_record(conn, domain_id, name, rtype, content, 0).await?;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) enum SubdomainRecords {
     Written,
     ExternalZone,
@@ -1417,15 +1493,15 @@ pub(crate) async fn ensure_subdomain_records(
     }
     let existing_a: Vec<String> = conn
         .exec(
-            "SELECT content FROM records WHERE domain_id = ? AND name = ? AND type = 'A' AND disabled = 0",
+            "SELECT content FROM records WHERE domain_id = ? AND name = ? AND type = 'A' AND COALESCE(disabled, 0) = 0",
             (zone_id, &domain_norm),
         )
         .await?;
     if !existing_a.is_empty() && !existing_a.iter().any(|ip| Some(ip) == v4.as_ref()) {
         return Ok(SubdomainRecords::PointsElsewhere(existing_a.join(", ")));
     }
-    if let Some(ip) = &v4 {
-        upsert_record_basic(&mut conn, zone_id, &domain_norm, "A", ip).await?;
+    if let Some(ip) = v4.as_ref().filter(|_| existing_a.is_empty()) {
+        insert_record(&mut conn, zone_id, &domain_norm, "A", ip, 0).await?;
     }
     if let Some(ip6) = &v6 {
         let stored = stored_ipv6(&mut conn, zone_id).await?;
@@ -1949,6 +2025,61 @@ fn spf_terms(content: &str) -> Option<(Vec<String>, bool)> {
     Some((text.split_whitespace().map(str::to_string).collect(), quoted))
 }
 
+fn spf_ip_term(term: &str, kind: &str) -> bool {
+    spf_unqualified(term).to_ascii_lowercase().starts_with(kind)
+}
+
+fn spf_insert(terms: &mut Vec<String>, at: Option<usize>, term: String) {
+    let after_ip = terms
+        .iter()
+        .rposition(|t| spf_ip_term(t, "ip4:") || spf_ip_term(t, "ip6:"))
+        .map(|i| i + 1);
+    let all = terms
+        .iter()
+        .position(|t| spf_unqualified(t).eq_ignore_ascii_case("all"))
+        .unwrap_or(terms.len());
+    let at = at.or(after_ip).unwrap_or(terms.len()).min(all);
+    terms.insert(at.max(1).min(terms.len()), term);
+}
+
+fn written_by_the_panel(terms: &[String]) -> bool {
+    let [first, mx, rest @ .., all] = terms else {
+        return false;
+    };
+    let ips = |kind: &str| rest.iter().filter(|t| t.starts_with(kind)).count();
+    first == "v=spf1"
+        && mx == "mx"
+        && all == "-all"
+        && ips("ip4:") <= 1
+        && ips("ip6:") <= 1
+        && ips("ip4:") + ips("ip6:") == rest.len()
+}
+
+fn spf_for_server(content: &str, own: &OwnAddrs, ipv6: SpfIpv6) -> Option<String> {
+    let (terms, quoted) = spf_terms(content)?;
+    let mut out = terms.clone();
+    let v4 = own.v4.as_deref().filter(|ip| crate::server_ip::is_public_v4(ip));
+    let v6 = own.v6.as_deref().filter(|_| ipv6 == SpfIpv6::Add);
+    if written_by_the_panel(&terms) {
+        out.retain(|t| !(v4.is_some() && t.starts_with("ip4:") || v6.is_some() && t.starts_with("ip6:")));
+    }
+    if let Some(ip) = v4 {
+        let named = [format!("ip4:{ip}"), format!("ip4:{ip}/32")];
+        if !out.iter().any(|t| named.iter().any(|n| t.trim_start_matches('+').eq_ignore_ascii_case(n))) {
+            let before_ip6 = out.iter().position(|t| spf_ip_term(t, "ip6:"));
+            spf_insert(&mut out, before_ip6, format!("ip4:{ip}"));
+        }
+    }
+    let text = txt_content(&out.join(" "), quoted);
+    let new = match (ipv6, v6) {
+        (SpfIpv6::Add, Some(target)) => spf_with_ip6(&text, target, &own.own_v6)?,
+        (SpfIpv6::Remove, _) => spf_without_ip6(&text, &own.own_v6)?,
+        _ => text,
+    };
+    let same = spf_terms(&new).is_some_and(|(new, _)| new == terms);
+    Some(if same { content.to_string() } else { new })
+}
+
 pub(crate) fn spf_with_ip6(content: &str, target: &str, own: &[String]) -> Option<String> {
     let (terms, quoted) = spf_terms(content)?;
     let mut out: Vec<String> = Vec::new();
@@ -1967,21 +2098,7 @@ pub(crate) fn spf_with_ip6(content: &str, target: &str, own: &[String]) -> Optio
         out.push(t.clone());
     }
     if !have {
-        let after_ip = out
-            .iter()
-            .rposition(|t| {
-                let t = spf_unqualified(t).to_ascii_lowercase();
-                t.starts_with("ip4:") || t.starts_with("ip6:")
-            })
-            .map(|i| i + 1);
-        let all = out
-            .iter()
-            .position(|t| spf_unqualified(t).eq_ignore_ascii_case("all"));
-        let mut at = replaced_at.or(after_ip).unwrap_or(out.len());
-        if let Some(all) = all {
-            at = at.min(all);
-        }
-        out.insert(at.max(1).min(out.len()), format!("ip6:{target}"));
+        spf_insert(&mut out, replaced_at, format!("ip6:{target}"));
     }
     Some(if out == terms {
         content.to_string()
@@ -2074,15 +2191,6 @@ pub(crate) fn removes_ipv6(stored: Option<bool>) -> bool {
     stored == Some(false)
 }
 
-pub(crate) fn spf_own_ip6(content: &str, own: &[String]) -> Option<String> {
-    let (terms, _) = spf_terms(content)?;
-    terms.iter().find(|t| own_ip6_term(t, own)).and_then(|t| {
-        let t = t.strip_prefix('+').unwrap_or(t);
-        let arg = t.get(4..)?;
-        crate::server_ip::parse_ipv6(arg.strip_suffix("/128").unwrap_or(arg))
-    })
-}
-
 pub(crate) async fn apply_ipv6<Q: Queryable>(
     q: &mut Q,
     domain_id: u32,
@@ -2168,6 +2276,22 @@ pub(crate) async fn own_addrs(state: &AppState) -> OwnAddrs {
     own_addrs_from(&facts6, &facts4)
 }
 
+pub(crate) async fn own_addrs_moving(state: &AppState) -> OwnAddrs {
+    let mut own = own_addrs(state).await;
+    own.also_v6(crate::handlers::ipv6::address_in_dns(&state.panel_db));
+    own
+}
+
+impl OwnAddrs {
+    pub(crate) fn also_v6(&mut self, addrs: impl IntoIterator<Item = String>) {
+        for a in addrs {
+            if !self.own_v6.contains(&a) {
+                self.own_v6.push(a);
+            }
+        }
+    }
+}
+
 pub(crate) fn own_addrs_from(
     facts6: &crate::server_ip::Ipv6Facts,
     facts4: &crate::server_ip::Ipv4Facts,
@@ -2188,12 +2312,14 @@ pub(crate) fn own_addrs_from(
 }
 
 pub(crate) async fn own_ipv6s_quick(panel_db: &crate::db::PanelDb) -> Vec<String> {
-    crate::server_ip::Ipv6Facts {
+    let mut own = crate::server_ip::Ipv6Facts {
         on_interfaces: crate::server_ip::ipv6s_on_interfaces().await,
         setting: crate::server_ip::ipv6_setting(panel_db),
         ..Default::default()
     }
-    .own()
+    .own();
+    own.extend(crate::handlers::ipv6::address_in_dns(panel_db).filter(|a| !own.contains(a)));
+    own
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2415,13 +2541,22 @@ pub(crate) async fn move_zones_ipv6(
 #[cfg(test)]
 mod tests {
     use super::{
+        is_standard_record, plan_mx, shortened, spf_for_server, MxPlan, SpfIpv6,
         format_spf, ipv6_enabled, is_own_address, judge_public_dns, plan_ipv6, removes_ipv6,
-        spf_names_ip6, spf_own_ip6, spf_with_ip6, spf_without_ip6, txt_content, txt_has_prefix,
+        spf_names_ip6, spf_with_ip6, spf_without_ip6, txt_content, txt_has_prefix,
         txt_text, Ipv6Plan, OwnAddrs, ZoneRec,
     };
 
     fn list(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_replaced_record_is_reported_with_its_old_value() {
+        let label = || "A mail.example.com".to_string();
+        assert_eq!(super::updated_label(label(), Some("203.0.113.9"), "203.0.113.5"), "A mail.example.com (was 203.0.113.9)");
+        assert_eq!(super::updated_label(label(), Some("203.0.113.5"), "203.0.113.5"), "A mail.example.com");
+        assert_eq!(super::updated_label(label(), None, "203.0.113.5"), "A mail.example.com");
     }
 
     #[test]
@@ -2689,6 +2824,81 @@ mod tests {
     }
 
     #[test]
+    fn the_spf_record_a_person_wrote_keeps_its_terms_and_gets_this_server() {
+        let own = OwnAddrs { v4: Some("198.51.100.127".into()), own_v4: list(&["198.51.100.127"]), ..own() };
+        let v6 = own.v6.clone().unwrap();
+        let on = |spf: &str| spf_for_server(spf, &own, SpfIpv6::Add).unwrap();
+        let leave = |spf: &str| spf_for_server(spf, &own, SpfIpv6::Leave).unwrap();
+        assert_eq!(
+            leave("\"v=spf1 include:_spf.example.net ~all\""),
+            "\"v=spf1 include:_spf.example.net ip4:198.51.100.127 ~all\""
+        );
+        assert_eq!(
+            on("v=spf1 mx include:_spf.example.net ip4:203.0.113.9 ~all"),
+            format!("v=spf1 mx include:_spf.example.net ip4:203.0.113.9 ip4:198.51.100.127 ip6:{v6} ~all")
+        );
+        for same in [
+            "\"v=spf1 include:_spf.example.net ip4:198.51.100.127/32 ~all\"",
+            "\"v=spf1  mx   ip4:198.51.100.127 ?all\"",
+            "\"v=spf1 mx ip4:198.51.100.127 -all\"",
+        ] {
+            assert_eq!(leave(same), same);
+        }
+        assert_eq!(spf_for_server("\"v=spf1 exists:%{i}\\\\x -all\"", &own, SpfIpv6::Leave), None);
+        assert_eq!(
+            leave("\"v=spf1 redirect=_spf.example.net\""),
+            "\"v=spf1 redirect=_spf.example.net ip4:198.51.100.127\""
+        );
+    }
+
+    #[test]
+    fn the_spf_record_the_panel_wrote_follows_the_servers_addresses() {
+        let own = OwnAddrs { v4: Some("198.51.100.127".into()), ..own() };
+        let v6 = own.v6.clone().unwrap();
+        let old = format_spf(Some("203.0.113.9"), Some("2001:db8:9::9"));
+        assert_eq!(
+            spf_for_server(&old, &own, SpfIpv6::Add).unwrap(),
+            format_spf(Some("198.51.100.127"), Some(&v6))
+        );
+        assert_eq!(
+            spf_for_server(&format_spf(Some("203.0.113.9"), Some(&v6)), &own, SpfIpv6::Remove).unwrap(),
+            format_spf(Some("198.51.100.127"), None)
+        );
+        for unknown in [None, Some("10.0.0.5".to_string())] {
+            let own = OwnAddrs { v4: unknown, ..own.clone() };
+            let public = format_spf(Some("203.0.113.9"), None);
+            assert_eq!(spf_for_server(&public, &own, SpfIpv6::Leave).unwrap(), public);
+        }
+    }
+
+    #[test]
+    fn mail_that_arrives_elsewhere_keeps_its_mx_and_is_named() {
+        let row = |id, content: &str, off| (id, content.to_string(), off);
+        let plan = |rows: &[(u32, String, bool)]| plan_mx("example.com", rows);
+        assert_eq!(plan(&[]), (MxPlan::Add, None));
+        assert_eq!(plan(&[row(1, "Mail.example.com.", false)]), (MxPlan::Unchanged, None));
+        assert_eq!(plan(&[row(1, "mail.example.com", true)]), (MxPlan::Enable(1), None));
+        assert_eq!(plan(&[row(1, "old.example.net", true)]), (MxPlan::Add, None));
+        let (kept, note) = plan(&[row(1, "mx1.example.net", false), row(2, "mail.example.com", true)]);
+        assert_eq!(kept, MxPlan::Elsewhere);
+        assert!(note.unwrap().contains("arrives at mx1.example.net"));
+        let (kept, note) = plan(&[row(1, "mx1.example.net", false), row(2, "mail.example.com", false)]);
+        assert_eq!(kept, MxPlan::Unchanged);
+        assert!(note.unwrap().contains("also names mx1.example.net"));
+        let standard = |content| is_standard_record("example.com", "MX", content, "example.com", "ns1.x", "ns2.x", true);
+        assert!(standard("mail.example.com"));
+        assert!(!standard("mx1.example.net"));
+    }
+
+    #[test]
+    fn a_long_record_is_shortened_by_letters() {
+        let long = format!("{}é{}", "a".repeat(79), "b".repeat(5));
+        assert_eq!(shortened(&long), format!("{}é…", "a".repeat(79)));
+        let short = "é".repeat(80);
+        assert_eq!(shortened(&short), short);
+    }
+
+    #[test]
     fn only_this_servers_ip6_term_comes_and_goes_in_a_hand_edited_spf_record() {
         let own6 = vec![V6.to_string(), V6B.to_string()];
         let panel = format_spf(Some(V4), None);
@@ -2731,11 +2941,11 @@ mod tests {
     fn only_a_zone_switched_off_loses_records_to_writers_other_than_the_switch() {
         assert!(removes_ipv6(Some(false)));
         assert!(!removes_ipv6(None) && !removes_ipv6(Some(true)));
-        let own6 = vec![V6.to_string(), V6B.to_string()];
-        assert_eq!(spf_own_ip6("\"v=spf1 mx ip6:2001:DB8:1:0::2/128 -all\"", &own6).as_deref(), Some(V6B));
-        assert_eq!(spf_own_ip6("v=spf1 mx +ip6:2001:db8:1::1 -all", &own6).as_deref(), Some(V6));
-        assert_eq!(spf_own_ip6("\"v=spf1 mx ip6:2001:db8:1::/64 -all\"", &own6), None);
-        assert_eq!(spf_own_ip6("\"v=spf1 mx -all\"", &own6), None);
+        let named = "\"v=spf1 mx ip6:2001:DB8:1:0::2/128 include:_spf.example.net -all\"";
+        assert!(spf_for_server(named, &own(), SpfIpv6::Leave).unwrap().contains("ip6:2001:DB8:1:0::2/128"));
+        assert!(!spf_for_server(named, &own(), SpfIpv6::Remove).unwrap().contains("ip6:"));
+        let net = named.replace("::2/128", "::/64");
+        assert!(spf_for_server(&net, &own(), SpfIpv6::Remove).unwrap().contains("ip6:2001:DB8:1:0::/64"));
     }
 
     #[test]

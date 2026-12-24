@@ -390,7 +390,16 @@ enum Outcome {
 
 async fn run_login(task: TaskHandle, cancel: Arc<Notify>, options: Options, auth_key: Option<String>) {
     task.start();
+    let forwarded_before = fs::try_exists(FORWARDING_CONF).await.unwrap_or(true);
     let ok = login_steps(&task, &cancel, &options, auth_key.as_deref()).await;
+    if !ok && !forwarded_before {
+        let status = read_status().await;
+        if !is_logged_in(status.as_ref().and_then(|v| v["BackendState"].as_str())) {
+            let mut steps = Vec::new();
+            remove_forwarding(Path::new(FORWARDING_CONF), &mut steps).await;
+            steps.into_iter().for_each(|s| task.log(s));
+        }
+    }
     {
         let mut login = LOGIN.lock().unwrap();
         if login.as_ref().is_some_and(|l| l.task_id == task.id) {
@@ -523,6 +532,10 @@ async fn prepare_login(o: &Options, steps: &mut Vec<String>) -> AgentResult<Valu
         ensure_forwarding(steps).await?;
     }
     Ok(status)
+}
+
+fn is_logged_in(state: Option<&str>) -> bool {
+    matches!(state, Some("Running" | "NeedsMachineAuth"))
 }
 
 async fn logged_in() -> Outcome {
@@ -682,6 +695,7 @@ pub async fn logout() -> AgentResult<Json<Steps>> {
         steps.push("Stopped the login that was waiting.".into());
     }
     run_cli(&["logout".to_string()], &mut steps).await?;
+    remove_forwarding(Path::new(FORWARDING_CONF), &mut steps).await;
     if read_status().await.and_then(|v| text(&v["AuthURL"])).is_some() {
         let unit = daemon_unit().await;
         steps.push(format!("$ systemctl restart {unit} (the unused login link stops working)"));
@@ -730,11 +744,19 @@ async fn release_forwarding(steps: &mut Vec<String>) {
     if prefs.exit_node || !prefs.advertised_routes.is_empty() {
         return;
     }
-    match fs_atomic::remove_if_exists(Path::new(FORWARDING_CONF)).await {
+    remove_forwarding(Path::new(FORWARDING_CONF), steps).await;
+}
+
+async fn remove_forwarding(conf: &Path, steps: &mut Vec<String>) {
+    if !fs::try_exists(conf).await.unwrap_or(false) {
+        return;
+    }
+    match fs_atomic::remove_if_exists(conf).await {
         Ok(()) => steps.push(format!(
-            "removed {FORWARDING_CONF}; IP forwarding stays on until the next reboot"
+            "removed {}; IP forwarding stays on until the next reboot",
+            conf.display()
         )),
-        Err(e) => steps.push(format!("could not remove {FORWARDING_CONF}: {e}")),
+        Err(e) => steps.push(format!("could not remove {}: {e}", conf.display())),
     }
 }
 
@@ -1095,6 +1117,24 @@ mod tests {
         let dirs = vec![PathBuf::from("/nonexistent"), plain.clone(), bin.clone()];
         assert_eq!(find_executable(&dirs, "tailscale"), Some(bin.join("tailscale")));
         assert_eq!(find_executable(&dirs[..2], "tailscale"), None);
+    }
+
+    #[tokio::test]
+    async fn the_forwarding_file_goes_once_and_only_when_nobody_is_logged_in() {
+        for state in ["NeedsLogin", "Stopped", "NoState"] {
+            assert!(!super::is_logged_in(Some(state)), "{state}");
+        }
+        assert!(!super::is_logged_in(None));
+        assert!(super::is_logged_in(Some("Running")) && super::is_logged_in(Some("NeedsMachineAuth")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("99-forwarding.conf");
+        std::fs::write(&conf, FORWARDING).unwrap();
+        let mut steps = Vec::new();
+        super::remove_forwarding(&conf, &mut steps).await;
+        super::remove_forwarding(&conf, &mut steps).await;
+        assert!(!conf.exists());
+        assert_eq!(steps.len(), 1);
     }
 
     fn tracker() -> (tempfile::TempDir, TaskTracker) {

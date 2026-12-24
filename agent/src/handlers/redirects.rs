@@ -50,23 +50,67 @@ pub fn validate_source_path(p: &str) -> AgentResult<()> {
             "source path too long (max 512 chars)".into(),
         ));
     }
-    if !p
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '~' | '%' | '-'))
-    {
+    if !p.chars().all(is_plain) {
         return Err(AgentError::Invalid(
             "source path may only contain letters, digits and / _ . ~ % -".into(),
         ));
     }
-    if p.split('/').any(|seg| seg == "..") {
+    let decoded = decoded_path(p)?;
+    if decoded.split('/').any(|seg| seg == "..") {
         return Err(AgentError::Invalid("source path may not contain ..".into()));
     }
-    if p.starts_with("/.well-known") {
+    if decoded.starts_with("/.well-known") {
         return Err(AgentError::Invalid(
             "/.well-known is reserved for Let's Encrypt validation".into(),
         ));
     }
     Ok(())
+}
+
+fn is_plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '~' | '%' | '-')
+}
+
+fn decoded_path(p: &str) -> AgentResult<String> {
+    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16)).map(|d| d as u8);
+    let bytes = p.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push(high * 16 + low);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .ok()
+        .filter(|d| !d.chars().any(char::is_control))
+        .ok_or_else(|| {
+            AgentError::Invalid(format!(
+                "the source path {p} has a % code that is not a letter or a sign a web address can have"
+            ))
+        })
+}
+
+fn quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn regex_escaped(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\.+*?()|[]{}^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub fn validate_target_url(t: &str) -> AgentResult<()> {
@@ -121,16 +165,21 @@ fn validate_code(code: u16) -> AgentResult<()> {
 }
 
 pub fn render(domain: &str, rules: &[RedirectRule]) -> AgentResult<String> {
-    let mut exact: Vec<&RedirectRule> = Vec::new();
-    let mut prefix: Vec<&RedirectRule> = Vec::new();
+    let mut exact: Vec<(String, &RedirectRule)> = Vec::new();
+    let mut prefix: Vec<(String, &RedirectRule)> = Vec::new();
     let mut seen: Vec<(String, String)> = Vec::new();
     for r in rules {
         validate_source_path(&r.source_path)?;
         validate_target_url(&r.target_url)?;
         validate_code(r.code)?;
+        let decoded = decoded_path(&r.source_path)?;
+        let source = match r.match_mode.as_str() {
+            "prefix" => prefix_source(&decoded).to_string(),
+            _ => decoded,
+        };
         match r.match_mode.as_str() {
-            "exact" => exact.push(r),
-            "prefix" => prefix.push(r),
+            "exact" => exact.push((source.clone(), r)),
+            "prefix" => prefix.push((source.clone(), r)),
             other => {
                 return Err(AgentError::Invalid(format!(
                     "match_mode must be 'exact' or 'prefix' (got '{other}')"
@@ -143,11 +192,7 @@ pub fn render(domain: &str, rules: &[RedirectRule]) -> AgentResult<String> {
                 r.match_mode, r.source_path, r.target_url
             )));
         }
-        let source = match r.match_mode.as_str() {
-            "prefix" => prefix_source(&r.source_path),
-            _ => r.source_path.as_str(),
-        };
-        let key = (r.match_mode.clone(), source.to_string());
+        let key = (r.match_mode.clone(), source);
         if seen.contains(&key) {
             return Err(AgentError::Invalid(format!(
                 "duplicate {} redirect for {}",
@@ -156,32 +201,26 @@ pub fn render(domain: &str, rules: &[RedirectRule]) -> AgentResult<String> {
         }
         seen.push(key);
     }
-    prefix.sort_by(|a, b| {
-        b.source_path
-            .len()
-            .cmp(&a.source_path.len())
-            .then_with(|| a.source_path.cmp(&b.source_path))
-    });
+    prefix.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
     let mut out = String::new();
     out.push_str(&format!("# vps-redirects:{domain}\n"));
     out.push_str(
         "# Managed by vps-panel (Redirects page). Rebuilt on every change - do not edit by hand.\n",
     );
-    for r in exact {
+    for (source, r) in exact {
         out.push_str(&format!(
             "\n# id={} exact {} {} -> {}\n",
             r.id, r.code, r.source_path, r.target_url
         ));
         out.push_str(&format!(
             "location = {} {{ return {} \"{}\"; }}\n",
-            r.source_path,
+            if source.chars().all(is_plain) { source } else { quoted(&source) },
             r.code,
             with_request_query(&r.target_url)
         ));
     }
-    for r in prefix {
-        let src = prefix_source(&r.source_path);
+    for (src, r) in prefix {
         let dest = with_request_query(&format!("{}/$1", r.target_url.trim_end_matches('/')));
         out.push_str(&format!(
             "\n# id={} prefix {} {} -> {}\n",
@@ -193,9 +232,10 @@ pub fn render(domain: &str, rules: &[RedirectRule]) -> AgentResult<String> {
                 r.code
             ));
         } else {
-            let esc = src.replace('.', "\\.");
+            let pattern = format!("^{}(?:/(.*))?$", regex_escaped(&src));
+            let pattern = if src.chars().all(is_plain) { pattern } else { quoted(&pattern) };
             out.push_str(&format!(
-                "location ~ ^{esc}(?:/(.*))?$ {{ return {} \"{dest}\"; }}\n",
+                "location ~ {pattern} {{ return {} \"{dest}\"; }}\n",
                 r.code
             ));
         }
@@ -244,10 +284,12 @@ fn loops_back(domain: &str, r: &RedirectRule) -> bool {
     let Some(path) = same_site_path(domain, &r.target_url) else {
         return false;
     };
+    let decoded = |p: &str| decoded_path(p).unwrap_or_else(|_| p.to_string());
+    let (path, source) = (decoded(path), decoded(&r.source_path));
     if r.match_mode == "exact" {
-        return path == r.source_path;
+        return path == source;
     }
-    let source = prefix_source(&r.source_path);
+    let source = prefix_source(&source);
     let path = path.trim_end_matches('/');
     path == source || path.starts_with(&format!("{source}/"))
 }
@@ -334,7 +376,7 @@ pub async fn put(
     if !is_safe_subdomain(&domain) {
         return Err(AgentError::Invalid("invalid domain".into()));
     }
-    if !state.config.panel_host.is_empty() && domain == state.config.panel_host {
+    if domain == crate::server_ip::panel_host_now(&state.config.panel_host).await {
         return Err(AgentError::Conflict(
             "refusing to add redirects to the panel host vhost".into(),
         ));
@@ -480,6 +522,41 @@ mod tests {
     fn escapes_dots_in_prefix_sources() {
         let out = render("example.com", &[rule(1, "/v1.0", "/v2", 301, "prefix")]).unwrap();
         assert!(out.contains("location ~ ^/v1\\.0(?:/(.*))?$"));
+    }
+
+    #[test]
+    fn percent_codes_become_the_letters_nginx_compares_with() {
+        let out = render(
+            "example.com",
+            &[
+                rule(1, "/stara%20stranica", "/nova", 301, "exact"),
+                rule(2, "/%C5%A1kola", "/skola", 301, "exact"),
+                rule(3, "/a%20%28b%29%2B%22", "/x", 301, "exact"),
+                rule(4, "/100%", "/all", 301, "exact"),
+            ],
+        )
+        .unwrap();
+        assert!(out.contains("location = \"/stara stranica\" { return 301"), "{out}");
+        assert!(out.contains("location = \"/\u{161}kola\" { return 301"), "{out}");
+        assert!(out.contains("location = \"/a (b)+\\\"\" { return 301"), "{out}");
+        assert!(out.contains("location = /100% { return 301"), "{out}");
+
+        let out = render("example.com", &[rule(1, "/a%20%28b%29.c", "/x", 301, "prefix")]).unwrap();
+        assert!(out.contains(r#"location ~ "^/a \\(b\\)\\.c(?:/(.*))?$" { return 301"#), "{out}");
+    }
+
+    #[test]
+    fn a_decoded_path_follows_the_same_rules() {
+        for src in ["/a/%2e%2e/b", "/%2ewell-known/x", "/a%0Ab", "/a%00", "/a%ff"] {
+            assert!(render("example.com", &[rule(1, src, "/x", 301, "exact")]).is_err(), "{src}");
+        }
+        assert!(render(
+            "example.com",
+            &[rule(1, "/a%62", "/x", 301, "exact"), rule(2, "/ab", "/y", 301, "exact")]
+        )
+        .is_err());
+        assert!(render("example.com", &[rule(1, "/a%62", "/ab", 301, "exact")]).is_err());
+        assert!(render("example.com", &[rule(1, "/shop", "/sh%6Fp/new", 301, "prefix")]).is_err());
     }
 
     #[test]

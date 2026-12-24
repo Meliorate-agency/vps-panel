@@ -47,6 +47,7 @@ Every privacy setting starts at the behaviour the panel had before the settings 
 | Notification channels: email addresses, webhook URLs, Telegram user IDs and bot tokens | `notifications` | Until the channel is removed. |
 | Settings that name people: the SSL contact email (`panel.acme_email`), the sender of notification email (`notifications.email_from`), trusted IP addresses (`panel.ip_allowlist`), the panel access list | `settings` | Until changed. |
 | My Networks: the name, URL and public key of every server in your networks, when each was last heard from, its uptime, load, memory and disk use, and whether its MCP endpoint is on (and read-only or full) | `networks`, `network_members`, `network_invites` | Until the network is deleted or the server leaves it. The final member list of a network this server deleted (`networks_dissolved`): 90 days. |
+| The address that opened a snapshot link or pulled an app transfer | `snapshot_links` | A week after the link ended. The row without the address stays. |
 
 The panel keeps nothing about you in the browser beyond the two sign-in cookies (see [Cookies](#cookies)).
 
@@ -214,7 +215,7 @@ For each source it shows how many records match and up to 20 of them, newest fir
 
 **Erase** works on the sources you tick that are erasable:
 
-- **nginx's access and error logs** (`nginx_access`, `nginx_error`): the value is replaced inside each line and the rest of the line stays: an IP address becomes its masked form (203.0.113.0), an email address becomes `[erased]`. Each file that holds it is rewritten, a `.gz` unpacked and packed again; the log nginx is writing to is swapped for the corrected copy and nginx is told to reopen it, so no line written meanwhile is lost. One erase runs at a time. It starts no new file after 120 seconds and gives up on the file it is rewriting after 240 seconds, which then stays exactly as it was; run the erase again to go on.
+- **nginx's access and error logs** (`nginx_access`, `nginx_error`): the value is replaced inside each line and the rest of the line stays: an IP address becomes its masked form (203.0.113.0), an email address becomes `[erased]`. Each file that holds it is rewritten, a `.gz` unpacked and packed again; the log nginx is writing to is swapped for the corrected copy and nginx is told to reopen it, so no line written meanwhile is lost. One erase runs at a time. It starts no new file after 120 seconds and gives up on the file it is rewriting after 240 seconds, which then stays exactly as it was; run the erase again to go on: rotated files that are done and unchanged are skipped. A log that is a link to a file in another place is named in the result and not read or changed.
 - **Task logs** (`task_logs`): the same replacement in the logs of finished tasks. A task that is still running is left alone; erase again when it has finished.
 - **Panel sign-in records** (`panel_logins`): the records are deleted. That includes the address's recent failed attempts, so the sign-in limiter no longer counts them. Two-factor code attempts are recorded under `totp:<email>`; a search by email address or by IP address finds them too.
 - **Panel audit log** (`panel_audit`): the value is replaced inside the entries (an IP address by its masked form, an email address by `[erased]`), and the entries stay.

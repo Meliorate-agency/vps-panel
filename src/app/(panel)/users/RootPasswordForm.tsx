@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import styles from "@/components/page.module.css";
+import { useDialogBusy } from "@/components/FormDialogButton/dialogBusy";
 import { useFormActionState } from "@/lib/useFormActionState";
 
 type Result = { ok: true } | { ok: false; error: string };
@@ -18,6 +19,7 @@ export default function RootPasswordForm({
     null,
     formRef,
   );
+  useDialogBusy(pending);
 
   useEffect(() => {
     if (state?.ok === true) {

@@ -203,8 +203,31 @@ fn email_spellings(email: &str) -> Vec<String> {
     out
 }
 
-fn v6_expanded(v6: &Ipv6Addr) -> String {
-    v6.segments().iter().map(|g| format!("{g:04x}")).collect::<Vec<_>>().join(":")
+fn v6_pattern(v6: &Ipv6Addr) -> String {
+    const SEP: &str = r"(?:\:|\%3a)";
+    let groups = v6.segments();
+    let hex = |g: u16| match format!("{g:x}") {
+        s if s.len() < 4 => format!("0{{0,{}}}{s}", 4 - s.len()),
+        s => s,
+    };
+    let mut full: Vec<(String, bool)> = groups.iter().map(|&g| (hex(g), g == 0)).collect();
+    let [.., a, b, c, d] = v6.octets();
+    let mut dotted = full[..6].to_vec();
+    dotted.push((format!(r"{a}\.{b}\.{c}\.{d}"), false));
+    let mut spellings = Vec::new();
+    for units in [&mut full, &mut dotted] {
+        let join = |part: &[(String, bool)]| part.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>().join(SEP);
+        spellings.push(join(units));
+        for from in 0..units.len() {
+            for to in from + 1..=units.len() {
+                if !units[to - 1].1 {
+                    break;
+                }
+                spellings.push(format!("{}{SEP}{SEP}{}", join(&units[..from]), join(&units[to..])));
+            }
+        }
+    }
+    format!("(?:{})(?![0-9a-f])", spellings.join("|"))
 }
 
 fn pcre_escape(s: &str) -> String {
@@ -325,7 +348,7 @@ impl Subject {
     fn journal_pattern(&self) -> String {
         let spellings = match (&self.kind, self.ip) {
             (Kind::Email, _) => email_spellings(&self.value),
-            (_, Some(IpAddr::V6(v6))) => vec![v6.to_string(), v6_expanded(&v6)],
+            (_, Some(IpAddr::V6(v6))) => return v6_pattern(&v6),
             _ => vec![self.value.clone()],
         };
         let escaped: Vec<String> = spellings.iter().map(|s| pcre_escape(s)).collect();
@@ -333,38 +356,54 @@ impl Subject {
     }
 }
 
-fn v4_bounds(hay: &[u8], s: usize, e: usize) -> bool {
-    let before = s == 0 || !(hay[s - 1].is_ascii_alphanumeric() || hay[s - 1] == b'.');
-    let after = match hay.get(e) {
-        None => true,
-        Some(b) if b.is_ascii_alphanumeric() => false,
-        Some(b'.') => !hay.get(e + 1).is_some_and(|c| c.is_ascii_digit()),
-        Some(_) => true,
-    };
-    before && after
-}
-
 fn hex_val(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
 
+fn hex_pair(hay: &[u8], at: usize) -> Option<u8> {
+    Some(hex_val(*hay.get(at)?)? * 16 + hex_val(*hay.get(at + 1)?)?)
+}
+
+fn unit_at(hay: &[u8], i: usize) -> Option<(u8, usize)> {
+    let b = *hay.get(i)?;
+    let escaped = match b {
+        b'%' => hex_pair(hay, i + 1).map(|d| (d, 3)),
+        b'\\' if matches!(hay.get(i + 1), Some(b'x' | b'X')) => hex_pair(hay, i + 2).map(|d| (d, 4)),
+        _ => None,
+    };
+    Some(escaped.unwrap_or((b, 1)))
+}
+
+fn unit_before(hay: &[u8], s: usize) -> Option<(u8, usize)> {
+    for width in [4, 3] {
+        if let Some(at) = s.checked_sub(width) {
+            if let Some((b, w)) = unit_at(hay, at).filter(|(_, w)| *w == width) {
+                return Some((b, s - w));
+            }
+        }
+    }
+    let at = s.checked_sub(1)?;
+    Some((hay[at], at))
+}
+
+fn dot_then(hay: &[u8], e: usize, more: fn(&u8) -> bool) -> bool {
+    unit_at(hay, e).is_some_and(|(b, w)| b == b'.' && unit_at(hay, e + w).is_some_and(|(c, _)| more(&c)))
+}
+
+fn v4_bounds(hay: &[u8], s: usize, e: usize) -> bool {
+    let before = unit_before(hay, s).is_none_or(|(b, _)| !(b.is_ascii_alphanumeric() || b == b'.'));
+    let after = unit_at(hay, e).is_none_or(|(b, _)| !b.is_ascii_alphanumeric());
+    before && after && !dot_then(hay, e, u8::is_ascii_digit)
+}
+
 fn email_bounds(hay: &[u8], s: usize, e: usize) -> bool {
-    let before = if s == 0 {
-        true
-    } else {
-        let escaped = (s >= 3 && hay[s - 3] == b'%')
-            .then(|| Some(hex_val(hay[s - 2])? * 16 + hex_val(hay[s - 1])?))
-            .flatten();
-        let b = escaped.unwrap_or(hay[s - 1]);
-        !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
-    };
-    let after = match hay.get(e) {
+    let before = match unit_before(hay, s) {
         None => true,
-        Some(b) if b.is_ascii_alphanumeric() || *b == b'-' => false,
-        Some(b'.') => !hay.get(e + 1).is_some_and(|c| c.is_ascii_alphanumeric()),
-        Some(_) => true,
+        Some((b'\'', at)) => !unit_before(hay, at).is_some_and(|(b, _)| b.is_ascii_alphanumeric()),
+        Some((b, _)) => !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')),
     };
-    before && after
+    let after = unit_at(hay, e).is_none_or(|(b, _)| !(b.is_ascii_alphanumeric() || b == b'-'));
+    before && after && !dot_then(hay, e, u8::is_ascii_alphanumeric)
 }
 
 fn is_v6_byte(b: u8) -> bool {
@@ -372,34 +411,42 @@ fn is_v6_byte(b: u8) -> bool {
 }
 
 fn next_v6(hay: &[u8], from: usize, want: &Ipv6Addr) -> Option<(usize, usize)> {
+    const MAX_UNITS: usize = 64;
+    let mut text = [0u8; MAX_UNITS];
+    let mut ends = [(0usize, 0usize); MAX_UNITS];
     let mut i = from;
-    while i < hay.len() {
-        if !is_v6_byte(hay[i]) {
-            i += 1;
+    while let Some((b, w)) = unit_at(hay, i) {
+        if !is_v6_byte(b) {
+            i += w;
             continue;
         }
-        let start = i;
         let mut colons = 0;
-        while i < hay.len() && is_v6_byte(hay[i]) {
-            colons += usize::from(hay[i] == b':');
-            i += 1;
+        let mut len = 0;
+        while let Some((b, w)) = unit_at(hay, i).filter(|(b, _)| is_v6_byte(*b)) {
+            if len < MAX_UNITS {
+                text[len] = b;
+                ends[len] = (i, i + w);
+            }
+            len += 1;
+            colons += usize::from(b == b':');
+            i += w;
         }
-        if colons < 2 {
+        if colons < 2 || len > MAX_UNITS {
             continue;
         }
-        let (mut s, mut e) = (start, i);
-        while e > s && (hay[e - 1] == b'.' || (hay[e - 1] == b':' && e - s >= 2 && hay[e - 2] != b':')) {
+        let (mut s, mut e) = (0, len);
+        while e > s && (text[e - 1] == b'.' || (text[e - 1] == b':' && e - s >= 2 && text[e - 2] != b':')) {
             e -= 1;
         }
-        while e > s && (hay[s] == b'.' || (hay[s] == b':' && e - s >= 2 && hay[s + 1] != b':')) {
+        while e > s && (text[s] == b'.' || (text[s] == b':' && e - s >= 2 && text[s + 1] != b':')) {
             s += 1;
         }
         if e - s < 2 || e - s > 45 {
             continue;
         }
-        let parsed = std::str::from_utf8(&hay[s..e]).ok().and_then(|t| t.parse::<Ipv6Addr>().ok());
+        let parsed = std::str::from_utf8(&text[s..e]).ok().and_then(|t| t.parse::<Ipv6Addr>().ok());
         if parsed.as_ref() == Some(want) {
-            return Some((s, e));
+            return Some((ends[s].0, ends[e - 1].1));
         }
     }
     None
@@ -430,6 +477,7 @@ enum Packed {
     Plain,
     Gzip,
     Other,
+    Linked,
 }
 
 #[derive(Clone, Debug)]
@@ -486,9 +534,13 @@ fn list_logs(dir: &Path, names: Names, want: &dyn Fn(&str) -> bool) -> io::Resul
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-        if !meta.is_file() {
+        let packed = if meta.is_file() {
+            packed
+        } else if meta.is_symlink() && links_elsewhere(dir, &entry.path(), names) {
+            Packed::Linked
+        } else {
             continue;
-        }
+        };
         out.push(LogFile {
             path: entry.path(),
             name,
@@ -499,6 +551,18 @@ fn list_logs(dir: &Path, names: Names, want: &dyn Fn(&str) -> bool) -> io::Resul
     out.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
     Ok(out)
 }
+
+fn links_elsewhere(dir: &Path, link: &Path, names: Names) -> bool {
+    let Ok(target) = std::fs::canonicalize(link) else { return false };
+    if !target.is_file() {
+        return false;
+    }
+    let listed_here = std::fs::canonicalize(dir).is_ok_and(|d| target.parent() == Some(d.as_path()))
+        && target.file_name().is_some_and(|n| log_name(&n.to_string_lossy(), names).is_some());
+    !listed_here
+}
+
+const LINKED: &str = "is a link to a file in another place, which is not read or changed here";
 
 fn is_error_log(base: &str) -> bool {
     base.contains("error")
@@ -620,6 +684,9 @@ fn read_log(
     bytes_left: &mut u64,
     f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
 ) -> Result<End, String> {
+    if file.packed == Packed::Linked {
+        return Err(LINKED.into());
+    }
     let src = open_log(&file.path).map_err(|e| e.to_string())?;
     read_opened(src, file.packed, deadline, bytes_left, f)
 }
@@ -651,6 +718,7 @@ fn read_opened(
             Ok(end)
         }
         Packed::Other => Err("is compressed in a format that is not read here".into()),
+        Packed::Linked => Err(LINKED.into()),
     }
 }
 
@@ -752,16 +820,24 @@ fn erase_in_files(dir: &Path, files: &[LogFile], subj: &Subject, limits: &EraseL
         return done;
     }
     inplace::remove_stale_copies(dir);
+    let mut checked = Checked::of(subj);
+    let mut complete = true;
     for (i, file) in files.iter().enumerate() {
+        let before = stamp(&file.path);
+        if checked.holds(file, before) {
+            continue;
+        }
         if Instant::now() >= limits.soft {
             done.problems.push(format!(
                 "stopped at the time limit with {} files not looked at; run the erase again to go on",
-                files.len() - i
+                files[i..].iter().filter(|f| !checked.holds(f, stamp(&f.path))).count()
             ));
+            complete = false;
             break;
         }
         match inplace::rewrite(file, subj, limits) {
             Ok(r) => {
+                checked.add(file, if r.changed > 0 { stamp(&file.path) } else { before });
                 done.changed += r.changed;
                 done.files += u64::from(r.changed > 0);
                 done.notes.extend(r.note);
@@ -769,7 +845,60 @@ fn erase_in_files(dir: &Path, files: &[LogFile], subj: &Subject, limits: &EraseL
             Err(why) => done.problems.push(why),
         }
     }
+    if complete {
+        for file in files {
+            checked.files.remove(&file.path);
+        }
+    }
+    checked.keep(subj);
     done
+}
+
+type Stamp = (u64, u64, u64, i64, i64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+const CHECKED_SUBJECTS: usize = 8;
+static CHECKED: std::sync::Mutex<Vec<(String, Checked)>> = std::sync::Mutex::new(Vec::new());
+
+#[derive(Default)]
+struct Checked {
+    files: std::collections::HashMap<PathBuf, Stamp>,
+}
+
+impl Checked {
+    fn of(subj: &Subject) -> Checked {
+        let mut all = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        match all.iter().position(|(value, _)| *value == subj.value) {
+            Some(i) => all.remove(i).1,
+            None => Checked::default(),
+        }
+    }
+
+    fn holds(&self, file: &LogFile, now: Option<Stamp>) -> bool {
+        now.is_some() && self.files.get(&file.path) == now.as_ref()
+    }
+
+    fn add(&mut self, file: &LogFile, stamp: Option<Stamp>) {
+        let live = log_name(&file.name, Names::AnyLog).is_none_or(|(base, _)| base == file.name);
+        if let Some(stamp) = stamp.filter(|_| !live) {
+            self.files.insert(file.path.clone(), stamp);
+        }
+    }
+
+    fn keep(self, subj: &Subject) {
+        if self.files.is_empty() {
+            return;
+        }
+        let mut all = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() >= CHECKED_SUBJECTS {
+            all.remove(0);
+        }
+        all.push((subj.value.clone(), self));
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -814,6 +943,9 @@ mod inplace {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') && name.contains(COPY_MARK) && !followed.contains(&entry.path()) {
+                if let Some(id) = id_of_path(&entry.path()) {
+                    ask_to_reopen(&writers_of(id));
+                }
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -947,6 +1079,15 @@ mod inplace {
         }
     }
 
+    pub(super) fn keep_as_log(copy: &Path, of: &Path, name: &str) -> PathBuf {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let kept = of.with_file_name(format!("{name}.kept-{}", &id[..12]));
+        match std::fs::rename(copy, &kept) {
+            Ok(()) => kept,
+            Err(_) => copy.to_path_buf(),
+        }
+    }
+
     impl Drop for Copy {
         fn drop(&mut self) {
             if !self.keep {
@@ -982,6 +1123,9 @@ mod inplace {
     pub(super) fn rewrite(file: &LogFile, subj: &Subject, limits: &EraseLimits) -> Result<Rewritten, String> {
         let name = &file.name;
         let fail = |e: io::Error| format!("{name}: {e}");
+        if file.packed == Packed::Linked {
+            return Err(format!("{name} {LINKED}"));
+        }
         if file.packed == Packed::Other {
             return Err(format!("{name} is compressed in a format that cannot be rewritten here"));
         }
@@ -1064,7 +1208,7 @@ mod inplace {
                 copy.keep = true;
                 return Err(format!(
                     "{name} was rotated while it was being rewritten and could not be put back ({e}); its content is in {}",
-                    copy.path.display()
+                    keep_as_log(&copy.path, &file.path, name).display()
                 ));
             }
             if let Ok(copy_id) = id_of(&copy.file) {
@@ -1319,7 +1463,7 @@ mod inplace {
                 copy.keep = true;
                 return Err(format!(
                     "{name} was rotated while it was being rewritten and could not be put back ({e}); its content is in {}",
-                    copy.path.display()
+                    keep_as_log(&copy.path, &file.path, name).display()
                 ));
             }
             return Err(rotated(name));
@@ -1329,6 +1473,22 @@ mod inplace {
 }
 
 static ERASE_RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) async fn leftover_copies_loop() {
+    loop {
+        let _ = tokio::task::spawn_blocking(|| remove_leftover_copies(Path::new(NGINX_LOG_DIR))).await;
+        tokio::time::sleep(Duration::from_secs(86_400)).await;
+    }
+}
+
+fn remove_leftover_copies(dir: &Path) {
+    let _one_at_a_time = match ERASE_RUNNING.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    inplace::remove_stale_copies(dir);
+}
 
 fn erased_files_outcome(id: &str, subj: &Subject, done: ErasedFiles) -> EraseOutcome {
     let mut detail = if done.changed == 0 {
@@ -1674,7 +1834,10 @@ async fn search_fail2ban(subj: &Subject) -> SubjectSource {
     .await;
     match live {
         Ok(Ok(banned)) => jails.extend(banned.into_iter().map(|j| (j, vec!["banned now".to_string()]))),
-        Ok(Err(_)) => problems.push("fail2ban is not running, so its current bans could not be read".into()),
+        Ok(Err(_)) => {
+            s.truncated = true;
+            problems.push("fail2ban is not running, so its current bans could not be read".into());
+        }
         Err(_) => {
             s.truncated = true;
             problems.push("fail2ban did not answer in time, so its current bans could not be read".into());
@@ -1699,7 +1862,10 @@ async fn search_fail2ban(subj: &Subject) -> SubjectSource {
                 }
             }
         }
-        _ => problems.push("fail2ban's database could not be read".into()),
+        _ => {
+            s.truncated = true;
+            problems.push("fail2ban's database could not be read".into());
+        }
     }
 
     s.count = jails.len() as u64;
@@ -2125,7 +2291,7 @@ fn file_source(mut s: SubjectSource, dir: Option<&Path>, listed: io::Result<Vec<
     s
 }
 
-fn search_nginx(dir: &Path, subj: &Subject, masking: bool, deadline: Instant) -> Vec<SubjectSource> {
+fn search_nginx(dir: &Path, subj: &Subject, masking: bool, deadline: impl Fn() -> Instant) -> Vec<SubjectSource> {
     let mut out = Vec::new();
     for errors in [false, true] {
         let mut s = if errors {
@@ -2164,7 +2330,7 @@ fn search_nginx(dir: &Path, subj: &Subject, masking: bool, deadline: Instant) ->
         }
         let listed = nginx_logs(dir, errors);
         let hits = match &listed {
-            Ok(files) => search_files(files, subj, deadline, SEARCH_MAX_BYTES),
+            Ok(files) => search_files(files, subj, deadline(), SEARCH_MAX_BYTES),
             Err(_) => FileHits::default(),
         };
         out.push(file_source(s, Some(dir), listed, hits));
@@ -2205,7 +2371,7 @@ pub async fn search(
     let blocking = |f: Box<dyn FnOnce() -> Vec<SubjectSource> + Send>| tokio::task::spawn_blocking(f);
     let nginx = {
         let subj = subj.clone();
-        blocking(Box::new(move || search_nginx(Path::new(NGINX_LOG_DIR), &subj, masking, limit(SEARCH_SOURCE_LIMIT))))
+        blocking(Box::new(move || search_nginx(Path::new(NGINX_LOG_DIR), &subj, masking, || limit(SEARCH_SOURCE_LIMIT))))
     };
     let system = {
         let subj = subj.clone();
@@ -2689,10 +2855,6 @@ mod tests {
         assert_eq!(pcre_escape("abcXYZ019"), "abcXYZ019");
         assert_eq!(ip("203.0.113.5").journal_pattern(), r"(?:203\.0\.113\.5)");
         assert_eq!(
-            ip("2001:db8::1").journal_pattern(),
-            r"(?:2001\:db8\:\:1|2001\:0db8\:0000\:0000\:0000\:0000\:0000\:0001)"
-        );
-        assert_eq!(
             email("jane+x@example.com").journal_pattern(),
             r"(?:jane\+x\@example\.com|jane\+x\%40example\.com|jane\%2Bx\%40example\.com)"
         );
@@ -2709,13 +2871,147 @@ mod tests {
     }
 
     #[test]
+    fn a_character_written_as_an_escape_counts_as_that_character() {
+        let jane = email("jane@example.com");
+        for hay in ["to%3Ajane@example.com", "x=%27jane%40example.com%27", r"\x22jane@example.com\x22", "'jane@example.com'"] {
+            assert!(found(&jane, hay), "{hay}");
+        }
+        for hay in ["mary%2Ejane@example.com", "%61jane@example.com", r"\x61jane@example.com", "jane@example.com%2Eau"] {
+            assert!(!found(&jane, hay), "{hay}");
+        }
+        let v4 = ip("203.0.113.5");
+        for hay in ["a%20203.0.113.5", "ip%3D203.0.113.5%26x", "%3A%3Affff%3A203.0.113.5", r"\x22203.0.113.5"] {
+            assert!(found(&v4, hay), "{hay}");
+        }
+        for hay in ["%31203.0.113.5", "%2E203.0.113.5", "203.0.113.5%31", "203.0.113.5%2E7"] {
+            assert!(!found(&v4, hay), "{hay}");
+        }
+        let v6 = ip("2001:db8::1");
+        for hay in [
+            "ip%3D2001:db8::1", "ip%3A2001:db8::1", "2001%3Adb8%3A%3A1", "%5B2001%3Adb8%3A%3A1%5D%3A443",
+            "2001%3a0db8%3a0%3a0%3a0%3a0%3a0%3a1&x", r"\x222001:db8::1\x22",
+        ] {
+            assert!(found(&v6, hay), "{hay}");
+        }
+        for hay in ["%312001:db8::1", "2001%3Adb8%3A%3A1%31", "2001:db8::1%3A2"] {
+            assert!(!found(&v6, hay), "{hay}");
+        }
+        assert_eq!(erased(&v6, "GET /?ip=2001%3Adb8%3A%3A1&n=1").0, "GET /?ip=2001:db8::&n=1");
+    }
+
+    #[test]
+    fn an_apostrophe_inside_a_name_belongs_to_the_address() {
+        let s = email("brien@example.ie");
+        assert!(!found(&s, "o'brien@example.ie"));
+        assert!(!found(&s, "o%27brien%40example.ie"));
+        assert!(found(&s, "to='brien@example.ie'"));
+        assert!(found(&email("o'brien@example.ie"), "u=o'brien%40example.ie"));
+    }
+
+    #[test]
+    fn the_journal_pattern_covers_every_spelling_of_an_ipv6_address() {
+        let pattern = |v: &str| {
+            let p = ip(v).journal_pattern().replace("(?![0-9a-f])", "(?:[^0-9a-f]|$)");
+            regex::RegexBuilder::new(&p).case_insensitive(true).build().unwrap()
+        };
+        let one = pattern("2001:db8::1");
+        for hay in [
+            "2001:db8::1", "2001:DB8:0:0:0:0:0:1", "2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::0:1",
+            "2001:db8:0:0::1", "2001:0db8::0001", "2001%3Adb8%3A%3A1", "2001:db8::0.0.0.1",
+        ] {
+            assert!(one.is_match(hay), "{hay}");
+        }
+        for hay in ["2001:db8::2", "2001:db8::10", "2001:db8:1::1"] {
+            assert!(!one.is_match(hay), "{hay}");
+        }
+        let many = pattern("2001:db8:0:0:1:0:0:1");
+        assert!(many.is_match("2001:db8::1:0:0:1") && many.is_match("2001:db8:0:0:1::1"));
+        assert!(!many.is_match("2001:db8::1:1"));
+    }
+
+    #[test]
+    fn a_log_that_is_a_link_to_another_place_is_reported() {
+        let (dir, other) = (scratch("links"), scratch("links-target"));
+        std::fs::write(dir.join("access.log"), "203.0.113.87 a\n").unwrap();
+        std::fs::write(other.join("shop.log"), "203.0.113.87 b\n").unwrap();
+        std::os::unix::fs::symlink(other.join("shop.log"), dir.join("shop.log")).unwrap();
+        std::os::unix::fs::symlink(dir.join("access.log"), dir.join("same.log")).unwrap();
+        std::os::unix::fs::symlink(other.join("none.log"), dir.join("none.log")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", dir.join("null.log")).unwrap();
+        let s = ip("203.0.113.87");
+        let files = nginx_logs(&dir, false).unwrap();
+        let mut names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["access.log", "shop.log"]);
+        let hits = search_files(&files, &s, far(), u64::MAX);
+        assert!(hits.truncated && hits.count == 1);
+        assert!(hits.problems[0].starts_with("shop.log is a link"), "{:?}", hits.problems);
+        let done = erase_in_files(&dir, &files, &s, &EraseLimits::starting_now());
+        assert_eq!((done.changed, done.problems.len()), (1, 1));
+        assert_eq!(std::fs::read_to_string(other.join("shop.log")).unwrap(), "203.0.113.87 b\n");
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn a_repeated_erase_goes_on_with_the_files_not_checked_yet() {
+        let dir = scratch("repeat");
+        for name in ["access.log", "access.log.1", "access.log.2"] {
+            std::fs::write(dir.join(name), "203.0.113.99 a\n").unwrap();
+        }
+        let s = ip("203.0.113.99");
+        let files = nginx_logs(&dir, false).unwrap();
+        let find = |n: &str| files.iter().find(|f| f.name == n).unwrap().clone();
+        let mut checked = Checked::of(&s);
+        for n in ["access.log", "access.log.1"] {
+            checked.add(&find(n), stamp(&dir.join(n)));
+        }
+        assert!(!checked.holds(&find("access.log"), stamp(&dir.join("access.log"))));
+        assert!(checked.holds(&find("access.log.1"), stamp(&dir.join("access.log.1"))));
+        checked.keep(&s);
+        let done = erase_in_files(&dir, &files, &s, &EraseLimits::starting_now());
+        assert_eq!((done.files, done.problems.len()), (2, 0));
+        let again = erase_in_files(&dir, &files, &s, &EraseLimits::starting_now());
+        assert_eq!(again.files, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copies_left_by_an_erase_that_was_cut_off_are_removed() {
+        let dir = scratch("leftover");
+        std::fs::write(dir.join(".access.log.vps-panel-erase.0123456789ab"), "203.0.113.5\n").unwrap();
+        std::fs::write(dir.join("access.log"), "x\n").unwrap();
+        for _ in 0..50 {
+            remove_leftover_copies(&dir);
+            if !dir.join(".access.log.vps-panel-erase.0123456789ab").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_that_holds_the_only_content_is_kept_under_another_name() {
+        let dir = scratch("kept-copy");
+        let copy = dir.join(".access.log.vps-panel-erase.0123456789ab");
+        std::fs::write(&copy, "a line\n").unwrap();
+        let kept = inplace::keep_as_log(&copy, &dir.join("access.log"), "access.log");
+        assert!(kept.file_name().unwrap().to_string_lossy().starts_with("access.log.kept-"));
+        inplace::remove_stale_copies(&dir);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a line\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn email_spellings_cover_query_strings() {
         assert_eq!(email_spellings("jane@example.com"), vec!["jane@example.com", "jane%40example.com"]);
         assert_eq!(
             email_spellings("jane+x@example.com"),
             vec!["jane+x@example.com", "jane+x%40example.com", "jane%2Bx%40example.com"]
         );
-        assert_eq!(v6_expanded(&"2001:db8::1".parse().unwrap()), "2001:0db8:0000:0000:0000:0000:0000:0001");
     }
 
     #[test]
@@ -2888,13 +3184,13 @@ mod tests {
         let all = hits.problems.join(" | ");
         assert!(all.contains("access.log.3.gz is not a complete gzip file"), "{all}");
         assert!(all.contains("access.log.4.zst is compressed in a format that is not read here"), "{all}");
-        let gone = search_nginx(&dir.join("missing"), &s, false, far());
+        let gone = search_nginx(&dir.join("missing"), &s, false, far);
         assert_eq!(gone.len(), 2);
         assert!(gone.iter().all(|g| g.count == 0 && !g.truncated && g.note.contains("There is no ")));
-        let masked = search_nginx(&dir, &s, true, far());
+        let masked = search_nginx(&dir, &s, true, far);
         assert!(masked[0].note.contains("mask addresses in new log lines, which then show 203.0.113.0"), "{}", masked[0].note);
-        assert!(!search_nginx(&dir, &s, false, far())[0].note.contains("mask addresses in new"));
-        assert!(!search_nginx(&dir, &email("jane@example.com"), true, far())[0].note.contains("mask addresses in new"));
+        assert!(!search_nginx(&dir, &s, false, far)[0].note.contains("mask addresses in new"));
+        assert!(!search_nginx(&dir, &email("jane@example.com"), true, far)[0].note.contains("mask addresses in new"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

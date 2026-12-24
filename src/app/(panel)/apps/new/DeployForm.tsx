@@ -6,6 +6,7 @@ import { useActionState, useEffect, useRef, useState } from "react";
 import TaskProgress from "@/components/TaskProgress/TaskProgress";
 import EnvFilesEditor from "../[name]/EnvFilesEditor";
 import styles from "@/components/page.module.css";
+import { APP_NAME_PATTERN } from "../appName";
 
 type Result = { ok: true; data?: { taskId: string } } | { ok: false; error: string };
 
@@ -50,7 +51,7 @@ export default function DeployForm({
   const pickedSlot =
     portSites.find((s) => slotKey(s) === pickedSlotKey) ?? portSites[0] ?? null;
   const [repoUrl, setRepoUrl] = useState(initialRepoUrl);
-  const [execStart, setExecStart] = useState("/usr/bin/npm start");
+  const [execStart, setExecStart] = useState("");
   const sourceDir = name ? `${APPS_BASE_DIR}/${name}` : `${APPS_BASE_DIR}/<app-name>`;
   const nameLocked = !!lockedName;
 
@@ -139,7 +140,7 @@ export default function DeployForm({
             name="name"
             className={styles.input}
             required
-            pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]"
+            pattern={APP_NAME_PATTERN}
             placeholder="myapp"
             value={name}
             readOnly={nameLocked}
@@ -256,22 +257,23 @@ export default function DeployForm({
           </select>
         </label>
         <label className={styles.field}>
-          Exec start
+          Exec start (optional)
           <input
             ref={execStartRef}
             name="exec_start"
             className={styles.input}
-            required
+            placeholder="/usr/bin/npm start"
             value={execStart}
             onChange={(e) => setExecStart(e.target.value)}
           />
           <span className={styles.muted} style={{ fontSize: 12, marginTop: 4 }}>
-            Command the systemd unit runs from inside{" "}
-            <span className={styles.code}>{sourceDir}</span>. Leave as{" "}
-            <span className={styles.code}>/usr/bin/npm start</span> for a
-            standard Node app (runs the <span className={styles.code}>start</span>{" "}
-            script in your <span className={styles.code}>package.json</span>).
-            Override only for non-standard entrypoints, e.g.{" "}
+            The command that starts the app from inside{" "}
+            <span className={styles.code}>{sourceDir}</span>. Leave it empty for a
+            standard Node app: a new app gets{" "}
+            <span className={styles.code}>/usr/bin/npm start</span> (the{" "}
+            <span className={styles.code}>start</span> script in your{" "}
+            <span className={styles.code}>package.json</span>), and an app that was
+            deployed before keeps its own command. Example of another one:{" "}
             <span className={styles.code}>/usr/bin/node dist/server.js</span>.
           </span>
         </label>

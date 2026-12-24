@@ -4,6 +4,7 @@ import { agent, type AppRow, type DockerImageStatus, type GitStatusResp } from "
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import QuickInstallStrip from "@/components/QuickInstallStrip/QuickInstallStrip";
 import ActionForm from "@/components/ActionForm/ActionForm";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import {
   quickInstallAction,
   setBindAction,
@@ -38,6 +39,7 @@ import { getServerAddress } from "@/lib/serverAddress";
 import { getSession, requireSession } from "@/lib/auth";
 import { tailscaleCard } from "@/lib/tailscale";
 import styles from "@/components/page.module.css";
+import { isAppName } from "./appName";
 import DeployMethodButton from "./DeployMethodButton";
 import { GitStatusSlot, ImageStatusSlot } from "./UpdateStatusSlot";
 import CommentCell from "./CommentCell";
@@ -198,15 +200,21 @@ async function CheckedQuickInstallStrip({
   return <QuickInstallStrip recipes={await recipes} {...stripProps} />;
 }
 
-export default async function AppsPage() {
+export default async function AppsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ folder_left?: string | string[] }>;
+}) {
   await requireSession();
+  const left = (await searchParams).folder_left;
+  const folderLeft = typeof left === "string" && isAppName(left) ? left : null;
   const [autoCheck, n8nAutoCheck] = await Promise.all([
     getAutoCheckUpdates(),
     getN8nAutoCheck(),
   ]);
 
-  const [apps, recipes, addr, folders, folderAssignments, tsStatus, session, comments, updateQueue] = await Promise.all([
-    agent.apps.list().catch(() => []),
+  const [appList, recipes, addr, folders, folderAssignments, tsStatus, session, comments, updateQueue] = await Promise.all([
+    agent.apps.list().catch(() => null),
     agent.quickInstall.list({ checkUpdates: false }).catch(() => []),
     getServerAddress(),
     listAppFolders(),
@@ -216,6 +224,7 @@ export default async function AppsPage() {
     listAppComments(),
     agent.apps.updateQueue().catch(() => null),
   ]);
+  const apps = appList ?? [];
   const serverAddress = addr.domain ?? addr.ip ?? null;
   const checkedRecipes = n8nAutoCheck
     ? agent.quickInstall.list({ checkUpdates: true }).catch(() => recipes)
@@ -300,6 +309,14 @@ export default async function AppsPage() {
         </div>
       </div>
 
+      {folderLeft && (
+        <div className={styles.notice} role="status" style={{ marginBottom: 16 }}>
+          <strong>{folderLeft}</strong> was deleted, but its folder could not be removed and is
+          still on the server. If you no longer need it, remove it under{" "}
+          <Link href="/files">Files</Link>.
+        </div>
+      )}
+
       <UpdateQueueStrip
         dismissedTaskId={getSetting("apps.update_all_dismissed", "")}
         canManage={session?.role === "admin"}
@@ -334,7 +351,9 @@ export default async function AppsPage() {
         </div>
       )}
 
-      {panelApps.length === 0 && externalApps.length === 0 && folders.length === 0 ? (
+      {!appList ? (
+        <ReadFailed what="The apps" />
+      ) : panelApps.length === 0 && externalApps.length === 0 && folders.length === 0 ? (
         <div className={styles.empty}>
           No apps deployed yet. Click <strong>+ Deploy app</strong> to add one.
         </div>

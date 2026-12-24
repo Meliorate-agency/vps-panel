@@ -111,7 +111,7 @@ export const TOOLS: Tool[] = [
     },
     call: async (args) =>
       agent.dns.createRecord(requireString(args, "zone"), {
-        name: requireString(args, "name"),
+        name: args.name === "" ? "@" : requireString(args, "name"),
         type: requireString(args, "type"),
         content: requireString(args, "content"),
         ttl: optionalNumber(args, "ttl"),

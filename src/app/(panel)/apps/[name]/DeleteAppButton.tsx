@@ -3,6 +3,7 @@
 import { useState, useTransition } from "react";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import styles from "@/components/page.module.css";
+import { isPanelAppFolder } from "../appName";
 
 export default function DeleteAppButton({
   appName,
@@ -22,6 +23,8 @@ export default function DeleteAppButton({
   const [wipe, setWipe] = useState(false);
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  const folder = docker ? (docker.checkout ?? null) : sourceDir || `/srv/apps/${appName}`;
+  const folderStays = folder !== null && !isPanelAppFolder(folder);
 
   const onConfirm = () => {
     setError(null);
@@ -103,6 +106,14 @@ export default function DeleteAppButton({
           )}
         </div>
 
+        {folderStays && (
+          <p className={styles.muted} style={{ fontSize: 12, marginBottom: 0 }}>
+            The folder <span className={styles.code}>{folder}</span> stays on the server: the
+            panel only deletes folders inside <span className={styles.code}>/srv/apps</span>.
+          </p>
+        )}
+
+        {(docker || !folderStays) && (
         <label
           className={styles.checkbox}
           style={{
@@ -125,7 +136,7 @@ export default function DeleteAppButton({
           {docker ? (
             <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               <strong style={{ fontSize: 13 }}>
-                Also delete the data volumes{docker.checkout ? " and the checkout" : ""}
+                Also delete the data volumes{docker.checkout && !folderStays ? " and the checkout" : ""}
               </strong>
               <span className={styles.muted} style={{ fontSize: 12 }}>
                 {docker.volumes.length > 0 ? (
@@ -134,7 +145,7 @@ export default function DeleteAppButton({
                   "The app keeps no folders."
                 )}{" "}
                 - everything the app saved
-                {docker.checkout && (
+                {docker.checkout && !folderStays && (
                   <>
                     , and <span className={styles.code}>{docker.checkout}</span>
                   </>
@@ -152,13 +163,14 @@ export default function DeleteAppButton({
               <span className={styles.code}>
                 rm -rf {sourceDir || `/srv/apps/${appName}`}
               </span>{" "}
-              — deletes the cloned repo, <span className={styles.code}>node_modules</span>,{" "}
+              - deletes the cloned repo, <span className={styles.code}>node_modules</span>,{" "}
               <span className={styles.code}>.git</span>, build artifacts. Cannot be undone.
               Leave unchecked if you want to redeploy on this folder later.
             </span>
           </span>
           )}
         </label>
+        )}
 
         <div className={styles.muted} style={{ fontSize: 12, marginTop: 12 }}>
           <strong>Kept regardless:</strong> the /domains routing slot (subdomain

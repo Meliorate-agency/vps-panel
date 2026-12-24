@@ -87,7 +87,9 @@ export default function CutoverPanel({ id, peer, c, act }: { id: string; peer: s
                 ? c.autoDnsError
                   ? `The automatic redirect did not finish: ${c.autoDnsError}`
                   : `Redirected automatically when ${peer} finished installing, until the registrar changes the name servers.`
-                : `Redirects automatically as soon as ${peer}'s address is known.`}
+                : c.autoDnsError
+                  ? `The automatic redirect did not finish yet and is tried again: ${c.autoDnsError}`
+                  : `Redirects automatically as soon as ${peer}'s address is known.`}
             </div>
           )}
           {c.zonesMoved.length > 0 && c.dns.length > 0 && c.ns.length > 0 && (

@@ -6,7 +6,7 @@ import { useFormActionState } from "@/lib/useFormActionState";
 import localStyles from "./mailboxes.module.css";
 
 type Result =
-  | { ok: true; data?: { password: string } }
+  | { ok: true; data?: { password: string; note?: string } }
   | { ok: false; error: string };
 
 function fmtBytes(bytes: number): string {
@@ -93,6 +93,7 @@ export default function MailboxForm({
           <code className={styles.code}>{state.data.password}</code>
         </div>
       )}
+      {state?.ok === true && state.data?.note && <div className={styles.error}>{state.data.note}</div>}
       <button type="submit" className={styles.btn} disabled={pending}>
         {pending ? "..." : "Create mailbox"}
       </button>

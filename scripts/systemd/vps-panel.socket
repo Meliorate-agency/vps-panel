@@ -1,0 +1,12 @@
+[Unit]
+Description=VPS Panel web port
+
+[Socket]
+ListenStream=127.0.0.1:10000
+Service=vps-panel.service
+TriggerLimitIntervalSec=0
+PollLimitIntervalSec=2s
+PollLimitBurst=5
+
+[Install]
+WantedBy=sockets.target

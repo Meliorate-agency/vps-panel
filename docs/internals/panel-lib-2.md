@@ -547,7 +547,7 @@ Tells the agent to bring the system to the stored settings. The settings stay sa
 
 ### `Subject`
 
-`value` is normalised: an email in lower case, an IP in its shortest form. `forms` are the lower-case spellings to look for: `value`, and an IPv6 address also as it was typed.
+`value` is normalised: an email in lower case, an IP in its shortest form. `forms` are the lower-case spellings to look for: an email also with `%40` for the `@` or fully percent-encoded, as it stands in a URL; an IPv4 address also as `::ffff:<address>`. An IPv6 address that only wraps an IPv4 one is that IPv4 address.
 
 ### `EMAIL_RE`
 
@@ -575,15 +575,15 @@ Whether the match at `[start, end)` is the subject itself and not a piece of a l
 
 ### `subjectMatcher`
 
-Finds the subject in free text (any letter case), longest form first, and replaces it; `has` says whether any standalone match exists.
+Finds the subject in free text (any letter case) and replaces it; `has` says whether any standalone match exists. `literalSpans` looks for an email (longest form first) or an IPv4 address as written; `v6Spans` reads every IPv6 address in the text and compares its shortest form, so each spelling of the same address is found. `unitAt` / `unitBefore` read `%3a` and `\x3a` as the one character they stand for.
 
 ### The panel's own records
 
 `SAMPLE_COUNT` = 20 samples per source, each clipped to `SAMPLE_CHARS` = 500 characters (ending in an ellipsis). Source ids: `panel_users`, `panel_logins`, `panel_audit`.
 
 - `usersSource` (email only): panel accounts with that address. Not erasable here; the note says to remove the account or change its email on the Users page.
-- `loginsWhere` / `loginsSource`: rows of `login_attempts`. For an email it also matches `totp:<email>`, because two-factor code attempts are stored that way (`server-actions/auth.ts`). For an IP it matches every form. Erasable (deleted).
-- `auditHits`: audit entries that name the subject in their target or message, newest first. SQL (`instr` on the lower-cased columns) narrows the table to rows containing one of the spellings; `standsAlone` then drops the ones where it is part of a longer address.
+- `loginsWhere` / `loginsSource`: rows of `login_attempts`. For an email it matches what stands after a `<purpose>:` prefix too, because attempts other than the password are stored that way (`totp:<email>`, `server-actions/auth.ts`). For an IP it matches every form. Erasable (deleted).
+- `auditHits`: audit entries that name the subject in their target or message, newest first. SQL (`instr` on the lower-cased columns) narrows the table to rows containing one of `auditNeedles` (the spellings; for IPv6 the longest group of the address); `standsAlone` then drops the ones where it is part of a longer address.
 - `erasedAs`: what an erase writes in place of the subject: `[erased]` for an email, the masked IP for an IP.
 - `auditSource`: erasable; the entries are kept and the value replaced.
 - `eraseLogins` deletes the matching sign-in records.
@@ -666,7 +666,7 @@ Mirrors `agent/src/handlers/redirects.rs` so the form gets an immediate, specifi
 - `isSafeDomain`: lower-case dotted DNS name of valid labels.
 - `parseCode`: `"301"` / `"302"`; `parseMatchMode`: `exact` / `prefix`.
 - `normalizeSourcePath`: trims, and for prefix rules drops the trailing slash (`/blog/` == `/blog`); `/` itself is kept.
-- `validateSourcePath`: must start with `/`, at most 512 characters, only letters, digits and `/ _ . ~ % -` (no spaces or query strings), no `..` segment, and not under `/.well-known` (reserved for Let's Encrypt validation).
+- `validateSourcePath`: must start with `/`, at most 512 characters, only letters, digits and `/ _ . ~ % -` (no spaces or query strings), no `..` segment, and not under `/.well-known` (reserved for Let's Encrypt validation), both read with percent codes resolved.
 - `validateTargetUrl`: starts with `https://`, `http://` or `/`, at most 2048 characters, only URL-safe characters (no spaces, quotes, `$ ; { } \ < >`).
 
 ## `src/lib/serverAddress.ts`
@@ -684,7 +684,7 @@ Cached in the module for `TTL_MS` = 5 minutes.
 Empty or unreadable `config.panelHost` gives both null.
 
 - `PANEL_HOST` is a hostname: keep it as the domain and resolve forward DNS (`resolve4`, public addresses only) for the IP, then choose with `pickServerIpv4` against the interface addresses. Fall back to ipify if forward DNS fails (for example the operator has not wired up A records yet) or gives no public address. The public-only filter matters: Debian maps the server's own name to `127.0.1.1` in `/etc/hosts` (Settings > Server hostname writes the same line) and the local resolver answers from that file, so with the panel hostname as the server's hostname, new zones used to get `127.0.1.1` in every record. A failed forward lookup falls through to the interfaces and the probe.
-- `PANEL_HOST` is a raw IP literal: return that IP, and best-effort look up the domain via reverse DNS (PTR). On this kind of VPS the PTR is wired up for mail, so the dashboard can still show the friendly name even though `PANEL_HOST` is the bare IP.
+- `PANEL_HOST` is a raw IP literal: return that IP (a private IPv4 is not used for records: `pickServerIpv4` over the interfaces, else ipify), and best-effort look up the domain via reverse DNS (PTR). On this kind of VPS the PTR is wired up for mail, so the dashboard can still show the friendly name even though `PANEL_HOST` is the bare IP.
 
 ### `interfaceIpv4s`
 
@@ -756,6 +756,10 @@ Add served bytes (ignored when not positive); stamp completion or revocation onc
 
 Revokes every link of a snapshot, when the snapshot is deleted.
 
+### `forgetOldAddresses`
+
+Clears the address of the server that used a link, a week after the link ended.
+
 ### `listLinks`
 
 Links for the Backups page: open and in-use ones, and those that ended in the last 7 days (the query keeps every link created in the last 7 days plus every link neither revoked nor completed, newest first). Never the secret (it is not stored; the hash is stripped from the rows too).
@@ -797,6 +801,10 @@ The agent's answer for one snapshot file (200, 206, 416, or the headers alone fo
 - The agent unreachable gives 502 "agent unreachable: <message>".
 
 ## `src/lib/sslReconciler.ts`
+
+### `settleUnwatchedSsl`
+
+Called by the Domains pages for rows that asked for a certificate and have neither a result nor an error. A row `pollSslTaskAndReconcile` still follows (`watched`, on `globalThis`) is left alone. Otherwise a running task is followed again, and a request that ended without a certificate gets its reason in `last_ssl_error`, so the page offers Retry instead of "issuing..." after a panel restart.
 
 ### `pollSslTaskAndReconcile`
 
@@ -1102,18 +1110,6 @@ Deliberately NOT `"use server"`: these helpers are called only server-to-server 
 ### `findParentManagedZone`
 
 Walks up the labels of `domain` and returns the first one that is already a managed PowerDNS zone, or null. For example for `mail.example.com` and zones `["example.com", ...]` it returns `"example.com"`. Used by `ensureDnsZone()` to avoid creating a spurious child zone when an A record in the parent is what the user actually wants. The domain itself is not a candidate. The client-side forms (`AddDomainForm.tsx`, `PanelHostForm.tsx`) duplicate this logic because "use server" modules cannot be imported into client components.
-
-### `SubdomainRecords`
-
-A name's A/AAAA records in its panel-managed parent zone (`zone` plus the records).
-
-### `subdomainAddressRecords`
-
-The A/AAAA records `domain` has in its parent PowerDNS zone: the ones the agent's site delete removes together with the vhost (`cleanup_subdomain_records` in `agent/src/handlers/dns.rs`). Null when the name is a zone's apex, has no parent zone here, or has no such record. Agent listing errors count as empty.
-
-### `restoreSubdomainRecords`
-
-Puts back the records `subdomainAddressRecords` saw before a site delete that are gone now (matched by name, type and content), including their TTL and re-disabling ones that were disabled. Audits `dns.records.create` ("put back after the site was replaced: ..."). Never throws; returns a sentence for the operator when a record could not be restored ("The DNS records of <domain> (...) were removed with the old site and could not be put back: <error>. Add them on the <zone> zone page."), and audits the error.
 
 ### `ensureDnsZone`
 

@@ -52,7 +52,7 @@ Order of work:
    `is_safe_subdomain` is anchored and rejects `/`, `..`, whitespace, `{`, `}` and any non-FQDN byte, closing all three at once. The handler is reachable via the public MCP tool `mail.create_domain` and any panel session, so the agent must be the enforcement point regardless of UI-side checks. A refused name is a 400 "mail domain must be a valid FQDN (lowercase letters, digits, hyphens and dots only; no '/', '..', spaces or newlines)".
 2. `INSERT ... ON DUPLICATE KEY UPDATE id = id` into `virtual_domains`. `affected_rows()` is 0 when the domain was there already: the panel calls this before every new mailbox. Only a newly created domain gets `ensure_postmaster` (its problem is logged as a warning).
 3. `ensure_dkim_key`; `dkim_status` is `ok` or `failed: <error>`.
-4. Only when a DKIM key was obtained: `publish_mail_records` with the public key: `Ok(true)` sets `records_published`; `Ok(false)` (no zone for the name in PowerDNS) adds the note "DKIM key generated. Add zone '<name>' on the Domains page to auto-publish records." (which `publish_for_new_zone` later honours); an error adds `record publish failed: <e>`.
+4. Only when a DKIM key was obtained: `publish_mail_records` with the public key: its notes set `records_published`; `None` (no zone for the name in PowerDNS) adds the note "DKIM key generated. Add zone '<name>' on the Domains page to auto-publish records." (which `publish_for_new_zone` later honours); an error adds `record publish failed: <e>`.
 5. Ensure the minimal HTTP vhost for `mail.<tenant>` exists (`ensure_mail_http_vhost`) so ACME HTTP-01 validation succeeds when a cert renewal includes the `mail.<tenant>` SAN. Without it the order gets a 404 on the challenge path, the per-tenant cert never gets issued, which in turn leaves the Postfix/Dovecot SNI maps empty and breaks IMAP/SMTP TLS for the tenant. Best-effort: a failure is surfaced in the `note` field ("nginx mail.<name> helper vhost setup failed: <e>") so the operator sees it (and logged), but does not fail the whole call.
 6. Get `mail.<d>` a cert it can actually present. Either the tenant's site cert is re-issued with the mail SAN, or a standalone `mail.<d>` cert is ordered through the helper vhost above; the SNI maps are rewired when the task lands (`ssl::spawn_mail_cert_task`). Skipped when the caller is about to issue the site cert itself (`createSiteAction` passes `issue_ssl=false`): that cert carries `mail.<d>` because the tenant row now exists. In that case the SNI maps are regenerated right away (`ssl::regenerate_mail_sni`) in case a covering cert already exists.
 7. For a newly created domain only, on a server that sends over IPv6: is the new domain's SPF record fit for it (`mail_ip::domain_added`, whose note, if it has one, is appended)? This runs after the records above were written, so a zone hosted here already answers with them.
@@ -88,7 +88,7 @@ The helper's file. Its first line is the `# vps-acme-helper:` marker comment (in
 
 ### `ensure_dkim_key`
 
-Ensures `DKIM_DIR` (mode `0o750`), and generates `<DKIM_DIR>/<domain>.default.key` with `openssl genrsa ... 2048` when missing, chmod `0o640`, chowned to `_rspamd:_rspamd` when that user and group exist (best effort). Returns the public key as one base64 line from `openssl rsa -pubout` (PEM armour lines dropped); an empty result is an error (`empty pubkey`).
+Ensures `DKIM_DIR` (mode `0o750`), and makes `<DKIM_DIR>/<domain>.default.key` with `openssl genrsa ... 2048` when missing. It is written beside the final name, checked with `openssl pkey` (`is_key`) and renamed, so a full disk leaves no empty key; a file that holds no key is set aside as `.key.broken` and a new one is made. chmod `0o640`, chowned to `_rspamd:_rspamd` when that user and group exist (best effort). Returns the public key as one base64 line from `openssl rsa -pubout` (PEM armour lines dropped); an empty result is an error (`empty pubkey`).
 
 ### `postmaster_target`
 
@@ -154,24 +154,11 @@ A zone was just created for a name that is a mail domain already (the mail came 
 
 ### `publish_mail_records`
 
-Writes the mail records into the zone of `domain` in the `pdns` database. Returns `Ok(false)` when there is no such zone.
+Writes the mail records into the zone of `domain` in the `pdns` database. Returns `None` when there is no such zone, else the notes about records that were left as the operator has them (added to `create_domain`'s `note`).
 
-- IPv6 follows the zone (`dns.rs`, `dns::zone_ipv6_on`): with IPv6 on, `mail.<d>` gets its AAAA and SPF its `ip6:` term; switched off, neither, and this server's are taken away. A zone that only counts as off keeps what it has (`dns::removes_ipv6` on the stored choice), because the panel calls this before every new mailbox. So the SPF IPv6 address is this server's v6 when on; none when the stored choice removes it; otherwise whatever own `ip6:` the current SPF record carries (`dns::spf_own_ip6`).
-- DKIM: `default._domainkey.<d>` TXT `"v=DKIM1; k=rsa; p=<pubkey>"`.
-- SPF: `dns::format_spf(v4, v6)` at the apex.
-- DMARC: `_dmarc.<d>` TXT `"v=DMARC1; p=none; rua=mailto:postmaster@<d>"`. It starts in monitor mode; the operator ramps to quarantine/reject once DKIM and SPF pass reliably for every outbound source. `reconcile_zone` writes the same policy, so the two code paths agree.
-- With IPv6 on but no own IPv6 address to name, an SPF record that is already there stays as it is, with its `ip6:` term (`reconcile_zone` does the same).
-- MX `mail.<d>` priority 10; `mail.<d>` A this server's v4 when known; the AAAA of `mail.<d>` through `dns::mail_host_ipv6` when IPv6 is on or being removed, unless `mail.<d>` is a CNAME (`dns::cname_at`).
-
-All TXT/record writes use TTL 3600 and set `disabled = 0`.
-
-### `upsert_txt_prefixed`
-
-Upserts the TXT record whose content starts with `prefix` (`v=spf1`, `v=DMARC1`, `v=DKIM1`, quoted or not). Other TXT records at the same name (site verification tokens, Microsoft 365) are left alone. It used to update the first TXT at the name whatever it was, so adding a mail domain could overwrite a verification record or leave two SPF records. A name that is a CNAME gets no TXT (logged warning).
-
-### `upsert_record`
-
-Upserts the one record of a name and type (content, prio, TTL 3600, enabled); skipped with a warning when the name is a CNAME.
+- MX, SPF, DMARC and DKIM: `dns::publish_mail_set`, the same as Reconcile. The panel calls this before every new mailbox, so a record that was changed by hand must survive it.
+- `mail.<d>` A: added when there is none; one that points at another server stays, with a note (`ensure_mail_host_a`). A CNAME there stays too.
+- `mail.<d>` AAAA through `dns::mail_host_ipv6` when IPv6 is on or being removed.
 
 ### `lookup_uid` / `lookup_gid`
 
@@ -191,7 +178,7 @@ Hashes the password (`doveadm_hash`; a random one when none was given, returned 
 
 ### `update_mailbox`
 
-Optional new password (hashed) and/or quota, by email.
+Optional new password (hashed, at least 10 characters) and/or quota, by email. An unknown mailbox is a 404, neither field is an error, and a quota must be above what the mailbox uses now (`maildir_usage`).
 
 ### `mailbox_usage`
 
@@ -450,7 +437,7 @@ What the IPv6 checks know besides the address: the domains Postfix holds to IPv4
 
 ### `family_check`
 
-The checks for one protocol, in order `address`, `ptr`, `fcrdns`, `helo`, `spf`. `address_item` is the finding about the address itself; without an address nothing else can be checked. When the mail domains could not be read, the SPF item is a Warn naming why; an address that does not parse gives "Not checked."
+The checks for one protocol, in order `address`, `ptr`, `fcrdns`, `helo`, `spf`. `address_item` is the finding about the address itself; without an address nothing else can be checked. With a relay host the last four are one item, `relay`: receivers look at the relay's address. When the mail domains could not be read, the SPF item is a Warn naming why; an address that does not parse gives "Not checked."
 
 ### `bounded_family_check`
 
@@ -497,7 +484,10 @@ Is IPv6 fit to send from? The settings endpoints ask this before they let IPv6 b
 What a domain's records are checked against:
 
 - `ipv4`, `ipv6`: the addresses mail leaves from, and that the records should name.
-- `own_ipv6s`: every global IPv6 address of this server: an AAAA for any of them still reaches it.
+- `own_ipv6s`, `own_ipv4s`: every global address of this server: a record for any of them still reaches it.
+- `zones`: the zones on this panel; `fix_host` names the zone a mail host's record belongs in.
+- `relay`: the host outgoing mail is handed to, if any.
+- `ipv4_only`: Postfix takes mail over IPv4 only (`inet_protocols`).
 - `zone_ns`: the zone's NS records in this panel's PowerDNS; `None` when the zone is not hosted here.
 - `parent_zone`: a zone hosted here that the domain is a name in.
 - `dkim_key`: the public key Rspamd signs this domain's mail with.
@@ -517,19 +507,19 @@ What Postfix's per-domain table does with a domain (`mail_ip.rs`):
 
 ### `mx_item`, `a_item`
 
-`mx`: Ok listing the hosts; Fail with no MX (fix `<d> MX 10 mail.<d>`); Fail on lookup failure. `a` ("Mail host A record"): Warn when this server's IPv4 is unknown; Ok when it resolves to this server; Fail when it resolves elsewhere, saying when the address is the panel hostname's foreign one; Fail with no A record; Fail on lookup failure.
+`mx`: Ok listing the hosts; Fail with no MX (fix `<d> MX 10 mail.<d>`); Fail on lookup failure. `a` ("Mail host A record"): Warn when this server's IPv4 is unknown; Ok when it resolves to this server; Warn when the MX host is not one of this server's names (mail is received elsewhere, which may be what the operator wants); Fail when it resolves elsewhere, saying when the address is the panel hostname's foreign one; Fail with no A record; Fail on lookup failure.
 
 ### `aaaa_item`
 
-"Mail host AAAA record". Ok when an AAAA is this server's chosen or any own IPv6 address. An AAAA pointing elsewhere is a Fail: in a managed zone the fix is to remove it first and then Reconcile, because Reconcile never touches an AAAA that points elsewhere (with IPv6 on it then adds `mail.<d> AAAA <v6>`); unmanaged, the record to set; with no IPv6 to name (IPv6 off or none on the server), just remove it. No AAAA: Warn with the record to add when the records should name IPv6; Ok when IPv6 is off for the domain (Domains > `<d>` > IPv6) or the server does not use IPv6 for mail. Lookup failure: Warn.
+"Mail host AAAA record". Ok when an AAAA is this server's chosen or any own IPv6 address, Warn when Postfix takes mail over IPv4 only. Not shown for a host of another server without an AAAA here. An AAAA pointing elsewhere is a Fail: in a managed zone the fix is to remove it first and then Reconcile, because Reconcile never touches an AAAA that points elsewhere (with IPv6 on it then adds `mail.<d> AAAA <v6>`); unmanaged, the record to set; with no IPv6 to name (IPv6 off or none on the server), just remove it. No AAAA: Warn with the record to add when the records should name IPv6; Ok when IPv6 is off for the domain (Domains > `<d>` > IPv6) or the server does not use IPv6 for mail. Lookup failure: Warn.
 
 ### `spf_item`
 
-"SPF record". The wanted record is `dns::format_spf(ipv4, records_v6)`. With neither address known: Warn "Not checked". The outcome for IPv4 (else IPv6) decides first: NoRecord, Multiple (keep one, remove the others), Broken: Fail; Unknown: Warn. Then each address the records should name must Pass; Unknown for one of them is a Warn; any other result is a Fail naming the receiver's treatment (`spf_words`) and, when the record names `foreign_v4` in an `ip4:` term, that it is the panel hostname's address and not this server. Ok lists the allowed addresses.
+"SPF record". The wanted record is `dns::format_spf(ipv4, records_v6)`. With a relay host the record must allow the relay, not this server: Ok when it names something besides this server, else Warn. With neither address known: Warn "Not checked". The outcome for IPv4 (else IPv6) decides first: NoRecord, Multiple (keep one, remove the others), Broken: Fail; Unknown: Warn. Then each address the records should name must Pass; Unknown for one of them is a Warn; any other result is a Fail naming the receiver's treatment (`spf_words`) and, when the record names `foreign_v4` in an `ip4:` term, that it is the panel hostname's address and not this server. Ok lists the allowed addresses.
 
 ### `ipv6_route_item`
 
-Id `ipv6`, "Outgoing mail over IPv6", always Warn, or `None` when there is nothing to say (no IPv6 address, no route, or the record allows the address and nothing holds the domain). What Postfix does with the domain's mail while its SPF record and the IPv6 address do not agree. `spf6` is the record checked against the IPv6 address just now; Pass or NoRecord counts as allowed, Unknown or not checked as unknown. Cases in order: held with IPv6 off (switch IPv6 on); forced with IPv6 off and not allowed; free with IPv6 off and not allowed (Postfix does not keep its mail on IPv4 yet: save Settings > Mail again); held but now allowed ("Nothing stands in the way now"); held and unknown (looked up again when Settings > Mail is saved and when the agent starts); held (publish the SPF record, then save again); forced and not allowed (publish the record or choose another protocol); free and not allowed (publish the record, or save again so the domain is sent over IPv4 only until the record is right). Forced or free with the record allowed or unknown gives `None`.
+Id `ipv6`, "Outgoing mail over IPv6", always Warn, or `None` when there is nothing to say (a relay host is set, no IPv6 address, no route, or the record allows the address and nothing holds the domain). What Postfix does with the domain's mail while its SPF record and the IPv6 address do not agree. `spf6` is the record checked against the IPv6 address just now; Pass or NoRecord counts as allowed, Unknown or not checked as unknown. Cases in order: held with IPv6 off (switch IPv6 on); forced with IPv6 off and not allowed; free with IPv6 off and not allowed (Postfix does not keep its mail on IPv4 yet: save Settings > Mail again); held but now allowed ("Nothing stands in the way now"); held and unknown (looked up again when Settings > Mail is saved and when the agent starts); held (publish the SPF record, then save again); forced and not allowed (publish the record or choose another protocol); free and not allowed (publish the record, or save again so the domain is sent over IPv4 only until the record is right). Forced or free with the record allowed or unknown gives `None`.
 
 ### `dkim_public_key`
 

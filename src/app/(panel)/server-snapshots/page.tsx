@@ -21,7 +21,7 @@ function panelIsFresh(): boolean {
 
 export default async function ServerSnapshotsPage() {
   await requireSession();
-  const list = await agent.serverSnapshots.list().catch(() => ({ snapshots: [], free_bytes: null }));
+  const list = await agent.serverSnapshots.list().catch(() => null);
   const fresh = panelIsFresh();
   return (
     <div>
@@ -52,7 +52,12 @@ export default async function ServerSnapshotsPage() {
         </div>
       </div>
 
-      <ServerSnapshots snapshots={list.snapshots} links={listLinks()} fresh={fresh} />
+      <ServerSnapshots
+        snapshots={list?.snapshots ?? []}
+        unread={!list}
+        links={listLinks()}
+        fresh={fresh}
+      />
     </div>
   );
 }

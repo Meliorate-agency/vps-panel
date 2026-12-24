@@ -80,7 +80,8 @@ async fn read_certs_dir(
         }
         let (not_after, days_remaining) = cert_expiry(&path).await.unwrap_or_default();
         let serving = has_serving_vhost(state, &domain).await
-            || !mail_tenants_covered(state, &path).await.is_empty();
+            || !mail_tenants_covered(state, &path).await.is_empty()
+            || is_default_mail_cert(&domain).await;
         rows.push(CertRow {
             domain,
             not_after,
@@ -164,14 +165,31 @@ fn spawn_issue_task(state: &AppState, kind: &str, domain: String) -> AgentResult
     Ok(Json(TaskAccepted { task_id }))
 }
 
+const NGINX_RELOAD_DUE: &str = "/etc/vps-panel/nginx-reload-due";
+
 pub(crate) async fn reload_nginx_checked() -> Result<(), String> {
+    let due = std::path::Path::new(NGINX_RELOAD_DUE);
+    if let Err(e) = fs_atomic::write(due, b"", 0o600).await {
+        tracing::warn!(error = %e, "could not note that nginx has a certificate to load");
+    }
     if let Err(e) = crate::handlers::nginx::test_config().await {
         return Err(format!("nginx -t failed, so nginx was not reloaded: {e}"));
     }
     exec::run("systemctl", ["reload", "nginx"])
         .await
-        .map(|_| ())
-        .map_err(|e| format!("nginx reload failed: {e}"))
+        .map_err(|e| format!("nginx reload failed: {e}"))?;
+    let _ = fs_atomic::remove_if_exists(due).await;
+    Ok(())
+}
+
+async fn reload_nginx_if_due() {
+    if !tokio::fs::try_exists(NGINX_RELOAD_DUE).await.unwrap_or(false) {
+        return;
+    }
+    match reload_nginx_checked().await {
+        Ok(()) => tracing::info!("nginx loaded a certificate that was saved earlier"),
+        Err(e) => tracing::warn!(error = %e, "nginx still has a saved certificate to load"),
+    }
 }
 
 pub(crate) async fn ensure_mail_acme_helpers(state: &AppState, names: &[String], task: &TaskHandle) {
@@ -385,7 +403,7 @@ async fn order_and_install(
 
     task.log(format!("certificate written to {}", cert_dir.display()));
 
-    if primary == live_panel_host(cfg).await {
+    if primary == live_panel_host(cfg).await || is_default_mail_cert(primary).await {
         task.log("rewiring postfix and dovecot to use the new certificate");
         if let Err(e) = apply_mail_cert(primary, &cert_dir).await {
             task.log(format!("mail tls update failed: {e}"));
@@ -695,6 +713,27 @@ fn format_invalid_order(auths: &[instant_acme::Authorization]) -> String {
     }
 }
 
+const DOVECOT_TLS_CONF: &str = "/etc/dovecot/conf.d/98-vps-panel-tls.conf";
+
+fn names_cert_of(postfix: &str, dovecot: &str, domain: &str) -> bool {
+    let ours = format!("/etc/vps-panel/certs/{domain}/fullchain.pem");
+    postfix.trim() == ours
+        || dovecot
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("ssl_cert"))
+            .filter_map(|l| l.trim_start().strip_prefix('='))
+            .any(|v| v.trim().trim_start_matches('<').trim() == ours)
+}
+
+async fn is_default_mail_cert(domain: &str) -> bool {
+    let postfix = exec::run("postconf", ["-h", "smtpd_tls_cert_file"])
+        .await
+        .map(|out| out.stdout)
+        .unwrap_or_default();
+    let dovecot = tokio::fs::read_to_string(DOVECOT_TLS_CONF).await.unwrap_or_default();
+    names_cert_of(&postfix, &dovecot, domain)
+}
+
 pub(crate) async fn apply_mail_cert(domain: &str, cert_dir: &std::path::Path) -> AgentResult<()> {
     let cert = cert_dir.join("fullchain.pem");
     let key = cert_dir.join("privkey.pem");
@@ -716,7 +755,7 @@ pub(crate) async fn apply_mail_cert(domain: &str, cert_dir: &std::path::Path) ->
         "ssl_cert = <{cert_str}\nssl_key = <{key_str}\n"
     );
     crate::fs_atomic::write(
-        std::path::Path::new("/etc/dovecot/conf.d/98-vps-panel-tls.conf"),
+        std::path::Path::new(DOVECOT_TLS_CONF),
         dovecot_drop.as_bytes(),
         0o644,
     )
@@ -752,6 +791,7 @@ pub async fn renewal_loop(state: AppState) {
 }
 
 async fn scan_and_renew(state: &AppState) -> AgentResult<()> {
+    reload_nginx_if_due().await;
     let dir = PathBuf::from("/etc/vps-panel/certs");
     let mut entries = match tokio::fs::read_dir(&dir).await {
         Ok(e) => e,
@@ -762,7 +802,21 @@ async fn scan_and_renew(state: &AppState) -> AgentResult<()> {
         let path = entry.path().join("fullchain.pem");
         if let Some((_, days)) = cert_expiry(&path).await {
             if days < 30 {
-                if !has_serving_vhost(state, &domain).await {
+                let default_for_mail = is_default_mail_cert(&domain).await;
+                let has_vhost = has_serving_vhost(state, &domain).await;
+                if !has_vhost && default_for_mail {
+                    if let Err(why) = crate::handlers::dns::verify_public_dns(state, &domain).await {
+                        crate::notify::cert_expiry(&state.panel_db, &domain, days);
+                        tracing::warn!(
+                            domain = %domain,
+                            days,
+                            reason = %why,
+                            "the default mail certificate cannot be renewed: its name does not point here"
+                        );
+                        continue;
+                    }
+                }
+                if !has_vhost && !default_for_mail {
                     let tenants = mail_tenants_covered(state, &path).await;
                     if tenants.is_empty() {
                         tracing::info!(
@@ -1204,7 +1258,7 @@ async fn write_mail_sni(sni: &MailSni) -> AgentResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_stuck_order, parse_san_names, renewal_retry_names, renewal_suspects,
+        format_stuck_order, names_cert_of, parse_san_names, renewal_retry_names, renewal_suspects,
         unvalidated_names, vhost_has_server_name, TokenFiles,
     };
 
@@ -1215,6 +1269,18 @@ mod tests {
             "challenges": [{"type": "http-01", "url": "https://ca/c", "token": "t", "status": challenge}],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_certificate_is_in_use_while_the_mail_servers_name_it() {
+        let postfix = "/etc/vps-panel/certs/old.example.com/fullchain.pem\n";
+        let dovecot = "ssl_cert = </etc/vps-panel/certs/old.example.com/fullchain.pem\nssl_key = </etc/vps-panel/certs/old.example.com/privkey.pem\n";
+        assert!(names_cert_of(postfix, "", "old.example.com"));
+        assert!(names_cert_of("", dovecot, "old.example.com"));
+        for other in ["example.com", "old.example", "new.example.com"] {
+            assert!(!names_cert_of(postfix, dovecot, other), "{other}");
+        }
+        assert!(!names_cert_of("", "", "old.example.com"));
     }
 
     #[test]

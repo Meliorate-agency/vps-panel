@@ -26,16 +26,25 @@ export default function MoveToFolderButton({
   const [error, setError] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
+  const [pos, setPos] = useState<{
+    top?: number;
+    bottom?: number;
+    right: number;
+    maxHeight: number;
+  } | null>(null);
 
   useLayoutEffect(() => {
     if (!open || !wrapRef.current) return;
     function place() {
       const r = wrapRef.current!.getBoundingClientRect();
-      setPos({
-        top: r.bottom + 6,
-        right: Math.max(8, window.innerWidth - r.right),
-      });
+      const below = window.innerHeight - r.bottom - 14;
+      const above = r.top - 14;
+      const right = Math.max(8, window.innerWidth - r.right);
+      setPos(
+        below < 260 && above > below
+          ? { bottom: window.innerHeight - r.top + 6, right, maxHeight: above }
+          : { top: r.bottom + 6, right, maxHeight: below },
+      );
     }
     place();
     window.addEventListener("resize", place);
@@ -50,7 +59,8 @@ export default function MoveToFolderButton({
       if (popRef.current?.contains(target)) return;
       setOpen(false);
     }
-    function onScroll() {
+    function onScroll(e: Event) {
+      if (popRef.current?.contains(e.target as Node)) return;
       setOpen(false);
     }
     document.addEventListener("mousedown", onClick);
@@ -116,7 +126,10 @@ export default function MoveToFolderButton({
           style={{
             position: "fixed",
             top: pos.top,
+            bottom: pos.bottom,
             right: pos.right,
+            maxHeight: pos.maxHeight,
+            overflowY: "auto",
             minWidth: 180,
             background: "var(--bg-elev-solid)",
             border: "1px solid var(--border-strong)",

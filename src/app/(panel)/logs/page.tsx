@@ -1,5 +1,6 @@
 import { agent } from "@/lib/agent";
 import { requireSession } from "@/lib/auth";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import styles from "@/components/page.module.css";
 import LogTailer from "./LogTailer";
 
@@ -12,10 +13,10 @@ export default async function LogsPage({
 }) {
   const s = await requireSession();
   if (s.role !== "admin") return <AdminsOnly />;
-  const services = await agent.services.list().catch(() => []);
+  const services = await agent.services.list().catch(() => null);
   const sp = await searchParams;
   const initial = sp?.unit;
-  const unitOptions = services
+  const unitOptions = (services ?? [])
     .map((s) => s.unit)
     .filter((u) => u.endsWith(".service"))
     .sort();
@@ -27,6 +28,7 @@ export default async function LogsPage({
           <div className={styles.subtitle}>Live tail from journald.</div>
         </div>
       </div>
+      {!services && <ReadFailed what="The services" />}
       <LogTailer units={unitOptions} initial={initial} />
     </div>
   );

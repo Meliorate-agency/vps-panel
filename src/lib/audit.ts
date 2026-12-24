@@ -159,6 +159,18 @@ export function listAuditForDay(day: string, limit = 2000): AuditRow[] {
     .all(startUtc, endUtc, limit) as AuditRow[];
 }
 
+export function formatLongDay(day: string): string {
+  const d = new Date(`${day}T12:00:00Z`);
+  if (Number.isNaN(d.getTime())) return day;
+  return d.toLocaleDateString(undefined, {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
 export function formatAuditTs(utcTs: string): string {
   const fmt = new Intl.DateTimeFormat("en-GB", {
     timeZone: getPanelTimezone(),

@@ -1,6 +1,7 @@
 "use client";
 
 import { useActionState, useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
 import styles from "@/components/page.module.css";
 
 type Result =
@@ -28,7 +29,8 @@ export default function NginxCustomForm({ domain, initialDirectives, readError, 
   const [state, formAction, pending] = useActionState<Result | null, FormData>(action, null);
   const [text, setText] = useState(initialDirectives);
   const [saved, setSaved] = useState(initialDirectives);
-  const [, startTransition] = useTransition();
+  const [reading, startTransition] = useTransition();
+  const router = useRouter();
 
   const savedNow = state?.ok === true ? (state.data?.directives ?? saved) : saved;
   const dirty = text.trim() !== savedNow.trim();
@@ -57,7 +59,17 @@ export default function NginxCustomForm({ domain, initialDirectives, readError, 
       </p>
       {readError && (
         <div className={styles.error} style={{ marginBottom: 8 }}>
-          Could not read the current directives: {readError}
+          The current directives could not be read, so they cannot be changed right now: {readError}
+          <div style={{ marginTop: 8 }}>
+            <button
+              type="button"
+              className={styles.btnGhost}
+              disabled={reading}
+              onClick={() => startTransition(() => router.refresh())}
+            >
+              {reading ? "Reading..." : "Try again"}
+            </button>
+          </div>
         </div>
       )}
       <textarea
@@ -65,7 +77,8 @@ export default function NginxCustomForm({ domain, initialDirectives, readError, 
         className={styles.textarea}
         value={text}
         onChange={(e) => setText(e.target.value)}
-        placeholder={EXAMPLE}
+        placeholder={readError ? undefined : EXAMPLE}
+        readOnly={readError !== null}
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
@@ -75,7 +88,7 @@ export default function NginxCustomForm({ domain, initialDirectives, readError, 
         aria-label={`Custom nginx directives for ${domain}`}
       />
       <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
-        <button type="submit" className={styles.btn} disabled={pending || !dirty}>
+        <button type="submit" className={styles.btn} disabled={pending || !dirty || readError !== null}>
           {pending ? "Testing and saving..." : "Save"}
         </button>
         {dirty && !pending && (

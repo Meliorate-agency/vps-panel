@@ -12,6 +12,8 @@ export type PortActionResult =
   | { ok: true }
   | { ok: false; error: string; needsForce?: boolean; intent?: "allow" | "deny" };
 
+export type EnableUfwResult = { ok: true } | { ok: false; error: string; limitedSsh?: boolean };
+
 export async function firewallPortAction(
   _prev: PortActionResult | null,
   fd: FormData,
@@ -103,11 +105,20 @@ export async function fetchFailedByIpAction(
   }
 }
 
-export async function enableUfwAction(): Promise<ActionResult> {
+export async function enableUfwAction(
+  _prev: EnableUfwResult | null,
+  fd: FormData,
+): Promise<EnableUfwResult> {
   const s = await requireAdmin();
+  const sshFrom =
+    fd.get("open_ssh") === "1" ? "anywhere" : fd.get("keep_ssh_rules") === "1" ? "rules" : "ask";
   try {
-    await agent.firewall.enable();
+    await agent.firewall.enable(sshFrom);
   } catch (e: unknown) {
+    if (sshFrom === "ask" && e instanceof AgentError && e.status === 409) {
+      const error = agentErrorMessage(e).replace(/^conflict: /, "");
+      return { ok: false, error, limitedSsh: true };
+    }
     return failed(s.userId, "firewall.enable", undefined, e);
   }
   writeAudit({ actorId: s.userId, action: "firewall.enable", result: "ok" });

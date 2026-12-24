@@ -7,6 +7,7 @@ import {
   AgentError,
   type CreateRecord,
   type ReconcileZoneResp,
+  type SiteListEntry,
   type UpdateRecord,
 } from "@/lib/agent";
 import { requireAdmin } from "@/lib/auth";
@@ -77,8 +78,14 @@ export async function enableZoneAction(
 export async function adoptZoneAction(zone: string): Promise<ActionResult> {
   const s = await requireAdmin();
   const name = zone.trim().toLowerCase();
-  const zones = await agent.dns.listZones().catch(() => []);
-  const exists = zones.some((z) => z.name === name);
+  let exists: boolean;
+  try {
+    exists = (await agent.dns.listZones()).some((z) => z.name === name);
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    writeAudit({ actorId: s.userId, action: "dns.zones.adopt", target: name, result: "error", message: msg });
+    return { ok: false, error: `The DNS zones on this server could not be read, so nothing was changed: ${msg}` };
+  }
   if (!exists) {
     writeAudit({
       actorId: s.userId,
@@ -116,7 +123,7 @@ export async function reconcileZoneAction(
       action: "dns.zones.reconcile",
       target: zone,
       result: "ok",
-      message: `+${result.added.length} ~${result.updated.length} =${result.unchanged.length} extras:${result.non_standard_extras.length}`,
+      message: `+${result.added.length} -${result.removed?.length ?? 0} ~${result.updated.length} =${result.unchanged.length} extras:${result.non_standard_extras.length}`,
     });
     revalidatePath(`/domains/${encodeURIComponent(zone)}`);
     return { ok: true, data: result };
@@ -161,7 +168,23 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
     )
     .all(target, `%.${target.replace(/[%_]/g, "\\$&")}`) as { domain: string }[];
 
-  const agentVhosts = await agent.sites.list().catch(() => []);
+  let agentVhosts: SiteListEntry[];
+  try {
+    agentVhosts = await agent.sites.list();
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    writeAudit({
+      actorId: s.userId,
+      action: "domain.delete_cascade",
+      target,
+      result: "error",
+      message: `sites could not be listed: ${msg}`,
+    });
+    return {
+      ok: false,
+      error: `The sites on this server could not be read, so nothing was deleted: ${msg}`,
+    };
+  }
   const agentManaged = agentVhosts
     .filter((v) => v.domain === target || v.domain.endsWith(`.${target}`))
     .filter((v) => v.kind === "site" || v.kind === "external")
@@ -174,11 +197,13 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
   let siteResult: "deleted" | "missing" | "error" = "missing";
   let sitesDeleted = 0;
   const removed: string[] = [];
+  let warning: string | undefined;
   const alreadyRemoved = () =>
     removed.length > 0 ? ` (already removed: ${removed.join(", ")})` : "";
   for (const domain of allDomains) {
     try {
-      await agent.sites.delete(domain);
+      const deleted = await agent.sites.delete(domain);
+      warning = deleted.warning;
       siteResult = "deleted";
       sitesDeleted += 1;
       removed.push(domain);
@@ -239,10 +264,11 @@ export async function deleteDomainAction(zone: string): Promise<ActionResult> {
     action: "domain.delete_cascade",
     target,
     result: "ok",
-    message: `sites_deleted=${sitesDeleted} site=${siteResult} dns=${dnsResult}`,
+    message: `sites_deleted=${sitesDeleted} site=${siteResult} dns=${dnsResult}${warning ? ` ${warning}` : ""}`,
   });
   revalidatePath("/domains");
   revalidatePath(`/domains/${encodeURIComponent(target)}`);
+  if (warning) redirect(`/domains?warning=${encodeURIComponent(warning)}`);
   return { ok: true };
 }
 

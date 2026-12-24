@@ -1,6 +1,6 @@
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
-use crate::fs_atomic;
+use crate::fs_atomic::{self, Dir};
 use crate::ipc::OkResponse;
 use axum::{
     extract::{Path as AxPath, Query},
@@ -9,6 +9,7 @@ use axum::{
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 use uuid::Uuid;
@@ -334,54 +335,139 @@ pub(crate) async fn resolve_read_file(
     Ok((canon, meta))
 }
 
-async fn move_path(src: &Path, dst: &Path) -> AgentResult<()> {
-    match fs::rename(src, dst).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(EXDEV) => move_across(src, dst).await,
-        Err(e) => Err(AgentError::Io(e)),
+const EXDEV: i32 = 18;
+
+async fn open_folder(path: &Path) -> AgentResult<Dir> {
+    let path = path.to_path_buf();
+    fs_atomic::blocking(move || Dir::open(&path)).await
+}
+
+struct Item {
+    dir: Dir,
+    name: OsString,
+    shown: PathBuf,
+}
+
+impl Item {
+    async fn at(path: &Path) -> AgentResult<Item> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(AgentError::Invalid("path must name a file or folder".into()));
+        };
+        Ok(Item {
+            dir: open_folder(parent).await?,
+            name: name.to_owned(),
+            shown: path.to_path_buf(),
+        })
+    }
+
+    fn exists(&self) -> AgentResult<bool> {
+        self.dir.has(&self.name)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.child(&self.name)
     }
 }
 
-const EXDEV: i32 = 18;
-
-async fn move_across(src: &Path, dst: &Path) -> AgentResult<()> {
-    exec::run(
-        "mv",
-        [
-            std::ffi::OsStr::new("-T"),
-            src.as_os_str(),
-            dst.as_os_str(),
-        ],
-    )
-    .await?;
-    Ok(())
-}
-
-async fn move_to_trash(src: &Path, payload: &Path) -> AgentResult<()> {
-    match fs::rename(src, payload).await {
+async fn move_item(src: Item, dst: Item, into_trash: bool) -> AgentResult<()> {
+    match src.dir.rename(&src.name, &dst.dir, &dst.name) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(EXDEV) => {
-            if let Some(free) = available_bytes(Path::new(TRASH_DIR)) {
-                check_fits_in_trash(src, free).await?;
+            if let Some(free) = available_bytes(&dst.dir.path()) {
+                if into_trash {
+                    check_fits_in_trash(&src.path(), &src.shown, free).await?;
+                } else {
+                    check_fits(&src.path(), &src.shown, free).await?;
+                }
             }
-            move_across(src, payload).await
+            tokio::spawn(move_across(src, dst))
+                .await
+                .map_err(|e| AgentError::Other(anyhow::anyhow!("move task: {e}")))?
         }
         Err(e) => Err(AgentError::Io(e)),
     }
 }
 
-async fn check_fits_in_trash(src: &Path, free: u64) -> AgentResult<()> {
+async fn move_across(src: Item, dst: Item) -> AgentResult<()> {
+    remove_stale_parts(&dst.dir.path()).await;
+    let part = OsString::from(format!("{}{}.tmp", move_part_prefix(), Uuid::new_v4()));
+    let copy = dst.dir.child(&part);
+    let copied = exec::run(
+        "cp",
+        [OsStr::new("-aT"), OsStr::new("--"), src.path().as_os_str(), copy.as_os_str()],
+    )
+    .await
+    .map(|_| ())
+    .and_then(|()| match dst.exists()? {
+        true => Err(AgentError::Conflict(format!("{} already exists", dst.shown.display()))),
+        false => dst.dir.rename(&part, &dst.dir, &dst.name).map_err(AgentError::Io),
+    });
+    if let Err(e) = copied {
+        let _ = remove_tree(&copy).await;
+        return Err(e);
+    }
+    remove_tree(&src.path()).await.map_err(|e| {
+        AgentError::Conflict(format!(
+            "{} was copied to {}, but the original could not be removed completely: {e}",
+            src.shown.display(),
+            dst.shown.display()
+        ))
+    })
+}
+
+async fn remove_tree(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path).await {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path).await,
+        Ok(_) => fs::remove_file(path).await,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn move_part_prefix() -> &'static str {
+    static PREFIX: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{MOVE_PART}{}.", Uuid::new_v4()));
+    &PREFIX
+}
+
+const MOVE_PART: &str = ".vps-panel-move.";
+
+fn is_abandoned_move(name: &str) -> bool {
+    !name.starts_with(move_part_prefix())
+        && name
+            .strip_prefix(MOVE_PART)
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(run, id)| Uuid::parse_str(run).is_ok() && Uuid::parse_str(id).is_ok())
+}
+
+async fn size_up_to(path: &Path, room: u64) -> AgentResult<u64> {
+    let tree = path.to_path_buf();
+    fs_atomic::blocking(move || Ok(tree_bytes(&tree, room))).await
+}
+
+async fn check_fits(src: &Path, shown: &Path, free: u64) -> AgentResult<()> {
     let room = free.saturating_sub(MIN_FREE_BYTES);
-    let tree = src.to_path_buf();
-    let size = tokio::task::spawn_blocking(move || tree_bytes(&tree, room))
-        .await
-        .map_err(|e| AgentError::Other(anyhow::anyhow!("measure {}: {e}", src.display())))?;
-    if size > room {
+    if size_up_to(src, room).await? > room {
+        return Err(AgentError::Conflict(format!(
+            "{} goes to another disk and does not fit there: that disk has {} MB free, and {} MB \
+             must stay free. Free some space there first.",
+            shown.display(),
+            free / (1024 * 1024),
+            MIN_FREE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+async fn check_fits_in_trash(src: &Path, shown: &Path, free: u64) -> AgentResult<()> {
+    let room = free.saturating_sub(MIN_FREE_BYTES);
+    if size_up_to(src, room).await? > room {
         return Err(AgentError::Conflict(format!(
             "{} is on another disk than the trash and does not fit there: the trash is on the \
              system disk, which has {} MB free, and {} MB must stay free. Empty the trash or \
              free space on the system disk first, or delete it from the terminal.",
-            src.display(),
+            shown.display(),
             free / (1024 * 1024),
             MIN_FREE_BYTES / (1024 * 1024)
         )));
@@ -490,7 +576,8 @@ pub async fn list(Query(q): Query<ListQuery>) -> AgentResult<Json<ListResponse>>
     let root = find_root(&q.root)?;
     let dir = resolve_dir(root, &q.path).await?;
 
-    let mut rd = fs::read_dir(&dir).await.map_err(AgentError::Io)?;
+    let opened = open_folder(&dir).await?;
+    let mut rd = fs::read_dir(opened.path()).await.map_err(AgentError::Io)?;
     let mut entries: Vec<Entry> = Vec::new();
     let mut truncated = false;
     let mut users: HashMap<u32, String> = HashMap::new();
@@ -501,7 +588,7 @@ pub async fn list(Query(q): Query<ListQuery>) -> AgentResult<Json<ListResponse>>
             truncated = true;
             break;
         }
-        let name = e.file_name().to_string_lossy().into_owned();
+        let raw_name = e.file_name();
         let path = e.path();
         let meta = match fs::symlink_metadata(&path).await {
             Ok(m) => m,
@@ -524,7 +611,7 @@ pub async fn list(Query(q): Query<ListQuery>) -> AgentResult<Json<ListResponse>>
         };
 
         entries.push(Entry {
-            name,
+            name: raw_name.to_string_lossy().into_owned(),
             kind,
             size: meta.len(),
             modified: mtime_rfc3339(&meta),
@@ -533,7 +620,7 @@ pub async fn list(Query(q): Query<ListQuery>) -> AgentResult<Json<ListResponse>>
             group: gid_name(owner_gid(&meta), &mut groups),
             link_target,
             link_is_dir,
-            locked: entry_locked(&path),
+            locked: raw_name.to_str().is_none() || entry_locked(&dir.join(&raw_name)),
         });
     }
 
@@ -613,14 +700,6 @@ fn gid_name(gid: u32, cache: &mut HashMap<u32, String>) -> String {
         .clone()
 }
 
-#[cfg(unix)]
-async fn inherit_owner(parent: &Path, child: &Path) {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(meta) = fs::metadata(parent).await {
-        let _ = fs_atomic::chown_blocking(child, meta.uid(), meta.gid());
-    }
-}
-
 #[cfg(not(unix))]
 fn mode_string(_meta: &std::fs::Metadata) -> String {
     "0000".to_string()
@@ -651,8 +730,12 @@ fn gid_name(gid: u32, _cache: &mut HashMap<u32, String>) -> String {
     gid.to_string()
 }
 
-#[cfg(not(unix))]
-async fn inherit_owner(_parent: &Path, _child: &Path) {}
+fn give_to_folder_owner(dir: &Dir, name: &OsStr) {
+    let owner = crate::handlers::apps::owner_of_new_app_folder(dir).or_else(|| dir.owner().ok());
+    if let Some((uid, gid)) = owner {
+        let _ = dir.chown(name, uid, gid);
+    }
+}
 
 #[derive(Deserialize)]
 pub struct CreateReq {
@@ -681,7 +764,8 @@ async fn create_entry(req: CreateReq, is_dir: bool) -> AgentResult<Json<CreatedR
     validate_name(&req.name)?;
     let dir = resolve_dir(root, &req.path).await?;
     let target = guard_new_entry(root, &dir, req.name.as_ref())?;
-    if fs::symlink_metadata(&target).await.is_ok() {
+    let item = Item::at(&target).await?;
+    if item.exists()? {
         return Err(AgentError::Conflict(format!(
             "{:?} already exists here",
             req.name
@@ -689,12 +773,12 @@ async fn create_entry(req: CreateReq, is_dir: bool) -> AgentResult<Json<CreatedR
     }
 
     if is_dir {
-        fs::create_dir(&target).await.map_err(AgentError::Io)?;
-        fs_atomic::chmod(&target, 0o755).await?;
+        item.dir.make_dir(&item.name, 0o755)?;
     } else {
-        fs_atomic::write(&target, b"", 0o644).await?;
+        item.dir.create_file(&item.name)?;
+        item.dir.chmod(&item.name, 0o644)?;
     }
-    inherit_owner(&dir, &target).await;
+    give_to_folder_owner(&item.dir, &item.name);
 
     let rel = join_rel(&req.path, &req.name);
     Ok(Json(CreatedResponse { ok: true, path: rel }))
@@ -712,7 +796,8 @@ pub async fn rename(Json(req): Json<RenameReq>) -> AgentResult<Json<CreatedRespo
     validate_name(&req.new_name)?;
     let src = resolve_leaf(root, &req.path).await?;
     guard_write(root, &src)?;
-    if fs::symlink_metadata(&src).await.is_err() {
+    let item = Item::at(&src).await?;
+    if !item.exists()? {
         return Err(AgentError::NotFound);
     }
 
@@ -726,14 +811,15 @@ pub async fn rename(Json(req): Json<RenameReq>) -> AgentResult<Json<CreatedRespo
             path: req.path,
         }));
     }
-    if fs::symlink_metadata(&dst).await.is_ok() {
+    let new_name = OsStr::new(&req.new_name);
+    if item.dir.has(new_name)? {
         return Err(AgentError::Conflict(format!(
             "{:?} already exists here",
             req.new_name
         )));
     }
     guard_write(root, &dst)?;
-    fs::rename(&src, &dst).await.map_err(AgentError::Io)?;
+    item.dir.rename(&item.name, &item.dir, new_name).map_err(AgentError::Io)?;
 
     let parent_rel = clean_rel(&req.path)?
         .parent()
@@ -784,7 +870,8 @@ pub async fn move_items(Json(req): Json<MoveReq>) -> AgentResult<Json<MoveRespon
 async fn move_one(root: &RootDef, rel: &str, dest: &Path) -> AgentResult<()> {
     let src = resolve_leaf(root, rel).await?;
     guard_write(root, &src)?;
-    if fs::symlink_metadata(&src).await.is_err() {
+    let item = Item::at(&src).await?;
+    if !item.exists()? {
         return Err(AgentError::NotFound);
     }
     let name = src
@@ -799,10 +886,11 @@ async fn move_one(root: &RootDef, rel: &str, dest: &Path) -> AgentResult<()> {
             "cannot move a folder into itself".into(),
         ));
     }
-    if fs::symlink_metadata(&target).await.is_ok() {
+    let target = Item::at(&target).await?;
+    if target.exists()? {
         return Err(AgentError::Conflict("already exists in the destination".into()));
     }
-    move_path(&src, &target).await
+    move_item(item, target, false).await
 }
 
 fn join_rel(dir: &str, name: &str) -> String {
@@ -835,13 +923,18 @@ pub(crate) fn available_bytes(_path: &Path) -> Option<u64> {
     None
 }
 
-async fn remove_stale_upload_parts(dir: &Path) {
+async fn remove_stale_parts(dir: &Path) {
     let Ok(mut entries) = fs::read_dir(dir).await else {
         return;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
-        if !is_upload_part(&name.to_string_lossy()) {
+        let name = name.to_string_lossy();
+        if is_abandoned_move(&name) {
+            let _ = remove_tree(&entry.path()).await;
+            continue;
+        }
+        if !is_upload_part(&name) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(entry.path()).await else {
@@ -875,14 +968,16 @@ pub async fn upload(
     validate_name(&q.name)?;
     let dir = resolve_dir(root, &q.path).await?;
     let target = guard_new_entry(root, &dir, q.name.as_ref())?;
-    if !q.overwrite && fs::symlink_metadata(&target).await.is_ok() {
+    let item = Item::at(&target).await?;
+    if !q.overwrite && item.exists()? {
         return Err(AgentError::Conflict(format!(
             "{:?} already exists here",
             q.name
         )));
     }
 
-    if let Some(free) = available_bytes(&dir) {
+    let folder = item.dir.path();
+    if let Some(free) = available_bytes(&folder) {
         if free < MIN_FREE_BYTES {
             return Err(AgentError::Conflict(format!(
                 "only {} MB free on this filesystem — free some space first",
@@ -891,9 +986,9 @@ pub async fn upload(
         }
     }
 
-    remove_stale_upload_parts(&dir).await;
-    let tmp = dir.join(format!(".vps-panel-upload.{}.tmp", Uuid::new_v4()));
-    let mut file = fs::File::create(&tmp).await.map_err(AgentError::Io)?;
+    remove_stale_parts(&folder).await;
+    let tmp = OsString::from(format!(".vps-panel-upload.{}.tmp", Uuid::new_v4()));
+    let mut file = fs::File::from_std(item.dir.create_file(&tmp)?);
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
     let mut since_check: u64 = 0;
@@ -913,7 +1008,7 @@ pub async fn upload(
             }
             if since_check >= 8 * 1024 * 1024 {
                 since_check = 0;
-                if let Some(free) = available_bytes(&dir) {
+                if let Some(free) = available_bytes(&folder) {
                     if free < MIN_FREE_BYTES {
                         return Err(AgentError::Conflict(
                             "ran out of disk space partway through — upload aborted".into(),
@@ -929,24 +1024,23 @@ pub async fn upload(
     .await;
 
     drop(file);
-    if let Err(e) = outcome {
-        let _ = fs::remove_file(&tmp).await;
+    let old = fs::symlink_metadata(item.path()).await.ok().filter(|old| old.is_file());
+    let finished = outcome.and_then(|()| {
+        match &old {
+            Some(old) => {
+                item.dir.chmod(&tmp, perm_bits(old))?;
+                let _ = item.dir.chown(&tmp, owner_uid(old), owner_gid(old));
+            }
+            None => {
+                item.dir.chmod(&tmp, 0o644)?;
+                give_to_folder_owner(&item.dir, &tmp);
+            }
+        }
+        item.dir.rename(&tmp, &item.dir, &item.name).map_err(AgentError::Io)
+    });
+    if let Err(e) = finished {
+        let _ = item.dir.remove_file(&tmp);
         return Err(e);
-    }
-
-    match fs::symlink_metadata(&target).await {
-        Ok(old) if old.is_file() => {
-            fs_atomic::chmod(&tmp, perm_bits(&old)).await?;
-            let _ = fs_atomic::chown_blocking(&tmp, owner_uid(&old), owner_gid(&old));
-        }
-        _ => {
-            fs_atomic::chmod(&tmp, 0o644).await?;
-            inherit_owner(&dir, &tmp).await;
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, &target).await {
-        let _ = fs::remove_file(&tmp).await;
-        return Err(AgentError::Io(e));
     }
 
     Ok(Json(CreatedResponse {
@@ -1033,7 +1127,10 @@ pub async fn download(Query(q): Query<DownloadQuery>) -> AgentResult<axum::respo
     use axum::http::header;
     use tokio::io::AsyncReadExt;
 
-    let (canon, meta) = resolve_read_file(&q.root, &q.path).await?;
+    let (canon, _) = resolve_read_file(&q.root, &q.path).await?;
+    let item = Item::at(&canon).await?;
+    let file = item.dir.read_file(&item.name)?;
+    let length = file.metadata().map_err(AgentError::Io)?.len();
 
     let name = canon
         .file_name()
@@ -1047,7 +1144,7 @@ pub async fn download(Query(q): Query<DownloadQuery>) -> AgentResult<axum::respo
     };
     let ascii_name = ascii_fallback_name(&name);
 
-    let mut file = fs::File::open(&canon).await.map_err(AgentError::Io)?;
+    let mut file = fs::File::from_std(file);
     let stream = async_stream::stream! {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -1064,7 +1161,7 @@ pub async fn download(Query(q): Query<DownloadQuery>) -> AgentResult<axum::respo
 
     axum::response::Response::builder()
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CONTENT_LENGTH, meta.len())
+        .header(header::CONTENT_LENGTH, length)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(
             header::CONTENT_DISPOSITION,
@@ -1141,8 +1238,8 @@ pub(crate) async fn trash_system_path(src: &Path) -> AgentResult<String> {
 }
 
 async fn trash_path(root: &RootDef, src: &Path) -> AgentResult<String> {
-    let src = src.to_path_buf();
-    let meta = fs::symlink_metadata(&src)
+    let item = Item::at(src).await?;
+    let meta = fs::symlink_metadata(item.path())
         .await
         .map_err(|_| AgentError::NotFound)?;
     let ft = meta.file_type();
@@ -1171,7 +1268,7 @@ async fn trash_path(root: &RootDef, src: &Path) -> AgentResult<String> {
     let payload_dir = entry_dir.join("payload");
     fs_atomic::ensure_dir(&payload_dir, 0o700).await?;
 
-    let payload = payload_dir.join(&name);
+    let payload = Item::at(&payload_dir.join(&name)).await?;
     let manifest = TrashMeta {
         id: id.clone(),
         name,
@@ -1185,7 +1282,7 @@ async fn trash_path(root: &RootDef, src: &Path) -> AgentResult<String> {
         .map_err(|e| AgentError::Other(anyhow::anyhow!("serialize trash meta: {e}")))?;
     let moved = async {
         fs_atomic::write(&entry_dir.join("meta.json"), &body, 0o600).await?;
-        move_to_trash(&src, &payload).await
+        move_item(item, payload, true).await
     }
     .await;
     if let Err(e) = moved {
@@ -1270,15 +1367,17 @@ pub async fn trash_restore(Json(req): Json<RestoreReq>) -> AgentResult<Json<Rest
     let original = PathBuf::from(&meta.original_path);
     guard_restore(root, &original)?;
     let target = restore_target(root, &original).await?;
-    if fs::symlink_metadata(&target).await.is_ok() {
+    let target = Item::at(&target).await?;
+    if target.exists()? {
         return Err(AgentError::Conflict(format!(
             "{} already exists — rename or move it first",
             meta.original_path
         )));
     }
 
-    move_path(&entry_dir.join("payload").join(&meta.name), &target).await?;
-    let _ = fs::remove_dir_all(&entry_dir).await;
+    let payload = Item::at(&entry_dir.join("payload").join(&meta.name)).await?;
+    move_item(payload, target, false).await?;
+    let _ = remove_trash_entry(&entry_dir).await;
     Ok(Json(RestoreResponse {
         ok: true,
         restored_to: meta.original_path,
@@ -1314,37 +1413,79 @@ pub async fn trash_purge_one(AxPath(id): AxPath<String>) -> AgentResult<Json<OkR
     if fs::metadata(&entry_dir).await.is_err() {
         return Err(AgentError::NotFound);
     }
-    fs::remove_dir_all(&entry_dir).await.map_err(AgentError::Io)?;
+    remove_trash_entry(&entry_dir).await.map_err(|e| {
+        AgentError::Conflict(format!("not everything could be deleted, so it is still in the trash: {e}"))
+    })?;
     Ok(Json(OkResponse::default()))
+}
+
+async fn remove_trash_entry(entry_dir: &Path) -> std::io::Result<()> {
+    remove_tree(&entry_dir.join("payload")).await?;
+    remove_tree(entry_dir).await
 }
 
 pub async fn trash_empty() -> AgentResult<Json<OkResponse>> {
-    let mut rd = match fs::read_dir(TRASH_DIR).await {
-        Ok(rd) => rd,
-        Err(_) => return Ok(Json(OkResponse::default())),
-    };
-    while let Ok(Some(e)) = rd.next_entry().await {
-        let _ = fs::remove_dir_all(e.path()).await;
-    }
+    empty_trash_in(Path::new(TRASH_DIR)).await?;
     Ok(Json(OkResponse::default()))
 }
 
+async fn empty_trash_in(trash: &Path) -> AgentResult<()> {
+    let mut rd = match fs::read_dir(trash).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(AgentError::Io(e)),
+    };
+    let mut left = Vec::new();
+    while let Some(e) = rd.next_entry().await.map_err(AgentError::Io)? {
+        let path = e.path();
+        let name = read_meta(&path).await.map(|m| m.name);
+        if let Err(err) = remove_trash_entry(&path).await {
+            let name = name.unwrap_or_else(|| "an item without a name".into());
+            left.push(format!("{name} ({err})"));
+        }
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(AgentError::Conflict(format!(
+        "some items could not be deleted and are still in the trash: {}",
+        left.join(", ")
+    )))
+}
+
 pub async fn purge_expired() {
-    let Ok(mut rd) = fs::read_dir(TRASH_DIR).await else {
+    purge_expired_in(Path::new(TRASH_DIR)).await;
+}
+
+async fn purge_expired_in(trash: &Path) {
+    let Ok(mut rd) = fs::read_dir(trash).await else {
         return;
     };
     while let Ok(Some(e)) = rd.next_entry().await {
         let path = e.path();
-        let Some(meta) = read_meta(&path).await else {
-            continue;
+        let id = e.file_name().to_string_lossy().into_owned();
+        let done = match read_meta(&path).await {
+            Some(meta) => is_expired(&meta),
+            None => is_leftover_entry(&path, &id).await,
         };
-        if is_expired(&meta) {
-            match fs::remove_dir_all(&path).await {
-                Ok(()) => tracing::info!(id = %meta.id, name = %meta.name, "purged expired trash entry"),
-                Err(err) => tracing::warn!(id = %meta.id, %err, "failed to purge trash entry"),
+        if done {
+            match remove_trash_entry(&path).await {
+                Ok(()) => tracing::info!(%id, "purged expired trash entry"),
+                Err(err) => tracing::warn!(%id, %err, "failed to purge trash entry"),
             }
         }
     }
+}
+
+async fn is_leftover_entry(entry_dir: &Path, id: &str) -> bool {
+    let without_meta = matches!(
+        fs::symlink_metadata(entry_dir.join("meta.json")).await,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    let trashed_at = id
+        .split_once('-')
+        .and_then(|(at, _)| chrono::NaiveDateTime::parse_from_str(at, "%Y%m%d%H%M%S").ok());
+    without_meta && trashed_at.is_some_and(|at| Utc::now().naive_utc() - at > Duration::days(1))
 }
 
 pub async fn ensure_drive_dir() {
@@ -1575,9 +1716,9 @@ mod tests {
     async fn a_cross_device_trash_that_would_fill_the_disk_is_refused() {
         const MB: u64 = 1024 * 1024;
         let dir = scratch_tree(32);
-        assert!(check_fits_in_trash(&dir, MIN_FREE_BYTES + 64 * MB).await.is_ok());
+        assert!(check_fits_in_trash(&dir, &dir, MIN_FREE_BYTES + 64 * MB).await.is_ok());
         for free in [MIN_FREE_BYTES + MB, MIN_FREE_BYTES / 2] {
-            let err = check_fits_in_trash(&dir, free).await.unwrap_err();
+            let err = check_fits_in_trash(&dir, &dir, free).await.unwrap_err();
             assert!(matches!(err, AgentError::Conflict(_)), "{err}");
             let msg = err.to_string();
             assert!(msg.contains("does not fit") && msg.contains("terminal"), "{msg}");
@@ -1674,5 +1815,110 @@ mod tests {
 
         meta.trashed_at = "not a timestamp".into();
         assert!(!is_expired(&meta));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("files-{name}-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_move_to_another_disk_lands_whole_and_then_leaves_the_source() {
+        let dir = scratch("across");
+        std::fs::create_dir_all(dir.join("from/tree/sub")).unwrap();
+        std::fs::write(dir.join("from/tree/sub/file"), b"body").unwrap();
+        std::fs::create_dir(dir.join("to")).unwrap();
+        let old = dir.join("to").join(format!("{MOVE_PART}{}.{}.tmp", Uuid::new_v4(), Uuid::new_v4()));
+        std::fs::create_dir(&old).unwrap();
+
+        let src = Item::at(&dir.join("from/tree")).await.unwrap();
+        let dst = Item::at(&dir.join("to/tree")).await.unwrap();
+        move_across(src, dst).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("to/tree/sub/file")).unwrap(), b"body");
+        assert!(!dir.join("from/tree").exists() && !old.exists());
+
+        std::fs::write(dir.join("from/tree"), b"new").unwrap();
+        let src = Item::at(&dir.join("from/tree")).await.unwrap();
+        let dst = Item::at(&dir.join("to/tree")).await.unwrap();
+        assert!(move_across(src, dst).await.is_err());
+        assert_eq!(std::fs::read(dir.join("from/tree")).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.join("to")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_move_of_this_run_is_never_taken_for_a_leftover() {
+        assert!(!is_abandoned_move(&format!("{}{}.tmp", move_part_prefix(), Uuid::new_v4())));
+        assert!(is_abandoned_move(&format!("{MOVE_PART}{}.{}.tmp", Uuid::new_v4(), Uuid::new_v4())));
+        for other in [".vps-panel-move.notes.tmp", ".vps-panel-move.a.b.tmp", "notes.tmp"] {
+            assert!(!is_abandoned_move(other), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_that_does_not_fit_on_the_other_disk_is_refused() {
+        let dir = scratch("fits");
+        std::fs::write(dir.join("file"), vec![1u8; 64 * 1024]).unwrap();
+        assert!(check_fits(&dir, &dir, MIN_FREE_BYTES + 64 * 1024 * 1024).await.is_ok());
+        assert!(check_fits(&dir, &dir, MIN_FREE_BYTES).await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn trash_entry(trash: &Path, days_ago: i64, meta: Option<&str>) -> PathBuf {
+        let at = Utc::now() - Duration::days(days_ago);
+        let id = format!("{}-{}", at.format("%Y%m%d%H%M%S"), &Uuid::new_v4().to_string()[..8]);
+        let entry = trash.join(&id);
+        std::fs::create_dir_all(entry.join("payload/folder")).unwrap();
+        std::fs::write(entry.join("payload/folder/file"), b"x").unwrap();
+        if let Some(name) = meta {
+            let meta = TrashMeta {
+                id,
+                name: name.into(),
+                kind: "dir".into(),
+                root_id: "drive".into(),
+                original_path: format!("/srv/drive/{name}"),
+                size: 1,
+                trashed_at: at.to_rfc3339(),
+            };
+            std::fs::write(entry.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        }
+        entry
+    }
+
+    #[tokio::test]
+    async fn the_purge_removes_expired_items_and_leftovers_only() {
+        let trash = scratch("purge");
+        let fresh = trash_entry(&trash, 3, Some("fresh"));
+        let expired = trash_entry(&trash, TRASH_RETENTION_DAYS + 1, Some("expired"));
+        let leftover = trash_entry(&trash, 2, None);
+        let starting = trash_entry(&trash, 0, None);
+        let damaged = trash_entry(&trash, 90, None);
+        std::fs::write(damaged.join("meta.json"), b"{").unwrap();
+        purge_expired_in(&trash).await;
+        assert!(fresh.exists() && starting.exists() && damaged.exists());
+        assert!(!expired.exists() && !leftover.exists());
+
+        empty_trash_in(&trash).await.unwrap();
+        assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+        std::fs::remove_dir_all(&trash).unwrap();
+        assert!(empty_trash_in(&trash).await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_that_is_not_text_is_listed_as_locked() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = scratch("names");
+        std::fs::write(dir.join("plain"), b"").unwrap();
+        std::fs::write(dir.join(OsStr::from_bytes(b"caf\xe9")), b"").unwrap();
+        let path = dir.to_string_lossy().trim_start_matches('/').to_string();
+        let Json(listed) = list(Query(ListQuery { root: "fs".into(), path })).await.unwrap();
+        let locked: Vec<bool> = listed.entries.iter().map(|e| e.locked).collect();
+        assert_eq!(listed.entries.len(), 2);
+        assert_eq!(locked, [true, false]);
+        assert!(listed.entries[0].name.contains('\u{fffd}'));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

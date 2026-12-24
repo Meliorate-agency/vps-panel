@@ -1048,6 +1048,19 @@ pub(crate) struct FamilyCtx<'a> {
     pub off: &'a [String],
     pub forced: &'a [String],
     pub helo_zone: Option<&'a HeloZone>,
+    pub relay: Option<&'a str>,
+}
+
+fn relay_item(addr: &str, relay: &str) -> MailCheckItem {
+    item(
+        "relay",
+        "Reverse DNS and SPF",
+        Status::Ok,
+        format!(
+            "Not needed for {addr}: outgoing mail is handed to {relay}, so receivers look at the address of {relay}, not at this one. \
+             The SPF record of each mail domain must allow {relay}."
+        ),
+    )
 }
 
 async fn family_check(
@@ -1060,7 +1073,9 @@ async fn family_check(
     ctx: &FamilyCtx<'_>,
 ) -> MailIpFamilyCheck {
     let mut checks = vec![address_item];
-    if let Some(addr) = address.as_deref() {
+    if let (Some(addr), Some(relay)) = (address.as_deref(), ctx.relay) {
+        checks.push(relay_item(addr, relay));
+    } else if let Some(addr) = address.as_deref() {
         let ptr = r.lookup(addr, "PTR").await;
         let mut forward: Vec<(String, Lookup)> = Vec::new();
         if let Lookup::Records(names) = &ptr {
@@ -1195,6 +1210,7 @@ pub(crate) async fn ipv6_check_excusing(
         off: off_held(addrs),
         forced,
         helo_zone: helo_zone.as_ref(),
+        relay: None,
     };
     bounded_family_check(
         dig,
@@ -1220,8 +1236,9 @@ pub async fn ip_check(State(state): State<AppState>) -> AgentResult<Json<MailIpC
         off: off_held(&addrs),
         forced: &forced,
         helo_zone: helo_zone.as_ref(),
+        relay: None,
     };
-    let v4_ctx = FamilyCtx::default();
+    let v4_ctx = FamilyCtx { relay: relay_of(&addrs), ..FamilyCtx::default() };
     let (ipv4, ipv6) = tokio::join!(
         bounded_family_check(&dig, Family::V4, addrs.ipv4.clone(), v4_item, &addrs.helo, &domains, &v4_ctx),
         bounded_family_check(
@@ -1241,8 +1258,26 @@ pub async fn ip_check(State(state): State<AppState>) -> AgentResult<Json<MailIpC
     }))
 }
 
+fn relay_of(addrs: &MailAddrs) -> Option<&str> {
+    Some(addrs.relayhost.trim()).filter(|r| !r.is_empty())
+}
+
+async fn receives_ipv4_only() -> bool {
+    let out = crate::exec::run("postconf", ["-h", "inet_protocols"]).await;
+    out.is_ok_and(|out| ipv4_only(&out.stdout))
+}
+
+fn ipv4_only(inet_protocols: &str) -> bool {
+    let mut names = inet_protocols.split([',', ' ', '\t', '\n']).filter(|p| !p.is_empty()).peekable();
+    names.peek().is_some() && names.all(|p| p.eq_ignore_ascii_case("ipv4"))
+}
+
 struct DomainCtx<'a> {
     domain: &'a str,
+    own_ipv4s: &'a [String],
+    zones: &'a [String],
+    relay: Option<&'a str>,
+    ipv4_only: bool,
     ipv4: Option<&'a str>,
     ipv6: Option<&'a str>,
     own_ipv6s: &'a [String],
@@ -1277,6 +1312,30 @@ impl DomainCtx<'_> {
         } else {
             format!("Add this record where the DNS of {d} is hosted: {record}")
         }
+    }
+
+    fn is_here(&self, host: &str) -> bool {
+        let within = |zone: &str| host == zone || host.ends_with(&format!(".{zone}"));
+        within(self.domain) || self.zones.iter().any(|z| within(z))
+    }
+
+    fn fix_host(&self, managed: bool, host: &str, record: &str) -> String {
+        let within = |zone: &str| host == zone || host.ends_with(&format!(".{zone}"));
+        if within(self.domain) {
+            return self.fix(managed, record);
+        }
+        match self.zones.iter().filter(|z| within(z)).max_by_key(|z| z.len()) {
+            Some(zone) => format!("Set this record in the zone {zone} (Domains > {zone}): {record}"),
+            None => self.fix(managed, record),
+        }
+    }
+
+    fn received_elsewhere(&self, host: &str) -> String {
+        let d = self.domain;
+        format!(
+            "Mail for {d} is received by {host}, not by this server. If that is what you want, there is nothing to change. \
+             To receive it here, change the MX record of {d} to mail.{d}."
+        )
     }
 
     fn remove_at(&self, managed: bool) -> String {
@@ -1321,6 +1380,12 @@ fn a_item(a: &Lookup, host: &str, c: &DomainCtx<'_>, managed: bool) -> MailCheck
         Lookup::Records(addrs) if addrs.iter().any(|x| x == v4) => {
             item(ID, LABEL, Status::Ok, format!("{host} resolves to {v4}, this server."))
         }
+        Lookup::Records(addrs) if addrs.iter().any(|x| c.own_ipv4s.contains(x)) => {
+            item(ID, LABEL, Status::Ok, format!("{host} resolves to {}, this server.", join_names(addrs)))
+        }
+        Lookup::Records(_) | Lookup::Empty if !c.is_here(host) => {
+            item(ID, LABEL, Status::Warn, c.received_elsewhere(host))
+        }
         Lookup::Records(addrs) => {
             let whose = match c.foreign_v4 {
                 Some(foreign) if addrs.iter().any(|x| x == foreign) => {
@@ -1336,7 +1401,7 @@ fn a_item(a: &Lookup, host: &str, c: &DomainCtx<'_>, managed: bool) -> MailCheck
                     "{host} resolves to {}{whose} ({v4}): mail for {} is delivered somewhere else. {}",
                     join_names(addrs),
                     c.domain,
-                    c.fix(managed, &record)
+                    c.fix_host(managed, host, &record)
                 ),
             )
         }
@@ -1344,7 +1409,7 @@ fn a_item(a: &Lookup, host: &str, c: &DomainCtx<'_>, managed: bool) -> MailCheck
             ID,
             LABEL,
             Status::Fail,
-            format!("{host} has no A record, so mail for {} cannot be delivered. {}", c.domain, c.fix(managed, &record)),
+            format!("{host} has no A record, so mail for {} cannot be delivered. {}", c.domain, c.fix_host(managed, host, &record)),
         ),
         Lookup::Failed(why) => item(ID, LABEL, Status::Fail, format!("{host} could not be looked up: {why}.")),
     }
@@ -1359,6 +1424,18 @@ fn aaaa_item(aaaa: &Lookup, host: &str, c: &DomainCtx<'_>, managed: bool) -> Mai
                 .iter()
                 .find(|a| Some(a.as_str()) == c.ipv6 || c.own_ipv6s.contains(*a))
             {
+                if c.ipv4_only {
+                    return item(
+                        ID,
+                        LABEL,
+                        Status::Warn,
+                        format!(
+                            "{host} resolves to {mine}, this server, but Postfix here takes mail over IPv4 only (inet_protocols in main.cf), \
+                             so senders that try IPv6 first have to try again over IPv4. \
+                             To receive over IPv6 too: postconf -e 'inet_protocols = all' && systemctl restart postfix."
+                        ),
+                    );
+                }
                 return item(ID, LABEL, Status::Ok, format!("{host} resolves to {mine}, this server."));
             }
             let found = join_names(addrs);
@@ -1465,10 +1542,46 @@ fn spf_item(v4: Option<&SpfOutcome>, v6: Option<&SpfOutcome>, c: &DomainCtx<'_>,
                 ID,
                 LABEL,
                 Status::Fail,
-                format!("Receivers cannot use the SPF record of {d} (\"{found}\"): {why}. {}", c.fix(managed, &record)),
+                format!(
+                    "Receivers cannot use the SPF record of {d} (\"{found}\"): {why}. Correct it {}. A record that works: {record}",
+                    c.remove_at(managed)
+                ),
             )
         }
         _ => {}
+    }
+    if let Some(relay) = c.relay {
+        let own = |term: &str| {
+            term.strip_prefix("ip4:").or(term.strip_prefix("ip6:")).is_some_and(|ip| {
+                Some(ip) == c.ipv4 || Some(ip) == c.ipv6 || c.own_ipv4s.iter().chain(c.own_ipv6s).any(|o| o == ip)
+            })
+        };
+        let names_others = found
+            .split_whitespace()
+            .map(|t| t.trim_start_matches('+').to_ascii_lowercase())
+            .any(|t| {
+                let other = ["include:", "redirect=", "exists:", "a:", "ip4:", "ip6:"].iter().any(|k| t.starts_with(k));
+                other && !own(&t)
+            });
+        return if names_others {
+            item(
+                ID,
+                LABEL,
+                Status::Ok,
+                format!("\"{found}\". Outgoing mail is handed to {relay}, so this record must allow {relay}: check that it does."),
+            )
+        } else {
+            item(
+                ID,
+                LABEL,
+                Status::Warn,
+                format!(
+                    "Outgoing mail is handed to {relay}, and receivers check the address of {relay}, but the SPF record of {d} (\"{found}\") names only this server. \
+                     Add the SPF entry your mail relay gives you (it often starts with include:) {}.",
+                    c.remove_at(managed)
+                ),
+            )
+        };
     }
     for (outcome, addr) in [(v4, c.ipv4), (v6, c.records_v6())] {
         let (Some(outcome), Some(addr)) = (outcome, addr) else { continue };
@@ -1508,6 +1621,9 @@ fn ipv6_route_item(spf6: Option<&SpfOutcome>, c: &DomainCtx<'_>) -> Option<MailC
     const ID: &str = "ipv6";
     const LABEL: &str = "Outgoing mail over IPv6";
     const SAVE: &str = "save the outgoing mail setting again (Settings > Mail)";
+    if c.relay.is_some() {
+        return None;
+    }
     let (d, v6) = (c.domain, c.ipv6?);
     let result = spf6.map(|o| &o.result);
     let allowed = matches!(result, Some(Spf::Pass) | Some(Spf::NoRecord));
@@ -1697,7 +1813,11 @@ async fn domain_checks(r: &dyn Resolver, c: &DomainCtx<'_>) -> (bool, Vec<MailCh
 
     checks.push(mx_item(&mx, c, managed));
     checks.push(a_item(&a, &host, c, managed));
-    checks.push(aaaa_item(&aaaa, &host, c, managed));
+    let ours = |x: &String| c.own_ipv6s.contains(x) || Some(x.as_str()) == c.ipv6;
+    let aaaa_here = matches!(&aaaa, Lookup::Records(found) if found.iter().any(ours));
+    if c.is_here(&host) || aaaa_here {
+        checks.push(aaaa_item(&aaaa, &host, c, managed));
+    }
     checks.push(spf_item(spf4.as_ref(), spf6.as_ref().filter(|_| !c.ipv6_off), c, managed));
     checks.extend(ipv6_route_item(spf6.as_ref(), c));
     checks.push(dkim_item(&dkim, c, managed));
@@ -1751,8 +1871,20 @@ pub async fn domain_dns_check(
         }
         None => false,
     };
+    let own_ipv4s: Vec<String> = addrs
+        .facts4
+        .interfaces
+        .iter()
+        .map(|(_, a)| a.clone())
+        .filter(|a| crate::server_ip::is_public_v4(a))
+        .collect();
+    let zones = crate::handlers::dns::list_zone_names(&state).await.unwrap_or_default();
     let ctx = DomainCtx {
         domain: &domain,
+        own_ipv4s: &own_ipv4s,
+        zones: &zones,
+        relay: relay_of(&addrs),
+        ipv4_only: receives_ipv4_only().await,
         ipv4: addrs.ipv4.as_deref(),
         ipv6: addrs.ipv6.as_deref(),
         own_ipv6s: &addrs.facts.on_interfaces,
@@ -2205,6 +2337,10 @@ mod tests {
     fn ctx<'a>(zone_ns: Option<&'a [String]>, ipv6: Option<&'a str>, own: &'a [String]) -> DomainCtx<'a> {
         DomainCtx {
             domain: "example.com",
+            own_ipv4s: &[],
+            zones: &[],
+            relay: None,
+            ipv4_only: false,
             ipv4: Some(V4),
             ipv6,
             own_ipv6s: own,
@@ -2310,6 +2446,79 @@ mod tests {
         let (status, detail) = status_of(&checks, "aaaa");
         assert_eq!(status, Status::Fail);
         assert!(detail.contains("Remove it under Domains > example.com > DNS records"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_mail_host_on_any_address_of_this_server_is_this_server() {
+        let ns = vec!["ns1.example.com".to_string()];
+        let dns = domain_dns().with("mail.example.com", "A", &["198.51.100.200"]);
+        let own = vec!["198.51.100.200".to_string()];
+        let mut c = ctx(Some(&ns), None, &[]);
+        assert_eq!(status_of(&domain_checks(&dns, &c).await.1, "a").0, Status::Fail);
+        c.own_ipv4s = &own;
+        assert_eq!(status_of(&domain_checks(&dns, &c).await.1, "a").0, Status::Ok);
+    }
+
+    #[tokio::test]
+    async fn mail_received_by_an_outside_host_gets_no_advice_about_that_hosts_records() {
+        let ns = vec!["ns1.example.com".to_string()];
+        let own = vec![V6.to_string()];
+        let dns = domain_dns()
+            .with("example.com", "MX", &["mx.filter.example"])
+            .with("mx.filter.example", "A", &["203.0.113.50"])
+            .with("mx.filter.example", "AAAA", &["2001:db8:ffff::1"]);
+        let mut c = ctx(Some(&ns), Some(V6), &own);
+        let (_, checks) = domain_checks(&dns, &c).await;
+        let (status, detail) = status_of(&checks, "a");
+        assert_eq!(status, Status::Warn);
+        assert!(detail.contains("received by mx.filter.example") && !detail.contains("Reconcile"), "{detail}");
+        assert!(!checks.iter().any(|c| c.id == "aaaa"), "{checks:?}");
+
+        let zones = vec!["filter.example".to_string()];
+        c.zones = &zones;
+        let (_, checks) = domain_checks(&dns, &c).await;
+        let (status, detail) = status_of(&checks, "a");
+        assert_eq!(status, Status::Fail);
+        assert!(detail.contains("in the zone filter.example"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn with_a_relay_its_address_is_what_the_records_must_allow() {
+        let domains = Ok(vec!["example.com".to_string()]);
+        let relay = Some("[smtp.example.net]:587");
+        let family = FamilyCtx { relay, ..FamilyCtx::default() };
+        let check = family_check(&Table::default(), Family::V4, Some(V4.into()), address_ok(), "panel.example.com", &domains, &family).await;
+        assert!(check.ready, "{:?}", check.checks);
+        let ids: Vec<&str> = check.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["address", "relay"]);
+
+        let ns = vec!["ns1.example.com".to_string()];
+        let mut c = ctx(Some(&ns), None, &[]);
+        c.relay = relay;
+        let own_ip = vec![V6.to_string()];
+        c.own_ipv6s = &own_ip;
+        let (_, checks) = domain_checks(&domain_dns(), &c).await;
+        let (status, detail) = status_of(&checks, "spf");
+        assert_eq!(status, Status::Warn);
+        assert!(detail.contains("names only this server"), "{detail}");
+        let dns = domain_dns()
+            .with("example.com", "TXT", &["v=spf1 include:spf.example.net -all"])
+            .with("spf.example.net", "TXT", &["v=spf1 ip4:203.0.113.9 -all"]);
+        assert_eq!(status_of(&domain_checks(&dns, &c).await.1, "spf").0, Status::Ok);
+    }
+
+    #[tokio::test]
+    async fn an_aaaa_for_this_server_is_a_warning_while_postfix_takes_ipv4_only() {
+        let ns = vec!["ns1.example.com".to_string()];
+        let own = vec![V6.to_string()];
+        let mut c = ctx(Some(&ns), None, &own);
+        assert_eq!(status_of(&domain_checks(&domain_dns(), &c).await.1, "aaaa").0, Status::Ok);
+        c.ipv4_only = true;
+        assert_eq!(status_of(&domain_checks(&domain_dns(), &c).await.1, "aaaa").0, Status::Warn);
+        assert!(ipv4_only("ipv4\n"));
+        for both in ["all", "ipv4, ipv6", "ipv6", ""] {
+            assert!(!ipv4_only(both), "{both}");
+        }
     }
 
     #[tokio::test]

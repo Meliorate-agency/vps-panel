@@ -57,14 +57,14 @@ export default function EditRedirectRow({
           <div className={styles.formRow}>
             <label className={styles.field}>
               Match
-              <select name="match_mode" className={styles.select} defaultValue={redirect.match_mode}>
+              <select key={redirect.match_mode} name="match_mode" className={styles.select} defaultValue={redirect.match_mode}>
                 <option value="exact">Exact path</option>
                 <option value="prefix">Path and everything under it</option>
               </select>
             </label>
             <label className={styles.field}>
               Type
-              <select name="code" className={styles.select} defaultValue={String(redirect.code)}>
+              <select key={redirect.code} name="code" className={styles.select} defaultValue={String(redirect.code)}>
                 <option value="301">301 permanent</option>
                 <option value="302">302 temporary</option>
               </select>

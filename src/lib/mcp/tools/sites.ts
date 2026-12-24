@@ -161,7 +161,7 @@ export const TOOLS: Tool[] = [
     page: "Domains",
     name: "sites.set_nginx_custom",
     description:
-      "Replace the custom nginx directives of a site or app domain. The text goes inside the domain's server blocks (server context, port 80 and 443), so use server-level directives such as client_max_body_size, add_header, or extra location blocks (not `location /`, which the panel already writes). Braces must balance. The panel runs nginx -t before reloading; if nginx refuses the text, the previous directives are put back, nginx is not reloaded, and the error says why. An empty string removes them. They survive routing and SSL changes, and are removed with the domain's vhost (deleting the site, or moving an app to another domain).",
+      "Replace the custom nginx directives of a site or app domain. The text goes inside the domain's server blocks (server context, port 80 and 443), so use server-level directives such as client_max_body_size, add_header, or extra location blocks (not `location /`, which the panel already writes). Only directives meant for one site are accepted; server_name, listen, include and certificate files are refused, and the error names the line. The panel runs nginx -t before reloading; if nginx refuses the text, the previous directives are put back, nginx is not reloaded, and the error says why. An empty string removes them. They survive routing and SSL changes, and are removed with the domain's vhost (deleting the site, or moving an app to another domain).",
     inputSchema: {
       type: "object",
       properties: {

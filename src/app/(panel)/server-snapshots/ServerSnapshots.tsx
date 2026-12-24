@@ -3,6 +3,7 @@
 import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import Table from "@/components/Table/Table";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import TaskProgress from "@/components/TaskProgress/TaskProgress";
 import ConfirmDeleteButton from "@/components/ConfirmDeleteButton/ConfirmDeleteButton";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
@@ -41,14 +42,17 @@ function when(iso: string): string {
 
 export default function ServerSnapshots({
   snapshots,
+  unread,
   links,
   fresh,
 }: {
   snapshots: ServerSnapshot[];
+  unread: boolean;
   links: LinkView[];
   fresh: boolean;
 }) {
   const [panel, setPanel] = useState<null | "create" | "pull" | { link: string } | { importing: string }>(null);
+  const [importRunning, setImportRunning] = useState(false);
   return (
     <div>
       <div style={{ display: "flex", gap: 12, justifyContent: "flex-end", marginBottom: 12, flexWrap: "wrap" }}>
@@ -67,96 +71,105 @@ export default function ServerSnapshots({
       {panel === "pull" && <PullSnapshot onClose={() => setPanel(null)} />}
       {panel !== null && typeof panel === "object" && "importing" in panel && (
         <ImportPanel
+          key={panel.importing}
+          onRunning={setImportRunning}
           snapshot={snapshots.find((s) => s.name === panel.importing)}
           onClose={() => setPanel(null)}
         />
       )}
       {panel !== null && typeof panel === "object" && "link" in panel && (
         <LinkPanel
+          key={panel.link}
           snapshot={snapshots.find((s) => s.name === panel.link)}
           links={links.filter((l) => l.snapshot === panel.link)}
           onClose={() => setPanel(null)}
         />
       )}
-      <Table
-        columns={[
-          { key: "name", label: "Snapshot" },
-          { key: "made", label: "Made" },
-          { key: "size", label: "Size", width: "100px" },
-          { key: "drive", label: "Drive", width: "70px" },
-          { key: "actions", label: "" },
-        ]}
-        rowKey={(_, i) => snapshots[i]?.name ?? i}
-        rows={snapshots.map((s) => ({
-          name: (
-            <div>
-              <span className={styles.code}>{s.name}</span>
-              <div className={styles.muted} style={{ fontSize: 11 }}>
-                {s.location === "incoming" ? "pulled from " : "from "}
-                {s.source_host || "this server"}
-                {s.panel_commit ? ` · panel ${s.panel_commit.slice(0, 7)}${s.panel_dirty ? " (local changes)" : ""}` : ""}
+      {!unread ? (
+        <Table
+          columns={[
+            { key: "name", label: "Snapshot" },
+            { key: "made", label: "Made" },
+            { key: "size", label: "Size", width: "100px" },
+            { key: "drive", label: "Drive", width: "70px" },
+            { key: "actions", label: "" },
+          ]}
+          rowKey={(_, i) => snapshots[i]?.name ?? i}
+          rows={snapshots.map((s) => ({
+            name: (
+              <div>
+                <span className={styles.code}>{s.name}</span>
+                <div className={styles.muted} style={{ fontSize: 11 }}>
+                  {s.location === "incoming" ? "pulled from " : "from "}
+                  {s.source_host || "this server"}
+                  {s.panel_commit ? ` · panel ${s.panel_commit.slice(0, 7)}${s.panel_dirty ? " (local changes)" : ""}` : ""}
+                </div>
+                {s.import_unfinished && (
+                  <div className={styles.muted} style={{ fontSize: 11 }}>
+                    An import of it stopped part way: continue it or discard what it did.
+                  </div>
+                )}
+                {s.location === "incoming" && !fresh && !s.import_unfinished && (
+                  <div className={styles.muted} style={{ fontSize: 11 }}>
+                    Import it on a freshly installed panel: this one already hosts apps or sites.
+                  </div>
+                )}
               </div>
-              {s.import_unfinished && (
-                <div className={styles.muted} style={{ fontSize: 11 }}>
-                  An import of it stopped part way: continue it or discard what it did.
-                </div>
-              )}
-              {s.location === "incoming" && !fresh && !s.import_unfinished && (
-                <div className={styles.muted} style={{ fontSize: 11 }}>
-                  Import it on a freshly installed panel: this one already hosts apps or sites.
-                </div>
-              )}
-            </div>
-          ),
-          made: <span className={styles.muted}>{when(s.created_at)}</span>,
-          size: bytes(s.size),
-          drive: s.include_drive ? "yes" : "no",
-          actions: (
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-              {s.location === "local" && (
-                <button
-                  className={styles.btnGhost}
-                  onClick={() => setPanel({ link: s.name })}
-                  title="A one-time link another server pulls this snapshot with"
-                >
-                  Link
-                  {links.some((l) => l.snapshot === s.name && (l.state === "open" || l.state === "in use"))
-                    ? " (active)"
-                    : ""}
-                </button>
-              )}
-              {(fresh || s.import_unfinished) && (
-                <button
-                  className={styles.btnGhost}
-                  onClick={() => setPanel({ importing: s.name })}
-                  title={
-                    s.import_unfinished
-                      ? "Continue the import that stopped, or discard what it did"
-                      : "Make THIS server what the snapshot describes"
+            ),
+            made: <span className={styles.muted}>{when(s.created_at)}</span>,
+            size: bytes(s.size),
+            drive: s.include_drive ? "yes" : "no",
+            actions: (
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                {s.location === "local" && (
+                  <button
+                    className={styles.btnGhost}
+                    disabled={importRunning}
+                    onClick={() => setPanel({ link: s.name })}
+                    title="A one-time link another server pulls this snapshot with"
+                  >
+                    Link
+                    {links.some((l) => l.snapshot === s.name && (l.state === "open" || l.state === "in use"))
+                      ? " (active)"
+                      : ""}
+                  </button>
+                )}
+                {(fresh || s.import_unfinished) && (
+                  <button
+                    className={styles.btnGhost}
+                    disabled={importRunning}
+                    onClick={() => setPanel({ importing: s.name })}
+                    title={
+                      s.import_unfinished
+                        ? "Continue the import that stopped, or discard what it did"
+                        : "Make THIS server what the snapshot describes"
+                    }
+                  >
+                    {s.import_unfinished ? "Continue import" : "Import"}
+                  </button>
+                )}
+                <a className={styles.btnGhost} href={`/api/server-snapshots/${encodeURIComponent(s.name)}/download`}>
+                  Download
+                </a>
+                <ConfirmDeleteButton
+                  action={deleteSnapshotAction.bind(null, s.name)}
+                  title="Delete this snapshot?"
+                  body={
+                    <>
+                      <span className={styles.code}>{s.name}</span> ({bytes(s.size)}) is deleted from this
+                      server. Copies you downloaded are not affected.
+                    </>
                   }
-                >
-                  {s.import_unfinished ? "Continue import" : "Import"}
-                </button>
-              )}
-              <a className={styles.btnGhost} href={`/api/server-snapshots/${encodeURIComponent(s.name)}/download`}>
-                Download
-              </a>
-              <ConfirmDeleteButton
-                action={deleteSnapshotAction.bind(null, s.name)}
-                title="Delete this snapshot?"
-                body={
-                  <>
-                    <span className={styles.code}>{s.name}</span> ({bytes(s.size)}) is deleted from this
-                    server. Copies you downloaded are not affected.
-                  </>
-                }
-                buttonLabel="Delete"
-              />
-            </div>
-          ),
-        }))}
-        empty="No server snapshots yet."
-      />
+                  buttonLabel="Delete"
+                />
+              </div>
+            ),
+          }))}
+          empty="No server snapshots yet."
+        />
+      ) : (
+        <ReadFailed what="The server snapshots" />
+      )}
     </div>
   );
 }
@@ -406,7 +419,7 @@ function LinkPanel({
         Pull link for <span className={styles.code}>{snapshot.name}</span>
       </h3>
       <div style={{ fontSize: 13, marginBottom: 12 }} className={styles.muted}>
-        On the new server (a freshly installed panel), open Backups, choose Pull from another server and
+        On the new server (a freshly installed panel), open Server snapshots, choose Pull from another server and
         paste the link: the file goes straight from this server to that one. The first server that uses
         the link gets the file and can resume a broken transfer; nobody else can use it after that.
         Anyone holding the link can fetch the encrypted file, so pass it on like a password.
@@ -476,7 +489,11 @@ function LinkPanel({
           rows={links.map((l) => ({
             state: l.state,
             until: <span className={styles.muted}>{new Date(l.expires_at).toLocaleString()}</span>,
-            who: l.claimed_ip ? <span className={styles.code}>{l.claimed_ip}</span> : <span className={styles.muted}>nobody yet</span>,
+            who: l.claimed_ip ? (
+              <span className={styles.code}>{l.claimed_ip}</span>
+            ) : (
+              <span className={styles.muted}>{l.claimed_at ? "another server" : "nobody yet"}</span>
+            ),
             served: bytes(l.bytes_served),
             act:
               l.state === "open" || l.state === "in use" ? (
@@ -511,7 +528,7 @@ function PullSnapshot({ onClose }: { onClose: () => void }) {
     <div className={styles.section} style={{ marginBottom: 16 }}>
       <h3 className={styles.sectionTitle}>Pull a snapshot from another server</h3>
       <div style={{ fontSize: 13, marginBottom: 12 }} className={styles.muted}>
-        Paste the link made on the old server (Backups, its snapshot, Link). This server fetches the
+        Paste the link made on the old server (Server snapshots, its snapshot, Link). This server fetches the
         file straight from there; a broken transfer picks up where it stopped. It then shows up in the
         list below, ready to import.
       </div>
@@ -573,7 +590,15 @@ const STEP_NAMES: Record<string, string> = {
   "panel-b": "logins",
 };
 
-function ImportPanel({ snapshot, onClose }: { snapshot: ServerSnapshot | undefined; onClose: () => void }) {
+function ImportPanel({
+  snapshot,
+  onRunning,
+  onClose,
+}: {
+  snapshot: ServerSnapshot | undefined;
+  onRunning: (running: boolean) => void;
+  onClose: () => void;
+}) {
   const router = useRouter();
   const [pass, setPass] = useState("");
   const [pre, setPre] = useState<ImportPreflight | null>(null);
@@ -595,6 +620,7 @@ function ImportPanel({ snapshot, onClose }: { snapshot: ServerSnapshot | undefin
           taskId={taskId}
           onComplete={(s) => {
             setFinished(s);
+            onRunning(false);
             if (s === "succeeded") {
               window.setTimeout(() => window.location.assign("/login"), 15000);
             } else {
@@ -780,6 +806,7 @@ function ImportPanel({ snapshot, onClose }: { snapshot: ServerSnapshot | undefin
                         return;
                       }
                       setPass("");
+                      onRunning(true);
                       setTaskId(r.taskId);
                     })
                   }

@@ -17,15 +17,12 @@ Streams a running task (through `TaskProgress`) and calls `router.refresh()` whe
 
 ## `src/app/(panel)/tasks/page.tsx`
 
-### `formatLongDate`
-
-`day` is `"YYYY-MM-DD"` in the configured time zone. It is rendered at noon UTC of that calendar day (`${day}T12:00:00Z`) so the extracted weekday is unambiguous around DST.
-
 ### `TasksPage`
 
 - Calls `requireSession()` itself, not only through the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - `listTaskDays()` returns days newest to oldest.
 - `currentDay` defaults to the newest day that has tasks; on a fresh install with no tasks yet it falls back to today. A pasted URL with a future day is clamped to today.
+- The day's title comes from `formatLongDay` (`lib/audit.ts`).
 - `prevDay` is the next older day that has tasks.
 - `nextDay` is the next newer day that has tasks, capped at today.
 
@@ -42,6 +39,16 @@ Every ancestor of `path`, root first: `/a/b/c` gives `["/", "/a", "/a/b"]`.
 - `children` state maps a path to its child directory names. Presence of a key in the map means "loaded".
 - `load`: an error from `listDirsAction` is recorded against that node in `errors` rather than failing the tree, because unreadable directories are normal (`/proc/<pid>`, mountpoints with no permission).
 - The reveal effect (on `selected`): expands every ancestor of the selection and loads whichever are missing. This is what makes `cd /srv/apps` typed in the console walk the tree open. Its dependency list is `[selected, load]`; `children` and `loading` are deliberately omitted (with an `eslint-disable-next-line react-hooks/exhaustive-deps`) because including them re-runs the effect on every load completion, which re-triggers the loads it just finished.
+
+## `src/app/(panel)/terminal/cd.ts`
+
+### `parseCd`
+
+Reads a bare `cd` line: the folder it names (`{ target }`), why it cannot be followed (`{ error }`), or null when the line is not a plain `cd` or carries more (`;`, `&`, `|` outside quotes) and has to run as a command. Quotes and backslashes are read as a shell reads them. A word the shell would expand (`$HOME`, a wildcard, `~name`) is refused with a sentence, because the panel cannot expand it.
+
+### `resolveCd`
+
+Resolves the target against the current directory. `..`, `.`, `~`, absolute and relative forms all land where a shell would put them; no argument means `/root`, `-` the folder before this one.
 
 ## `src/app/(panel)/terminal/TerminalConsole.tsx`
 
@@ -66,10 +73,6 @@ The app a path belongs to, if any: `/srv/apps/myapp/db` gives `"myapp"`. It is d
 
 The env files to source for an app, in load order: `/etc/vps-panel/apps/<app>.env`, `/srv/apps/<app>/.env`, `/srv/apps/<app>/.env.local`. Both halves matter and neither is reachable from a plain `bash -lc`: the systemd EnvironmentFile is what the running service sees, and the project `.env*` files are what the app's own framework loads.
 
-### `resolveCd`
-
-Resolves a `cd` argument against the current directory without a server round trip. `..`, `.`, `~`, absolute and relative forms all land where a shell would put them; an empty argument means `/root`.
-
 ### `joinPastedLines`
 
 Turns a multi-line paste into one command line. The box is a single-line input, so the browser would drop the line breaks and `cmd1<newline>cmd2` would run as `cmd1cmd2` (or `cmd1 cmd2`). Instead the non-empty lines are joined with ` && `, so they run in order and stop at the first that fails. A line ending in `\`, `&&`, `||` or `|` carries on into the next one with a space, and lines that are only a `#` comment are left out (one would comment out everything after it). The returned `lines` is how many commands came out.
@@ -83,7 +86,7 @@ Turns a multi-line paste into one command line. The box is a single-line input, 
 - History effect on `cwd`: the saved history pane is per folder, so swapping folders swaps the list (`historyAction(cwd)`).
 - Auto-scroll effect: keeps the newest output in view, but only when already near the bottom (less than `120` px from it), so scrolling up to read something is not yanked away by a chatty command.
 - `run`:
-  - `cd` cannot work as a real command: every run is its own `bash -lc`, so the directory would snap back immediately. A bare `cd` (or `cd <arg>`) is treated as a navigation instruction for the tree instead (`resolveCd`, then `setCwd`), which is what the operator means. A `cd` chained to more (`cd /srv && ls`, a joined paste; anything containing `;`, `&` or `|`) runs as a command, because the rest is meant to run in that directory.
+  - `cd` cannot work as a real command: every run is its own `bash -lc`, so the directory would snap back immediately. A bare `cd` (or `cd <arg>`) is treated as a navigation instruction for the tree instead (`parseCd`, `resolveCd`, then `changeCwd`), which is what the operator means. The folder is asked for first (`listDirsAction`): one that cannot be opened leaves the console where it was and shows why. A `cd` chained to more (`cd /srv && ls`, a joined paste; anything containing `;`, `&` or `|`) runs as a command, because the rest is meant to run in that directory.
   - The command is recorded with `recordCommandAction` up front, before it runs, so a command that fails or gets stopped is still recallable (usually the one you most want back). A failure to record is swallowed: history is a convenience, the run never fails over it.
   - A non-OK response's body is parsed as JSON for `error`; a non-JSON error body is shown raw.
   - The response is NDJSON, one frame per line. Chunks split anywhere, so the partial tail is held in `buffer` until its newline arrives. Each chunk produces one state update, not one per line.
@@ -145,7 +148,7 @@ Renders the "Reset password" and "Delete" buttons for one panel-user row. Each b
 ### `Props`
 
 - `resetAction` is bound to `name` on the page side.
-- `deleteAction` is bound to `name` on the page side and takes a `removeHome` argument, which the dialog toggles through a checkbox.
+- `deleteAction` is bound to `name` on the page side and takes a `removeHome` argument, which the dialog toggles through a checkbox. When the account is the last one that can log in over SSH it answers `needsForce`: the reason is shown and the button becomes Delete anyway (`force`).
 
 ### `SystemUserActions`
 
@@ -159,7 +162,7 @@ Per-row controls for a Linux user: a Reset-password dialog (sets a new password 
 
 - Calls `requireSession()` itself, not only through the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - `sshConfig` (`agent.ssh.getConfig()`): live sshd state is read so the SSH notice reflects what is actually configured right now, not a stale "install.sh disabled SSH password" assumption that becomes wrong as soon as the operator flips the Settings > SSH server toggles.
-- `humanLinuxUsers` / `serviceLinuxUsers`: the agent's list is split into human accounts (root plus UID >= 1000, the agent's `is_human`) and the rest (service users like `www-data`, `redis`, `postgres`). Only the human group renders Reset/Delete actions; service users are read-only so an accidental click cannot break a system service.
+- `humanLinuxUsers` / `serviceLinuxUsers`: the agent's list is split into human accounts (root plus UID >= 1000, the agent's `is_human`) and the rest (service users like `www-data`, `redis`, `postgres`). Only the human group renders Reset/Delete actions; service users are read-only so an accidental click cannot break a system service. When the list cannot be read, `ReadFailed` stands in its place.
 - Panel users `<Table rowKey>`: rows hold dialog state, so they are keyed by user id; the state stays with its user when a row above is added or deleted.
 
 ## `src/app/(panel)/users/users.module.css`
@@ -174,7 +177,7 @@ The first-run setup wizard (client component) and its step components.
 
 - `installedApps`: the quick-install slugs already installed when the wizard loaded.
 - `sshConfig`: the live sshd settings; `null` when they could not be read.
-- `rootKeyCount`: the number of SSH keys in root's `authorized_keys`.
+- `rootKeyCount`: the number of SSH keys in root's `authorized_keys` that open a shell (`KeyRow.opens_shell`, a cloud image's notice key does not) and have no private half on this server, `null` when they could not be read (the step says so).
 - `tailscale`: Tailscale's phase and tailnet IP while it is installed, else `null`.
 - `passwordChanged`: this admin already changed their password (there is an ok audit row; see `page.tsx`).
 
@@ -184,6 +187,7 @@ The first-run setup wizard (client component) and its step components.
 
 ### `ServicesStep`
 
+- An empty list means the services could not be checked: it is said so, and never counts as all healthy. A Re-check that fails empties the list, so an old good answer does not stay on screen.
 - `repairDone`: the repair task whose end `TaskProgress` has reported. Until then the task counts as running (`repairRunning`): the action returns as soon as the agent accepts the task, and a second Install pressed meanwhile used to run a second apt alongside it.
 - The refresh effect polls `refresh` every `4000` ms only while a repair task is in flight, so freshly installed services flip to healthy without the operator having to hit the button. It used to keep polling for as long as the step stayed open.
 
@@ -299,6 +303,10 @@ Auth is a bearer token in the `Authorization` header, matched against the MCP ke
 Errors follow JSON-RPC 2.0 conventions: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params, `-32603` internal error (`ERROR_CODES`). Tool-call failures are returned as `result.isError: true` with the error message in the text content, per the MCP spec: they are successful JSON-RPC calls that surface a logical failure to the AI.
 
 Audit: every tool call (and every refused one) writes an audit-log row with `actorId: null` and `message: "via=mcp ip=<client> key=\"<key name>\" scope=<scope>"`.
+
+### `answer`
+
+Runs one message of the request. One that is not a JSON object is answered with a `-32600` error, and an error thrown by a request becomes a `-32603` error for that request only, so the rest of a batch is still answered.
 
 ### `MAX_BATCH`
 
@@ -525,11 +533,19 @@ Reusable styled "delete with confirmation" button. It renders a danger button th
 - `canPortal`: the dialog is rendered into `<body>` with a portal. Cards, table wrappers and the quick-install cards blur their background (`backdrop-filter`), which makes them the containing block of a fixed-position descendant: a dialog opened from a table row or a card was sized and clipped to that card instead of the viewport. `canPortal` (a `useSyncExternalStore` with a no-op subscribe) is false on the server and while hydrating, so the markup still matches.
 - The close button in the top-right is a safety net. On mobile (especially iOS Safari) the dialog can fill the visible viewport when the address bar is expanded, leaving no backdrop area to tap for dismissal; this button is always reachable inside the dialog itself. `lockDismiss` honours the same gate the backdrop click does (the button is not rendered).
 
+- `pressedBackdrop`: a click on the backdrop closes the dialog only when the press began there too, so selecting text in a field and letting go outside does not close it.
+
 ## `src/components/FormDialogButton/FormDialogButton.tsx`
 
 ### `FormDialogButton`
 
 A button that opens a form in the panel's dialog instead of keeping that form open on the page (Add panel user, Add Linux user, root's password). The form owns its own submit and messages, so the dialog shows no action row and stays open after a save until it is closed. It is portaled to `<body>`: cards and table wrappers blur their background (`backdrop-filter`), which would otherwise trap the fixed-position dialog inside the card it was opened from.
+
+## `src/components/FormDialogButton/dialogBusy.ts`
+
+### `useDialogBusy`
+
+A form inside `FormDialogButton` reports that it is saving; the dialog cannot be closed until it is done, so the answer (a generated password, an error) is not lost.
 
 ## `src/components/HealthChart/HealthChart.module.css`
 
@@ -543,7 +559,7 @@ A live line for one number, sampled every `intervalMs` (default `2000`). The top
 
 - Prop `max` (default `60`): how many samples to keep.
 - Prop `scaleMax`: a fixed top of the chart. Left out, the top is a round number above the peak.
-- Sampling: the next sample is asked for only after the last one came back (`tick` re-arms a `setTimeout`), not on a fixed interval. Server actions run one at a time, so a fixed interval queued a call every tick while a slow one (or the dashboard's folder measurement) was running, and the backlog kept delaying every other action, also on the next page after leaving this one. A failed fetch is skipped; the next tick still runs.
+- Sampling: the next sample is asked for only after the last one came back (`tick` re-arms a `setTimeout`), not on a fixed interval. Server actions run one at a time, so a fixed interval queued a call every tick while a slow one (or the dashboard's folder measurement) was running, and the backlog kept delaying every other action, also on the next page after leaving this one. A failed fetch is skipped; the next tick still runs. `null` (or a failed fetch) adds no point and shows "No reading" until a value comes again.
 - The SVG draws a half-scale line (`y(top / 2)`, class `.grid`) so the height of the line means something.
 
 ### `niceMax`
@@ -682,6 +698,8 @@ A LOCAL/PUBLIC dropdown with a confirmation before going PUBLIC. A controlled `<
 
 For the systemd-managed DB engines (MariaDB, PostgreSQL). A database has no built-in login wall, so a misclick to PUBLIC instantly exposes auth attempts from the entire internet.
 
+- `currentBind` null (the engine is stopped or listens nowhere): the select stands on "Not listening: choose where", and choosing an address starts it again.
+
 ### `ContainerBindForm`
 
 For docker web UIs (pgAdmin, phpMyAdmin, n8n). Docker publishes container ports in its own firewall rules, ahead of UFW: PUBLIC means the whole internet, and no UFW rule can narrow it. The tooltip used to say "UFW must allow it".
@@ -739,6 +757,12 @@ Shows the page skeleton in the content area while a sidebar link is loading. His
 - `NavPendingProvider`: holds a count of links that report pending; `pending` is `count > 0`. A count, not a flag, so a second click while the first is still loading does not clear it early.
 - `useReportNavPending(pending)`: called from `SidebarLinkLabel` with its `useLinkStatus().pending`. Adds one while true and takes it back in the effect cleanup, so a link that unmounts mid-load cannot leave the skeleton stuck.
 - `NavPendingContent`: renders `SkeletonPage` (`role="status"`) and hides the old page with `display: none` instead of unmounting it, so its state is kept if the navigation is cancelled. `display: contents` otherwise, so the wrapper adds no box to the layout.
+
+## `src/components/ReadFailed/ReadFailed.tsx`
+
+### `ReadFailed`
+
+The line a page shows in the place of a list it could not read: what is missing, that it is not gone, and to reload. An empty list is only shown when the server answered that there is nothing.
 
 ## `src/components/RefreshKeepAlive/RefreshKeepAlive.tsx`
 

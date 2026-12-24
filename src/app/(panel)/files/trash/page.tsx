@@ -1,6 +1,7 @@
 import Link from "next/link";
-import { agent, type TrashRow } from "@/lib/agent";
+import { agent } from "@/lib/agent";
 import { requireSession } from "@/lib/auth";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import styles from "@/components/page.module.css";
 import TrashTable from "./TrashTable";
 
@@ -18,14 +19,10 @@ export default async function TrashPage() {
       </div>
     );
   }
-  let rows: TrashRow[];
-  let error: string | null = null;
-  try {
-    rows = await agent.files.listTrash();
-  } catch (e: unknown) {
-    rows = [];
-    error = e instanceof Error ? e.message : String(e);
-  }
+  const rows = await agent.files.listTrash().catch((e) => {
+    console.error("trash: agent.files.listTrash() failed:", e);
+    return null;
+  });
 
   return (
     <div>
@@ -42,9 +39,7 @@ export default async function TrashPage() {
         </div>
       </div>
 
-      {error && <div className={styles.error}>{error}</div>}
-
-      <TrashTable rows={rows} />
+      {rows ? <TrashTable rows={rows} /> : <ReadFailed what="The deleted files" />}
     </div>
   );
 }

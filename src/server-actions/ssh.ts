@@ -109,6 +109,18 @@ export async function setSshServerConfigAction(
   }
 }
 
+export type KeyChangeResult =
+  | { ok: true }
+  | { ok: false; error: string; needsForce?: boolean };
+
+function keyChangeError(e: unknown): string {
+  return agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
+}
+
+function isLockoutWarning(e: unknown, msg: string): boolean {
+  return e instanceof AgentError && e.status === 409 && /log in over SSH after this change/.test(msg);
+}
+
 export async function addSshKeyAction(
   _prev: ActionResult | null,
   fd: FormData,
@@ -137,12 +149,14 @@ export async function removeSshKeyAction(
   user: string,
   fp: string,
   purgeKeypair?: string,
-): Promise<ActionResult> {
+  force = false,
+): Promise<KeyChangeResult> {
   const s = await requireAdmin();
   try {
-    await agent.ssh.remove(fp, user, purgeKeypair);
+    await agent.ssh.remove(fp, user, purgeKeypair, force);
   } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = keyChangeError(e);
+    if (!force && isLockoutWarning(e, msg)) return { ok: false, error: msg, needsForce: true };
     writeAudit({
       actorId: s.userId,
       action: "ssh.keys.remove",
@@ -157,9 +171,13 @@ export async function removeSshKeyAction(
     action: "ssh.keys.remove",
     target: `${user}/${fp}`,
     result: "ok",
-    message: purgeKeypair
-      ? `purged keypair files ~/.ssh/${purgeKeypair} (+ .pub, config Host block)`
-      : undefined,
+    message:
+      [
+        purgeKeypair && `purged keypair files ~/.ssh/${purgeKeypair} (+ .pub, config Host block)`,
+        force && "removed after confirming the agent's warning",
+      ]
+        .filter(Boolean)
+        .join("; ") || undefined,
   });
   revalidatePath("/ssh-keys");
   return { ok: true };
@@ -215,10 +233,13 @@ export async function updateSshPublicKeyAction(
   user: string,
   fp: string,
   content: string,
-): Promise<{ ok: true; fingerprint: string | null } | { ok: false; error: string }> {
+  force = false,
+): Promise<
+  { ok: true; fingerprint: string | null } | { ok: false; error: string; needsForce?: boolean }
+> {
   const s = await requireAdmin();
   try {
-    const resp = await agent.ssh.updatePublicKey(fp, user, content);
+    const resp = await agent.ssh.updatePublicKey(fp, user, content, force);
     writeAudit({
       actorId: s.userId,
       action: "ssh.keys.update_public",
@@ -229,7 +250,8 @@ export async function updateSshPublicKeyAction(
     revalidatePath("/ssh-keys");
     return { ok: true, fingerprint: resp.fingerprint };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = keyChangeError(e);
+    if (!force && isLockoutWarning(e, msg)) return { ok: false, error: msg, needsForce: true };
     writeAudit({
       actorId: s.userId,
       action: "ssh.keys.update_public",
@@ -242,10 +264,8 @@ export async function updateSshPublicKeyAction(
 }
 
 type FileFetchResult =
-  | { ok: true; content: string }
+  | { ok: true; content: string; seen?: string }
   | { ok: false; error: string };
-
-type FileSaveResult = { ok: true } | { ok: false; error: string };
 
 async function fetchSshFile(
   user: string,
@@ -257,9 +277,9 @@ async function fetchSshFile(
       which === "authorized_keys"
         ? await agent.ssh.getAuthorizedKeysFile(user)
         : await agent.ssh.getConfigFile(user);
-    return { ok: true, content: resp.content };
+    return { ok: true, content: resp.content, seen: resp.seen };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: keyChangeError(e) };
   }
 }
 
@@ -267,25 +287,28 @@ async function saveSshFile(
   user: string,
   which: "authorized_keys" | "config",
   content: string,
-): Promise<FileSaveResult> {
+  seen?: string,
+  force = false,
+): Promise<KeyChangeResult> {
   const s = await requireAdmin();
   try {
     if (which === "authorized_keys") {
-      await agent.ssh.putAuthorizedKeysFile(user, content);
+      await agent.ssh.putAuthorizedKeysFile(user, content, seen, force);
     } else {
-      await agent.ssh.putConfigFile(user, content);
+      await agent.ssh.putConfigFile(user, content, seen);
     }
     writeAudit({
       actorId: s.userId,
       action: `ssh.files.${which}.write`,
       target: user,
       result: "ok",
-      message: `${content.length} bytes`,
+      message: `${content.length} bytes${force ? ", after confirming the agent's warning" : ""}`,
     });
     revalidatePath("/ssh-keys");
     return { ok: true };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = keyChangeError(e);
+    if (!force && isLockoutWarning(e, msg)) return { ok: false, error: msg, needsForce: true };
     writeAudit({
       actorId: s.userId,
       action: `ssh.files.${which}.write`,
@@ -300,14 +323,19 @@ async function saveSshFile(
 export async function fetchAuthorizedKeysFileAction(user: string) {
   return fetchSshFile(user, "authorized_keys");
 }
-export async function saveAuthorizedKeysFileAction(user: string, content: string) {
-  return saveSshFile(user, "authorized_keys", content);
+export async function saveAuthorizedKeysFileAction(
+  user: string,
+  content: string,
+  seen?: string,
+  force?: boolean,
+) {
+  return saveSshFile(user, "authorized_keys", content, seen, force);
 }
 export async function fetchSshConfigFileAction(user: string) {
   return fetchSshFile(user, "config");
 }
-export async function saveSshConfigFileAction(user: string, content: string) {
-  return saveSshFile(user, "config", content);
+export async function saveSshConfigFileAction(user: string, content: string, seen?: string) {
+  return saveSshFile(user, "config", content, seen);
 }
 
 export async function updateSshPrivateKeyAction(

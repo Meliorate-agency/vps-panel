@@ -19,13 +19,24 @@ export default function ChangePasswordButton({
   const [password, setPassword] = useState("");
   const [newPassword, setNewPassword] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [pending, start] = useTransition();
 
   const openDialog = () => {
     setPassword("");
     setNewPassword(null);
+    setCopied(false);
     setError(null);
     setOpen(true);
+  };
+
+  const copyNewPassword = async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
   };
 
   const onConfirm = () => {
@@ -62,12 +73,14 @@ export default function ChangePasswordButton({
         confirmLabel={
           pending ? "Saving…" : newPassword ? "Done" : "Set password"
         }
-        cancelLabel={newPassword ? "Close" : "Cancel"}
+        cancelLabel={newPassword ? (copied ? "Copied" : "Copy") : "Cancel"}
+        lockDismiss={newPassword !== null}
         pending={pending}
         onConfirm={onConfirm}
         onCancel={() => {
           if (pending) return;
-          setOpen(false);
+          if (newPassword) void copyNewPassword(newPassword);
+          else setOpen(false);
         }}
       >
         {newPassword ? (

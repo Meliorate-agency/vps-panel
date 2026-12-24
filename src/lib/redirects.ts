@@ -83,8 +83,9 @@ export function validateSourcePath(p: string): string | null {
   if (!/^[A-Za-z0-9/_.~%-]+$/.test(p)) {
     return "Source path may only contain letters, digits and / _ . ~ % - (no spaces or query strings).";
   }
-  if (p.split("/").includes("..")) return "Source path may not contain ..";
-  if (p.startsWith("/.well-known")) {
+  const plain = p.replace(/%([0-9A-Fa-f]{2})/g, (_, code) => String.fromCharCode(parseInt(code, 16)));
+  if (plain.split("/").includes("..")) return "Source path may not contain ..";
+  if (plain.startsWith("/.well-known")) {
     return "/.well-known is reserved for Let's Encrypt validation.";
   }
   return null;

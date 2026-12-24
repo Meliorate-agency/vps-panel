@@ -1,13 +1,17 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { agent, type SystemUserRow } from "@/lib/agent";
+import { agent, AgentError, type SystemUserRow } from "@/lib/agent";
 import { requireSession } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/crypto";
+import { agentErrorMessage } from "@/lib/redirects";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
+export type DeleteSystemUserResult =
+  | { ok: true }
+  | { ok: false; error: string; needsForce?: boolean };
 
 const UNIX_NAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 
@@ -237,12 +241,12 @@ export async function setRootPasswordAction(
   }
 }
 
-export async function listSystemUsers(): Promise<SystemUserRow[]> {
+export async function listSystemUsers(): Promise<SystemUserRow[] | null> {
   await requireSession();
   try {
     return await agent.system.users();
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -367,7 +371,8 @@ export async function setSystemUserPasswordAction(
 export async function deleteSystemUserAction(
   name: string,
   removeHome: boolean,
-): Promise<ActionResult> {
+  force = false,
+): Promise<DeleteSystemUserResult> {
   const s = await requireSession();
   if (s.role !== "admin") return { ok: false, error: "admin role required" };
   const target = name.trim().toLowerCase();
@@ -375,18 +380,21 @@ export async function deleteSystemUserAction(
   if (target === "root") return { ok: false, error: "cannot delete root" };
 
   try {
-    await agent.system.deleteUser(target, { removeHome });
+    await agent.system.deleteUser(target, { removeHome, force });
     writeAudit({
       actorId: s.userId,
       action: "users.linux.delete",
       target,
       result: "ok",
-      message: `remove_home=${removeHome}`,
+      message: `remove_home=${removeHome}${force ? " after confirming the agent's warning" : ""}`,
     });
     revalidatePath("/users");
     return { ok: true };
   } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = agentErrorMessage(e).replace(/^(conflict|invalid input): /, "");
+    if (e instanceof AgentError && e.status === 409 && !force) {
+      return { ok: false, error: msg, needsForce: true };
+    }
     writeAudit({
       actorId: s.userId,
       action: "users.linux.delete",

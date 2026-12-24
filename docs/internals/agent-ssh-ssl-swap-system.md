@@ -27,7 +27,7 @@ All fields optional except `force`. `force` (serde default `false`) = save altho
 
 ### `Effective`
 
-The settings sshd actually runs with (parsed from `sshd -T`): `ports`, `idle_timeout_minutes`, `password_auth`, `kbd_interactive`, `permit_root_login`, and `authorized_keys_files` (the `AuthorizedKeysFile` patterns, not yet expanded).
+The settings sshd actually runs with (parsed from `sshd -T`): `ports`, `idle_timeout_minutes`, `password_auth`, `kbd_interactive`, `permit_root_login`, `keys_on` (`PubkeyAuthentication`), `authorized_keys_files` (the `AuthorizedKeysFile` patterns, not yet expanded), and the user and group rules (`AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups`).
 
 ### `config_get`
 
@@ -56,29 +56,31 @@ Runs `sshd -T`, which prints the merged config after every Include, so drop-ins 
 
 ### `LoginPolicy`
 
-How sshd lets accounts in, as far as the panel changes it. `passwords`: typing a password works, through `PasswordAuthentication` OR, via PAM, `KbdInteractiveAuthentication`. `root_login`: `PermitRootLogin`. Derives `PartialEq` so "nothing about logging in changed" is a plain comparison.
+How sshd lets accounts in, as far as the panel changes it. `passwords`: typing a password works, through `PasswordAuthentication` OR, via PAM, `KbdInteractiveAuthentication`. `keys`: a key works. `root_login`: `PermitRootLogin`. Derives `PartialEq` so "nothing about logging in changed" is a plain comparison.
 
 ### `LoginAccount`
 
-An account with a login shell: `uid`, `has_password`, and `has_key` = a line in its authorized_keys that opens a shell (see `line_opens_a_shell`).
+An account with a login shell: `name`, `uid`, `has_password`, `key` (is there a key that opens a shell) and `allowed` (do sshd's user and group rules let it in). The last two are a `Way`: `No`, `Maybe`, `Yes`. `Maybe` is what the panel cannot be sure of: a key limited to addresses (`from=`), a key whose private half is on this server itself, a key file that cannot be read, a rule with a host in it (`user@host`).
 
 ### `can_log_in`
 
-Non-root (`uid != 0`): a key, or a password while passwords are allowed. Root: `yes` = key or password; `prohibit-password` = key only; anything else (`no`, and `forced-commands-only`, which runs a key's fixed command, never a shell) = no.
+Non-root (`uid != 0`): a key, or a password while passwords are allowed. Root: `yes` = key or password; `prohibit-password` = key only; anything else (`no`, and `forced-commands-only`, which runs a key's fixed command, never a shell) = no. Never better than `allowed`. `best_way` is the best answer over all accounts. A `Match` block in sshd's config is not looked at.
 
 ### `lockout_reason`
 
-Why a change from `before` to `after` is refused without `force`: some account can log in over SSH now and none could afterwards. Turning password login off, or tightening root login on a server where only root logs in, while nobody had a key did exactly that. A change that takes no way in away is never refused: it returns `None` when the policies are equal, when nobody could log in before (as far as the panel can tell), or when someone still can after. The message picks the cause in this order: passwords off ("password login would be off and no account that may log in has a key in authorized_keys"); root now `prohibit-password` ("root would need a key and has none ..."); otherwise "root could no longer log in, and no other account has a password or a key". It always ends with "Add an SSH key first. The panel terminal would still work." Answered as `AgentError::Conflict`.
+Why a change from `before` to `after` is refused without `force`: some account can log in over SSH now and none could afterwards. Turning password login off, or tightening root login on a server where only root logs in, while nobody had a key did exactly that. A change that takes no way in away is never refused: it returns `None` when the policies are equal, when nobody could log in before (as far as the panel can tell), or when someone still can after. When the best way left is only a `Maybe`, the message says so (`unsure_way`) and asks for the key of the operator's own computer first. The message picks the cause in this order: passwords off ("password login would be off and no account that may log in has a key in authorized_keys"); root now `prohibit-password` ("root would need a key and has none ..."); otherwise "root could no longer log in, and no other account has a password or a key". It always ends with "Add an SSH key first. The panel terminal would still work." Answered as `AgentError::Conflict`.
 
 Tests: `a_change_that_takes_the_last_way_in_is_refused` pins, for a fresh VPS (root with a password and no key), that each of passwords off, `prohibit-password` and `no` is refused with its own message; that root's key does not help once root login is `no` or `forced-commands-only` (but does for `prohibit-password` with passwords off); that another account keeps SSH usable by its password or by its key; and that a service account with a shell and a locked password (uid 114, no password, no key) is no way in. `a_change_that_takes_no_way_in_is_not_refused` pins: no login change (a port or timeout save), loosening, and "nobody could log in before either" (including an empty account list) are never refused.
 
 ### `key_lockout_reason`
 
-The same guard for key edits: why writing `new_keys` as `user`'s authorized_keys file `path` is refused without `force`. Deleting the last login key, or saving an emptied file, while password login was off did exactly that; `config_set` had the check but the key edits that reach the same state did not. It reads the live policy (`password_auth || kbd_interactive`, root login), `/etc/passwd` and `/etc/shadow`, and for the edited user computes "has a key after" from `new_keys` plus that user's OTHER authorized-keys files (every file except `path`). It returns `None` (allows the edit) when `sshd -T` cannot be read, when nobody could log in before, or when someone still can. The message names the user, says whether others lack "a key or a password" or "a key, and password login is off", and suggests adding another key (or turning password login on), plus "The panel terminal would still work." Callers: `update_public_key`, `put_authorized_keys_file`, `remove`.
+The same guard for key edits: why writing `new_keys` as `user`'s authorized_keys file `path` is refused without `force`. Deleting the last login key, or saving an emptied file, while password login was off did exactly that; `config_set` had the check but the key edits that reach the same state did not. It reads the live policy (`password_auth || kbd_interactive`, root login), `/etc/passwd` and `/etc/shadow`, and for the edited user computes "has a key after" from `new_keys` plus that user's OTHER authorized-keys files (every file except `path`). It returns `None` (allows the edit) when `sshd -T` cannot be read, or when the best way in is no worse than before (`best_way`). The message names the user, says whether others lack "a key or a password" or "a key, and password login is off", and suggests adding another key (or turning password login on), plus "The panel terminal would still work." Callers: `update_public_key`, `put_authorized_keys_file`, `remove`.
 
-### `text_has_login_key`
+`user_removal_lockout_reason` asks the same for deleting a Linux user: without this account, can anybody still log in?
 
-An authorized_keys text has a line that opens a shell AND that `ssh-keygen` can fingerprint.
+### `key_way`, `login_key`, `allowed_by_rules`
+
+`key_way` rates an authorized_keys text: a line counts when it opens a shell and `ssh-keygen` can fingerprint it. `login_key` takes the best of several files; one that exists and cannot be read is a `Maybe`. `allowed_by_rules` reads the user and group rules with sshd's `*` and `?` patterns.
 
 ### `parse_login_accounts`
 
@@ -90,7 +92,7 @@ The files sshd reads an account's keys from: the `AuthorizedKeysFile` patterns w
 
 ### `line_opens_a_shell`
 
-Whether an authorized_keys line can open a shell: a key line whose options, if it has any, do not force a command. Cloud images give root a key with `command="echo 'Please login as the user ...'"`, which must not count. Blank and `#` lines are false; a line starting with a key type (`ssh-`, `ecdsa-`, `sk-`) has no options and is true. Otherwise the options end at the first blank outside double quotes (backslash escapes honoured), and the line is false when any comma-separated option starts with `command=` (case-insensitive). Test `a_key_with_a_forced_command_does_not_open_a_shell` pins: `from="10.0.0.0/8, 192.168.1.1"` (blank inside quotes) and `no-port-forwarding,no-pty` keys open a shell; `command="x"` in the trailing comment does not matter (a comment may say anything); the cloud-image `command="echo 'Please login as the user \"ubuntu\"';exit 142"` and `Command="/bin/backup"` do not open a shell; a commented key and whitespace do not.
+Whether an authorized_keys line can open a shell: a key line whose options, if it has any, do not force a command. Cloud images give root a key with `command="echo 'Please login as the user ...'"`, which must not count. Blank and `#` lines are false; a line starting with a key type (`ssh-`, `ecdsa-`, `sk-`) has no options and is true. Otherwise the options end at the first blank outside double quotes (backslash escapes honoured), and the line is false with a `command=` or `cert-authority` option or a passed `expiry-time` (case-insensitive). `split_key_line` splits a line into its options and the key. Test `a_key_with_a_forced_command_does_not_open_a_shell` pins: `from="10.0.0.0/8, 192.168.1.1"` (blank inside quotes) and `no-port-forwarding,no-pty` keys open a shell; `command="x"` in the trailing comment does not matter (a comment may say anything); the cloud-image `command="echo 'Please login as the user \"ubuntu\"';exit 142"` and `Command="/bin/backup"` do not open a shell; a commented key and whitespace do not.
 
 ### `has_login_key`
 
@@ -98,7 +100,7 @@ Any of the given files has a line that opens a shell and fingerprints. Files are
 
 ### `login_accounts`
 
-Builds `LoginAccount`s from `parse_login_accounts` plus `has_login_key` over each account's `authorized_keys_files`. Used by `config_set`.
+Builds `LoginAccount`s from `parse_login_accounts` plus `login_key` over each account's `authorized_keys_files`. Used by `config_set`.
 
 ### `session_timeout_minutes` / `parse_sshd_time`
 
@@ -116,9 +118,9 @@ Comment out every active `name` line in sshd_config, appending `# moved to /etc/
 
 What the config files held before a save, to put back on failure. `dropin` = old drop-in body (`None` = there was none, so restore deletes it). `main` is only set when the save rewrote sshd_config. Restore writes with mode `0o644` and ignores errors.
 
-### `port_in_use` / `wait_for_listen`
+### `listeners_on` / `port_is_taken` / `wait_for_listen`
 
-`port_in_use` runs `ss -Hltn "sport = :<port>"` and is true on any output. `wait_for_listen` polls it 20 times at 500 ms (10 s total).
+`listeners_on` lists the listening sockets on a port with `ss`. `port_is_taken` tries to listen on the port itself, IPv4 and IPv6: open sessions on it (someone still logged in after an earlier port change) do not stop sshd from listening there, another program does. `wait_for_listen` polls `listeners_on` 20 times at 500 ms (10 s total) until sshd answers on every address family it answered on before (`families`: IPv4, IPv6).
 
 ### `apply_sshd`
 
@@ -134,24 +136,24 @@ Validation: at least one field; `port` 1..=65535 (0 refused); `idle_timeout_minu
 
 Order of operations:
 1. Read the effective config. Unless `force`, build before/after `LoginPolicy` and, when they differ, refuse with `lockout_reason` (Conflict).
-2. A new port (different from the current first port) that `port_in_use` reports is refused with Conflict "already in use by another service".
+2. A new port (different from the current first port) that something else listens on (`port_is_taken`) is refused with Conflict "already in use by another service".
 3. Build the drop-in from the old one (or `DROPIN_HEADER`). Idle timeout writes `ChannelTimeout session=<m>m` and `UnusedConnectionTimeout <m>m` (both removed at 0). `ChannelTimeout` is used because it closes a session with no traffic; the old `ClientAliveInterval` + `ClientAliveCountMax 0` pair never did (on OpenSSH 8.2+ a zero count disables the disconnect). Password auth writes BOTH `PasswordAuthentication` and `KbdInteractiveAuthentication` to the same yes/no, because keyboard-interactive (PAM) is a second way to type a password.
 4. On a port change, comment out `Port` in sshd_config (snapshotting it only when that changed the file).
 5. Write the drop-in (dir `0o755`, file `0o644`), then sshd_config; a failed sshd_config write restores both.
 6. `sshd -t`; on rejection restore and answer "sshd rejected the new settings, nothing was changed".
 7. Prove sshd will use what was written BEFORE touching the live daemon: re-run `sshd -T` and compare each requested value (port list must be exactly `[new]`; password must have both password and kbd-interactive equal). Any mismatch restores the files and answers which settings "sshd would not use", that another sshd config file overrides the drop-in, and to check that sshd_config starts with `Include /etc/ssh/sshd_config.d/*.conf`.
 8. Without a port change: `apply_sshd(false, ...)`; a failure restores the files ("sshd did not reload, the previous settings were restored").
-9. With a port change: open the new port in UFW (`ufw allow <p>/tcp`) BEFORE sshd moves to it, apply, and wait for sshd to listen; close the old port only once sshd is listening on the new one, so a failed switch can never leave SSH unreachable. On failure: restore files, apply again, `ufw delete allow <p>/tcp`, answer that the previous settings were restored and the old port stays open. On success: `ufw delete allow <old>/tcp`, plus `ufw delete allow OpenSSH` when the old port was 22, then `set_jail_port`.
+9. With a port change: copy the firewall rules of the old port to the new one (`firewall::SshPortRules::open_new`; a refusal restores the files) BEFORE sshd moves to it, apply, and wait for sshd to listen; close the old port only once sshd is listening on the new one, so a failed switch can never leave SSH unreachable. On failure: restore files, start sshd again (`start_sshd_again`), take the new rules back, and say whether SSH answers on the old port again; when it does not, the message gives the command for the panel terminal. On success: remove the rules that were only for the old port (`close_old`), then `set_jail_port`.
 
 ### Key list types and `list`
 
 - `UserQuery { user }`, `AddKey { user, key, label? }`.
-- `KeyRow`: `fingerprint`, `key_type`, `comment`, `keypair_name`, `authorized`. `keypair_name`: when the row corresponds to a keypair the panel generated (via `generate_keypair`), the filename under `~/.ssh/` where the private half lives. It lets the UI offer a "View private key" action only when there is actually a private key on disk for the row, versus paste-imported keys where only the public half exists. `authorized`: false for a keypair in `~/.ssh/` whose public half is not in `authorized_keys`: the server can use it to reach other hosts (a deploy key for git over SSH, say) but it does not log in here. Such keypairs are listed so one put there by hand shows up too; nothing adds it to `authorized_keys`.
+- `KeyRow`: `fingerprint`, `key_type`, `comment`, `keypair_name`, `authorized`, `opens_shell` (`line_opens_a_shell` of a line `ssh-keygen` can read; the setup wizard counts only these). `keypair_name`: when the row corresponds to a keypair the panel generated (via `generate_keypair`), the filename under `~/.ssh/` where the private half lives. It lets the UI offer a "View private key" action only when there is actually a private key on disk for the row, versus paste-imported keys where only the public half exists. `authorized`: false for a keypair in `~/.ssh/` whose public half is not in `authorized_keys`: the server can use it to reach other hosts (a deploy key for git over SSH, say) but it does not log in here. Such keypairs are listed so one put there by hand shows up too; nothing adds it to `authorized_keys`.
 - `list` resolves `authorized_keys_path` and `ssh_home_dir_lookup` and returns `list_rows`.
 
 ### `list_rows`
 
-The `authorized_keys` lines in file order, then the keypairs in `ssh_dir` that are not among them (`authorized: false`), sorted by name. It first indexes every `<name>.pub` in `~/.ssh/` by fingerprint (only when the private `<name>` is also on disk) so an authorized_keys entry matches back to its keypair regardless of its comment, which the operator may have changed or which may have been imported without the panel's marker. A line `ssh-keygen` cannot fingerprint gets the synthetic fingerprint `line-<N>` (1-based line number, comments counted). Only keypairs whose name passes `is_keypair_name` are appended, the names the private-key and purge endpoints accept, so every action on the row works. Test `lists_login_keys_then_keypairs_that_do_not_log_in` pins: a generated login key row carries its `keypair_name`; a pasted key (only the public half is on the server) has none; a keypair put in `~/.ssh` by hand and never added to authorized_keys is listed last with `authorized: false` and its key type; a name like `Bad.Name` (not accepted by those endpoints) and an orphan `.pub` without its private half are not listed.
+The `authorized_keys` lines in file order, then the keypairs in `ssh_dir` that are not among them (`authorized: false`), sorted by name. It first indexes every `<name>.pub` in `~/.ssh/` by fingerprint (only when the private `<name>` is also on disk) so an authorized_keys entry matches back to its keypair regardless of its comment, which the operator may have changed or which may have been imported without the panel's marker. A line `ssh-keygen` cannot fingerprint gets the synthetic fingerprint `line-<N>` (1-based line number, comments counted), type `unknown` and a comment naming the line. Type and comment are read past a line's options (`key_type_and_comment`). Only keypairs whose name passes `is_keypair_name` are appended, the names the private-key and purge endpoints accept, so every action on the row works. Test `lists_login_keys_then_keypairs_that_do_not_log_in` pins: a generated login key row carries its `keypair_name`; a pasted key (only the public half is on the server) has none; a keypair put in `~/.ssh` by hand and never added to authorized_keys is listed last with `authorized: false` and its key type; a name like `Bad.Name` (not accepted by those endpoints) and an orphan `.pub` without its private half are not listed.
 
 ### `scan_pub_files`
 
@@ -167,7 +169,7 @@ Returns the private-key file content for a panel-generated keypair. Refuses any 
 
 ### `UpdateKeyBody` / `UpdateKeyResp`
 
-`UpdateKeyBody.force` (default false): authorized_keys writes only; write it even though nobody could log in over SSH afterwards (`key_lockout_reason`). `UpdateKeyResp.fingerprint`: the new fingerprint of the saved key, recomputed from the saved content, so the UI can re-bind its "current fingerprint" and the next read uses the new value instead of 404ing against the old one (`None` for whole-file and private-key writes).
+`seen` (every read of a file for editing returns it, every save may send it back): a mark of the content the editor opened. When the file has changed since, the save is refused (`refuse_changed_file`) and nothing overrides that, `force` included; a save without `seen` works as before. `UpdateKeyBody.force` (default false): authorized_keys writes only; write it even though nobody could log in over SSH afterwards (`key_lockout_reason`). `UpdateKeyResp.fingerprint`: the new fingerprint of the saved key, recomputed from the saved content, so the UI can re-bind its "current fingerprint" and the next read uses the new value instead of 404ing against the old one (`None` for whole-file and private-key writes).
 
 ### `update_public_key`
 
@@ -181,13 +183,13 @@ The `/ssh/keys` CRUD works line by line; this surface gives the operator the ful
 
 ### `update_private_key`
 
-Overwrites the private-key file at `~/<user_home>/.ssh/<name>` (the user's `~/.ssh` as `ssh_home_dir_lookup` resolves it from `/etc/passwd`) with `body.content` (trimmed, newline-terminated, mode `0o600`, chowned). `name` is validated with the same allowlist as `generate_keypair` and `get_private_key` so the endpoint cannot write to arbitrary paths, and the content must start with `-----BEGIN` (a PEM/OpenSSH block).
+Overwrites the private-key file at `~/<user_home>/.ssh/<name>` (the user's `~/.ssh` as `ssh_home_dir_lookup` resolves it from `/etc/passwd`) with `body.content` (trimmed, newline-terminated, mode `0o600`, chowned). `name` is validated with the same allowlist as `generate_keypair` and `get_private_key` so the endpoint cannot write to arbitrary paths, and the content must start with `-----BEGIN` (a PEM/OpenSSH block). The `.pub` next to it is written again when it belongs to another key (`matching_public_key`), with its old comment; for a key with a passphrase it stays as it is.
 
 ### `authorized_line` / `add`
 
 `authorized_line` builds the ONE `authorized_keys` line for a pasted key and its optional label (`<key> <label>`). A line break inside either is refused: it added a second line, so a label could carry in another key that nobody asked to add. Test `an_added_key_is_exactly_one_line` pins trimming, the label join, refusal of `\n` or `\r` in the key or the label, and refusal of a key with no base64 part.
 
-`add` refuses an invalid key and refuses a key already in the file (Conflict "this key is already authorised for `<user>`"): a second line with the same key made a second row with the same fingerprint, and deleting either row removed both. Then it appends (dir `0o700`, file `0o600`, chown).
+`add` and `generate_keypair` refuse when sshd reads this user's keys from another file than the one the panel writes (`refuse_unread_key_file`); the message names the file. `add` refuses an invalid key and refuses a key already in the file (Conflict "this key is already authorised for `<user>`"): a second line with the same key made a second row with the same fingerprint, and deleting either row removed both. Then it appends (dir `0o700`, file `0o600`, chown).
 
 ### `has_key_with_fingerprint`
 
@@ -202,7 +204,7 @@ Whether any line of an authorized_keys body holds the key with fingerprint `fp`,
 1. Validates the user (`is_safe_user`), the name regex, and `is_keypair_name` (refuses names `~/.ssh` already uses: "is a file ~/.ssh already uses; pick another keypair name").
 2. Refuses (Conflict) when either `<name>` or `<name>.pub` exists, checked with `symlink_metadata`, not `exists()`: a dangling symlink the user left at either name reads as "not there" to `exists()`, and `ssh-keygen` (running as root) then wrote the key through it to wherever it pointed.
 3. Ensures `~/.ssh/` with `0o700`, chowned to the target user.
-4. `ssh-keygen -t ed25519 -f <path> -N "" -C <name>@<user> -q`. ed25519 is the modern default; no passphrase so the server can use the key non-interactively (typical for git over SSH from CI or cron). The comment `<name>@<user>` (e.g. `github_vps_panel@apps`) makes the public-key line self-describing (which keypair, on which account). The ssh-keygen default `root@<hostname>` is deliberately avoided: the agent always runs as root, and that comment would leak the panel hostname into every public key the operator pastes into GitHub or hands to a teammate. `<name>@<user>` carries the same amount of useful information (which key, where it lives) without the leak.
+4. `ssh-keygen -t ed25519 -f <path> -N "" -C <name>@<user> -q`, in a temporary folder only root can enter; the two files are then written into `~/.ssh` with `fs_atomic`. ed25519 is the modern default; no passphrase so the server can use the key non-interactively (typical for git over SSH from CI or cron). The comment `<name>@<user>` (e.g. `github_vps_panel@apps`) makes the public-key line self-describing (which keypair, on which account). The ssh-keygen default `root@<hostname>` is deliberately avoided: the agent always runs as root, and that comment would leak the panel hostname into every public key the operator pastes into GitHub or hands to a teammate. `<name>@<user>` carries the same amount of useful information (which key, where it lives) without the leak.
 5. ssh-keygen already creates `0600`/`0644`; the modes are reaffirmed and both files chowned to the target user.
 6. Appends the public half to `authorized_keys` (`append_unique_line`, mode `0o600`, chown) so the same keypair can also be used to SSH back into this account.
 7. Appends a Host block to `~/.ssh/config` (`0o600`, chown): `Host <name>` / `HostName github.com` / `User git` / `IdentityFile ~/.ssh/<name>` / `IdentitiesOnly yes`, preceded by a blank line. Idempotent: an existing Host block with the same alias means no second block is written (the source comment noted a second block "would otherwise let ssh pick the last one which is what the operator wants, but messy").
@@ -227,11 +229,15 @@ Removes every `Host <alias>` block in the exact single-alias form `generate_keyp
 
 ### `authorized_keys_path` / `ssh_home_dir_lookup`
 
-`ssh_home_dir_lookup` resolves the user's `~/.ssh` through `/etc/passwd` (`nix::unistd::User::from_name`) instead of hardcoding `/root/.ssh` or `/home/<user>/.ssh`. That matters for system users such as `apps` whose home is `/srv/apps` (not `/home/apps`): without it the SSH-key handlers would write to a path sshd never checks. The user name is validated first (`is_safe_user`). The non-unix branch (`/root/.ssh` or `/home/<user>/.ssh`) is a dev-only fallback; the agent only ships on Linux.
+`ssh_home_dir_lookup` resolves the user's `~/.ssh` through `/etc/passwd` (`nix::unistd::User::from_name`) instead of hardcoding `/root/.ssh` or `/home/<user>/.ssh`. That matters for system users such as `apps` whose home is not `/home/apps`: without it the SSH-key handlers would write to a path sshd never checks. The user name is validated first (`is_safe_user`). The non-unix branch (`/root/.ssh` or `/home/<user>/.ssh`) is a dev-only fallback; the agent only ships on Linux.
 
-### `read_user_file`
+### `read_user_file`, `read_text`, `read_key_text`
 
-A file under a user's `~/.ssh`, read in order to rewrite it or show it in the editor; a missing file reads as empty. A symlink the user planted is refused (`fs_atomic::reject_untrusted_symlinks`): the file is written back as the user's own, so `authorized_keys -> /etc/shadow` followed by "add a key" handed that user a copy of `/etc/shadow`. Any other read error fails too (Invalid "could not read `<path>`: ..."); it used to count as an empty file, so adding a key to an authorized_keys holding one byte outside UTF-8 (a Latin-1 comment) wrote the file back with only the new key in it. Test `a_file_that_cannot_be_read_is_not_taken_for_an_empty_one` pins the missing-file empty read, the Latin-1 refusal (one Latin-1 byte in a comment: rewriting from `""` would drop the key), and (only when the test runs as a non-root user, since root's own symlinks are trusted) the symlink refusal.
+Files under a user's `~/.ssh`, read through `fs_atomic::read_user_file`, which follows no link the user made: the file is written back as the user's own. `read_text` is strict: a file that is not plain text is an error, so rewriting it never drops keys. `read_key_text` decodes lossily, for lists and the lockout check. `read_user_file` is `read_text` with a missing file read as empty. Test `a_file_that_cannot_be_read_is_not_taken_for_an_empty_one`.
+
+### `lock_key_files`
+
+One change to key files at a time, for every write in this file and for the key step of a server transfer.
 
 ### `is_keypair_name`
 
@@ -239,7 +245,7 @@ A name a keypair may have: matches `KEYPAIR_NAME_RE` and is not one of the files
 
 ### `is_safe_user`, `chown_for_user`, `fingerprint`
 
-`is_safe_user`: `^[a-z_][a-z0-9_-]{0,30}$`. `chown_for_user` chowns the file and (best-effort) its parent directory to the user; no-op on non-unix. `fingerprint` runs `ssh-keygen -lf /dev/stdin` with the line on stdin and returns the second field (`SHA256:...`).
+`is_safe_user`: `^[a-z_][a-z0-9_-]{0,31}$`. `chown_for_user` chowns the file and (best-effort) its parent directory to the user; no-op on non-unix. `fingerprint` runs `ssh-keygen -lf /dev/stdin` with the line on stdin and returns the second field (`SHA256:...`).
 
 ### Test helpers
 
@@ -276,6 +282,8 @@ Enumerates BOTH the panel's own cert dir `/etc/vps-panel/certs` and certbot's `/
 ### `reload_nginx_checked`
 
 `pub(crate)`. `nginx -t` (`handlers::nginx::test_config`), then `systemctl reload nginx`. nginx reads certificate files only at (re)load, so every path that writes a cert a vhost uses must end here. Returns the reason when the config does not test clean ("nginx -t failed, so nginx was not reloaded: ..."); nothing is reloaded then.
+
+While a reload is owed, `/etc/vps-panel/nginx-reload-due` exists: it is written before the reload and removed after it. The daily run tries again when it is there (`reload_nginx_if_due`), so a certificate saved while nginx had a broken configuration is still loaded later.
 
 ### `ensure_mail_acme_helpers`
 
@@ -356,6 +364,8 @@ One async lock per cert primary name, shared by every issuing path (a static `Ha
 
 `pub(crate)`. Wires a cert as the Postfix/Dovecot default (the fallback for clients that send no SNI): `postconf -e smtpd_tls_cert_file=...` and `smtpd_tls_key_file=...`, writes `/etc/dovecot/conf.d/98-vps-panel-tls.conf` with `ssl_cert = <...` / `ssl_key = <...` (mode `0o644`), then reloads postfix and dovecot. The `domain` argument is unused.
 
+`is_default_mail_cert`: whether Postfix or Dovecot use the certificate of a name as this default. Such a certificate counts as in use and is renewed even when no site has the name, for example the hostname the panel had before. When its name no longer points here it cannot be renewed: `scan_and_renew` then warns through `notify::cert_expiry`.
+
 ### `cert_expiry`
 
 `pub(crate)`. `openssl x509 -noout -enddate`; returns the raw `notAfter` text and whole days remaining. openssl emits e.g. `Jul 29 17:30:31 2026 GMT`. chrono's `%Z` parser is unreliable for timezone abbreviations, so the trailing token (`GMT`) is stripped and the remainder parsed with `%b %e %H:%M:%S %Y` as a chrono `NaiveDateTime` treated as UTC (GMT == UTC for X.509 notAfter purposes).
@@ -363,7 +373,7 @@ One async lock per cert primary name, shared by every issuing path (a static `Ha
 ### `renewal_loop` / `scan_and_renew`
 
 `renewal_loop` runs `scan_and_renew` at agent start and then every 86400 s (daily). `scan_and_renew` walks `/etc/vps-panel/certs` only (certbot's dir is renewed by certbot). For a cert with fewer than 30 days left:
-- No serving vhost (`has_serving_vhost` false): no vhost answers HTTP-01 for this name any more. If the cert still covers a live tenant's `mail.<d>` (site deleted, mail kept; or a standalone `mail.<d>` cert whose helper vhost is gone), Postfix/Dovecot still present it, so `mail.<d>` gets a cert of its own through the helper vhost instead of mail TLS expiring: per tenant it runs `handlers::mail::ensure_mail_http_vhost` (failure: warn plus `notify::cert_cannot_start`), then `notify::cert_started`, then `spawn_mail_cert_task` (and `notify::cert_expiry` when a task started). Once that cert exists, `mail_cert_plan` reports `Covered` and this stops. If it covers no live tenant, nothing uses it (a site removed with its cert kept): ordering would fail every day forever and burn Let's Encrypt quota, so it is skipped with an info log "skipping renewal: nothing serves this cert (orphaned)"; deleting the directory under `/etc/vps-panel/certs` silences that log line.
+- No serving vhost (`has_serving_vhost` false) and not the default mail certificate: no vhost answers HTTP-01 for this name any more. If the cert still covers a live tenant's `mail.<d>` (site deleted, mail kept; or a standalone `mail.<d>` cert whose helper vhost is gone), Postfix/Dovecot still present it, so `mail.<d>` gets a cert of its own through the helper vhost instead of mail TLS expiring: per tenant it runs `handlers::mail::ensure_mail_http_vhost` (failure: warn plus `notify::cert_cannot_start`), then `notify::cert_started`, then `spawn_mail_cert_task` (and `notify::cert_expiry` when a task started). Once that cert exists, `mail_cert_plan` reports `Covered` and this stops. If it covers no live tenant, nothing uses it (a site removed with its cert kept): ordering would fail every day forever and burn Let's Encrypt quota, so it is skipped with an info log "skipping renewal: nothing serves this cert (orphaned)"; deleting the directory under `/etc/vps-panel/certs` silences that log line.
 - Serving: `notify::cert_expiry`, then skip when a live task of kind exactly `ssl.renew:<domain>` exists. The loop also runs at agent start, so a restart in the middle of a renewal must not stack a second order; the WHOLE kind is matched, not a prefix, because `example.com.au`'s task is not `example.com`'s. Otherwise a task `ssl.renew:<domain>` runs `ensure_mail_acme_helpers`, `renew_for_names`, regenerates mail SNI (warning only) and `reload_nginx_checked` (failure fails the task: "certificate renewed, but ...").
 - With 30 days or more left it only calls `notify::cert_expiry`.
 
@@ -633,13 +643,19 @@ Steps:
 
 After step 5, only now that the new vhost is in, a site with this name is taken over (`take_over_site`): removed for good, its panel.db rows too, so never before the test passed; a failure is a warning that nginx may keep serving the site instead of the panel. Then nginx is reloaded and postfix and dovecot restarted (all errors ignored).
 
-6. DNS (skipped in IP-only mode). The name must end up answering with this server and nothing else (`dns::point_name_here`), whether it is the zone's apex or a label in it. From here on nothing may end the task before the panel restart in step 9: nginx already serves the new vhost (HTTP-only unless a certificate was there from the start) and the running panel still sets Secure cookies; an error here (PowerDNS down) used to leave it like that, so every DNS failure is only a warning (`dns_step_warning`: "add the record yourself"). Zone choice: the host itself if it is a managed zone; else the nearest managed ancestor (`find_parent_managed`); else, for 3+ labels with `create_parent_zone`, create the apex zone first and then add the label inside it (the "treat it like creating the main domain" path the user asked for); else, for 3+ labels without it, "DNS left to you"; else (a 2-label name) create a zone for the host. The IPv4 written: a public address on an interface is this server's for sure; a private one is not what the world reaches behind 1:1 NAT (AWS, GCP, Oracle), so then the usual rule (`server_ip::resolve_ipv4`) keeps the public address the hostname already resolves to (the interface address used to go into the public A record). No IPv4 at all leaves DNS as is with a warning. IPv6 addresses come from `server_ipv6s`.
+6. DNS (skipped in IP-only mode). The name must end up answering with this server and nothing else (`dns::point_name_here`), whether it is the zone's apex or a label in it. From here on nothing may end the task before the panel restart in step 9: nginx already serves the new vhost (HTTP-only unless a certificate was there from the start) and the running panel still sets Secure cookies; an error here (PowerDNS down) used to leave it like that, so every DNS failure is only a warning (`dns_step_warning`: "add the record yourself"). Zone choice: the host itself if it is a managed zone; else the nearest managed ancestor (`find_parent_managed`); else, for 3+ labels with `create_parent_zone`, create the apex zone first and then add the label inside it (the "treat it like creating the main domain" path the user asked for); else, for 3+ labels without it, "DNS left to you"; else (a 2-label name) create a zone for the host. The IPv4 written: a public address on an interface is this server's for sure; a private one is not what the world reaches behind 1:1 NAT (AWS, GCP, Oracle), so then the usual rule (`server_ip::resolve_ipv4`) keeps the public address the hostname already resolves to (the interface address used to go into the public A record). No public IPv4 at all leaves DNS as is with a warning. IPv6 addresses come from `server_ipv6s`.
 7. SSL, best-effort (hostname mode with `issue_ssl`). Failure leaves `COOKIE_SECURE=0` so the operator can still log in over HTTP at the new hostname. It runs `dns::preflight_acme_dns`, the same preflight every other certificate order runs, not the bare check: it also warns in the log when the name has an AAAA record that is not this server's (Let's Encrypt validates over IPv6 first, so with such a record the order fails although the A record is right, and nothing used to say why). Its record step finds the name as step 6 left it. Then `ssl::issue_for_names` for the host alone. If the order fails but the name reaches this server and `panel_cert_usable` says the cert on disk is still good, HTTPS is kept: a failed order on a re-save (the Renew button; a rate limit, say) used to leave the panel on plain HTTP next to a valid certificate, and a browser that had seen the HSTS header then refused to open it. Otherwise it logs that issuance failed and `COOKIE_SECURE` stays 0 so HTTP login still works.
 8. SSL post-processing when a cert is usable: re-render the vhost with the 443 block, `nginx -t`, reload, point Postfix/Dovecot at the cert (`ssl::apply_mail_cert`, warning only) and flip `COOKIE_SECURE=1` (a failure is a warning "COOKIE_SECURE stays 0"). If the SSL vhost is refused, it goes back to the HTTP-only vhost so nginx can still reload and the panel stays reachable (`panel_vhost_to_http`). If no cert is usable but the HTTPS vhost was put in from the start (step 7 did not find the name on this server), it also goes back to HTTP-only: that vhost sends every visit, one by IP too, on to `https://<name>`, so the panel could not be reached at all; the HTTP-only vhost answers by IP, and it is what this case always ended on.
 
 Then `handlers::mail_ip::ensure_at_startup` is spawned. Outgoing mail may use IPv6 only from the address the panel hostname publishes, and that name has just changed; the pin was looked at only when the agent started, so until then Postfix kept sending from the old name's address (or kept off IPv6). It is deliberately not run earlier in this task: it rewrites `main.cf` and puts the file back from a snapshot when Postfix refuses the result, which would undo a `postconf` made here in between (`myhostname` in step 2, the certificate in steps 7 and 8).
 
 9. Schedule the panel restart: `systemd-run --on-active=5 --collect --unit=vps-panel-restart-after-rename.timer -- systemctl restart vps-panel.service`. 5s (`--on-active=5`) instead of 3s so the SSE `Done` event flushes through the panel's proxy before the panel goes down. `--collect`: without it a restart unit that once failed stays loaded and every later `systemd-run` under this name is refused. If scheduling fails the task FAILS ("Run `systemctl restart vps-panel` on the server to finish"): the new settings only apply once the panel restarts, and saying "done" here left the operator on a panel that never did.
+
+Only one hostname change runs at a time (`create_alone`). The public IPv4 is read before anything changes (`panel_name_ipv4`), because the old hostname is one of the places it is known from. When the server has no public address of its own and the old and the new name point to different ones, the DNS record is left as it is and the log says so, and an A record that already names a public address of this server is kept (`own_a_record`). When Roundcube still signs in to the old mail name, the log says to change it (`webmail_name_warning`).
+
+### `keep_pdns_addresses`
+
+Keeps PowerDNS listening on this server's addresses, 30 s after the agent starts and after a hostname change. It only touches a `local-address` line of the installer's own form (IPv4 addresses, then `127.0.0.1`, maybe `::`): missing addresses are added, none is removed, and `local-address-nonexist-fail=no` is added so an address that is gone does not stop the service. An address whose port 53 another program holds is left out. PowerDNS restarts only when the file changed, and the old file goes back when it does not start.
 
 ### `PanelHostBefore`
 
@@ -694,7 +710,7 @@ For IP-only mode: `hostname -f` when it is non-empty, contains a dot and is not 
 The panel vhost, always from `templates/panel_vhost.conf` (`PanelVhostTemplate`): HTTP only, or with the 443 block when `cert` (fullchain, privkey) is given; it also passes `ACME_WEBROOT` and the public peer locations (`panel_public_locations`). A hand-written HTTP-only copy used to be written on every hostname change and left out the upload limits, so until a cert was issued nginx refused any upload over its 1 MB default. `default_server` makes the panel answer requests by IP too, so it stays reachable while DNS for a new hostname has not reached this server yet; without it, saving a hostname before DNS pointed here sent the IP to another vhost's 404 and the domain to nowhere, and the operator was locked out.
 
 Tests:
-- `panel_vhosts_carry_the_peer_location_and_upload_limits`: every server block that proxies to the panel lets the servers of a network through to `/api/peer/` (past the access list) and carries the upload limits, since without them nginx refuses any body over 1 MB; the HTTPS redirect block proxies nothing. For both HTTP-only and HTTPS renders: `PEER_API_LOCATION` and `SNAPSHOT_PULL_LOCATION` each appear once (`location ^~ /api/peer/`, `location ^~ /api/snapshot-pull/`); exactly 4 `proxy_pass http://127.0.0.1:10000;` (the peer and snapshot-pull locations, uploads and `/`, all in the one block that proxies); one `location = /api/files/upload {` with `client_max_body_size 5g;` and `proxy_request_buffering off;`; `client_max_body_size 25m;` at server level in EVERY block (2 with SSL, 1 without), the redirect block included, so a POST to it gets its redirect rather than a 413; one `listen 80 default_server;`; the body starts with `# vps-panel-host:<name>`. Without `default_server` the vhost has `listen 80;` and no `default_server`.
+- `panel_vhosts_carry_the_peer_location_and_upload_limits`: every server block that proxies to the panel lets the servers of a network through to `/api/peer/` (past the access list) and carries the upload limits, since without them nginx refuses any body over 1 MB; the HTTPS redirect block proxies nothing. For both HTTP-only and HTTPS renders: `PEER_API_LOCATION`, `SNAPSHOT_PULL_LOCATION` and `TRANSFER_PULL_LOCATION` each appear once (`location ^~ /api/peer/`, `/api/snapshot-pull/`, `/api/transfer-pull/`); exactly 5 `proxy_pass http://127.0.0.1:10000;` (those three, uploads and `/`, all in the one block that proxies); one `location = /api/files/upload {` with `client_max_body_size 5g;` and `proxy_request_buffering off;`; `client_max_body_size 25m;` at server level in EVERY block (2 with SSL, 1 without), the redirect block included, so a POST to it gets its redirect rather than a 413; one `listen 80 default_server;`; the body starts with `# vps-panel-host:<name>`. Without `default_server` the vhost has `listen 80;` and no `default_server`.
 - `the_https_panel_vhost_answers_acme_challenges_on_port_80`: the hostname task starts on this vhost when a valid certificate is already there and then orders the new one with it in place, so port 80 has to go on answering the HTTP-01 challenge next to the redirect. The part before `listen 443 ssl http2;` has `location ^~ /.well-known/acme-challenge/ {` and `return 301 https://p.example.com$request_uri;` and no `proxy_pass`; the 443 part has `ssl_certificate /c;` / `ssl_certificate_key /k;` and no acme-challenge.
 
 ### `other_default_server`
@@ -712,7 +728,11 @@ Whether an enabled vhost other than the panel's (compared by canonical path or f
 - `fetch_error`: when the remote could not be reached (no network, no SSH key, etc.) the fetch failed and that is reported instead of pretending to be up to date.
 - `up_to_date` = behind is 0 and the fetch worked.
 
-`update_check` runs `git fetch` first (it updates the remote-tracking refs without touching the working tree); if the remote is unreachable the local HEAD is still reported so the UI can show "couldn't check, last known X". Commits are `git rev-parse --short` of `HEAD` and `@{u}`. `git_count_diverged` runs `git rev-list --left-right --count HEAD...@{u}`, which returns `<ahead>\t<behind>` (ahead = commits local has that the remote does not, behind = the reverse).
+`update_check` runs `git fetch` first (it updates the remote-tracking refs without touching the working tree); if the remote is unreachable the local HEAD is still reported so the UI can show "couldn't check, last known X". The current commit is the installed one (`installed_commit`, else `HEAD`), so an update that was rolled back is still offered although the clone is on the new commit. `commits_to_install`: `ahead` counts `@{u}..HEAD`, `behind` counts `<installed>..@{u}`.
+
+### `installed_commit`, `settle_pending_update`
+
+`/etc/vps-panel/installed-commit` is the commit the running agent and panel were built from. `install.sh` and `update.sh` write it, with the commit the clone had when the build began (`note_build_commit` in `scripts/common.sh`), so a pull during a long build is not recorded as installed; an agent that starts without the file records the clone's commit. `installed-commit.pending` is written before an update restarts the agent: when the panel is up 20 s after the agent started and the file is still there (the script was ended by that restart), the agent records the commit itself and removes the note about a failed update.
 
 ### `fetch_error` / `source_access_hint` / `publickey_hint`
 
@@ -758,7 +778,7 @@ Refused (Conflict) while any task is running: `update.sh` restarts the agent, wh
 - Off when the setting `panel.auto_update` is `"0"`; any other value, or no row, is on (on by default). The panel's Settings > Panel toggle writes it (`setPanelAutoUpdateAction`).
 - Due when `panel.auto_update.checked_at` (unix seconds) is missing, in the future (a clock moved back) or at least 24 h old (`auto_update_due`), so agent restarts, including the one an update causes, do not check again.
 - Not while any task runs or the self-update unit is active: the tick returns without saving, so it tries again the next hour.
-- Otherwise it saves `checked_at`, runs `fetch_error` and `git_count_diverged`, and `auto_update_plan` decides: a fetch error, `behind` 0, or a diverged clone (`ahead` > 0) are skipped with a reason; only a plain fast-forward installs. The outcome text goes to `panel.auto_update.result` and the started task id (or empty) to `panel.auto_update.task`, shown under the toggle. A failed automatic update is reported like any failed panel update.
+- Otherwise it saves `checked_at`, runs `fetch_error` and `commits_to_install`, and `auto_update_plan` decides: a fetch error, `behind` 0, or a diverged clone (`ahead` > 0) are skipped with a reason; only a plain fast-forward installs. A version `/etc/vps-panel/failed-update` names is held back (`failed_update_hold`): after a failed restart at once, after a failed build when it was tried `FAILED_BUILD_TRIES` (3) times. The Update button does not look at that file. The outcome text goes to `panel.auto_update.result` and the started task id (or empty) to `panel.auto_update.task`, shown under the toggle. A failed automatic update is reported like any failed panel update.
 
 Tests: `auto_update_is_on_unless_switched_off`, `auto_update_checks_once_a_day`, `auto_update_installs_only_a_plain_fast_forward`.
 
@@ -818,4 +838,4 @@ Resets an existing user's password, the same pipeline as `set_root_password` (`<
 
 ### `DeleteSystemUserQuery` / `delete_system_user`
 
-`remove_home` (default false, the cautious choice; the panel UI confirms before turning it on): pass `-r` to `userdel` so the home directory and mail spool are deleted too. `delete_system_user` refuses `root` and the reserved accounts (those are the OS's responsibility) and answers `NotFound` for an unknown user. Without `remove_home` the account is removed but the home directory stays as a salvage option. Before deleting it runs `pkill -KILL -u <name>` (best effort; pkill returns 1 when nothing matched, which is fine) because `userdel` refuses with exit 8 while the user is logged in. `-f` is always passed: it tolerates a missing home dir or mail spool when `-r` is set, and also cleans up half-built accounts left by an earlier failed `useradd -m` (an `/etc/passwd` entry with no `/home/<name>`).
+`remove_home` (default false, the cautious choice; the panel UI confirms before turning it on): pass `-r` to `userdel` so the home directory and mail spool are deleted too. `delete_system_user` refuses `root` and the reserved accounts (those are the OS's responsibility) and answers `NotFound` for an unknown user. Without `force` it is a 409 when nobody could log in over SSH without this account (`ssh::user_removal_lockout_reason`). Without `remove_home` the account is removed but the home directory stays as a salvage option. Before deleting it runs `pkill -KILL -u <name>` (best effort; pkill returns 1 when nothing matched, which is fine) because `userdel` refuses with exit 8 while the user is logged in. `-f` is always passed: it tolerates a missing home dir or mail spool when `-r` is set, and also cleans up half-built accounts left by an earlier failed `useradd -m` (an `/etc/passwd` entry with no `/home/<name>`).

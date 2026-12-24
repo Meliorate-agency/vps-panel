@@ -11,6 +11,17 @@ pub struct Snapshot {
     pub time: String,
     pub paths: Vec<String>,
     pub hostname: String,
+    #[serde(skip)]
+    pub incomplete: bool,
+}
+
+const INCOMPLETE_TAG: &str = "vps-panel-no-database-dump";
+
+fn has_incomplete_tag(snapshot: &serde_json::Value) -> bool {
+    snapshot
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(INCOMPLETE_TAG)))
 }
 
 #[derive(Deserialize)]
@@ -138,6 +149,7 @@ pub async fn list(State(state): State<AppState>) -> AgentResult<Json<Vec<Snapsho
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default(),
             hostname: s.get("hostname").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            incomplete: has_incomplete_tag(&s),
         });
     }
     Ok(Json(snapshots))
@@ -160,7 +172,7 @@ pub async fn run(
             "a server snapshot is being made, pulled or imported; wait for it to finish".into(),
         ));
     }
-    let task = state.tasks.create_alone("backups.run", &["backups.", "snapshots."])?;
+    let task = state.tasks.create_alone("backups.run", &["backups.", "snapshots.", super::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     let cfg = state.config.clone();
     let panel_db = state.panel_db.clone();
@@ -178,18 +190,25 @@ pub async fn run(
         if let Err(e) = dump_mariadb(&task).await {
             problems.push(format!("MariaDB dump failed: {e}"));
         }
-        if let Err(e) = dump_postgres(&task).await {
-            problems.push(format!("PostgreSQL dump failed: {e}"));
+        let mut warnings: Vec<String> = Vec::new();
+        match dump_postgres(&task).await {
+            Ok(None) => {}
+            Ok(Some(warning)) => warnings.push(warning),
+            Err(e) => problems.push(format!("PostgreSQL dump failed: {e}")),
         }
         if let Err(e) = dump_panel_db(&panel_db, &task).await {
             problems.push(format!("panel.db copy failed: {e}"));
         }
-        for p in &problems {
+        for p in problems.iter().chain(&warnings) {
             task.log(p.clone());
         }
         let dumps_ok = problems.is_empty();
+        problems.extend(warnings);
         let paths: Vec<String> = req.paths.clone().unwrap_or_else(default_backup_paths);
         let mut args: Vec<String> = vec!["backup".into(), "--json".into()];
+        if !dumps_ok {
+            args.extend(["--tag".into(), INCOMPLETE_TAG.into()]);
+        }
         for exclude in BACKUP_EXCLUDES {
             args.push(format!("--exclude={exclude}"));
         }
@@ -225,6 +244,11 @@ pub async fn run(
             task.finish(false);
             return;
         };
+        if paths.iter().any(|p| p == DUMP_ROOT) {
+            if let Err(e) = forget_incomplete(&cfg, &task).await {
+                problems.push(format!("older backups without a database dump could not be removed: {e}"));
+            }
+        }
         task.log(format!("restic {}", forget.join(" ")));
         let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let prune_code = exec::run_streaming_envs("restic", forget, env_refs, |line| {
@@ -243,6 +267,29 @@ pub async fn run(
         }
     });
     Ok(Json(TaskAccepted { task_id }))
+}
+
+async fn forget_incomplete(cfg: &crate::config::Config, task: &crate::ipc::tasks::TaskHandle) -> AgentResult<()> {
+    let out = exec::run_envs("restic", ["snapshots", "--json", "--tag", INCOMPLETE_TAG], repo_env_from_cfg(cfg)).await?;
+    let ids = incomplete_ids(&out.stdout);
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let args: Vec<&str> = std::iter::once("forget").chain(ids.iter().map(String::as_str)).collect();
+    exec::run_envs("restic", args, repo_env_from_cfg(cfg)).await?;
+    task.log(format!("removed {} older backup(s) without a complete database dump: this one is complete", ids.len()));
+    Ok(())
+}
+
+fn incomplete_ids(snapshots: &str) -> Vec<String> {
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(snapshots).unwrap_or_default();
+    parsed
+        .iter()
+        .filter(|s| has_incomplete_tag(s))
+        .filter_map(|s| s.get("id").and_then(|v| v.as_str()))
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(String::from)
+        .collect()
 }
 
 const STATUS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
@@ -335,10 +382,34 @@ async fn remove_old_dump(path: &std::path::Path) {
     let _ = tokio::fs::remove_file(path).await;
 }
 
-async fn dump_postgres(task: &crate::ipc::tasks::TaskHandle) -> AgentResult<()> {
+fn postgres_installed(etc: &std::path::Path) -> bool {
+    let folders = |dir: &std::path::Path| {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>()
+    };
+    folders(etc).iter().flat_map(|version| folders(version)).any(|cluster| cluster.join("postgresql.conf").exists())
+}
+
+fn stopped_postgres(last_dump: Option<chrono::DateTime<chrono::Utc>>) -> AgentResult<Option<String>> {
+    let Some(at) = last_dump else {
+        return Err(AgentError::Conflict(
+            "PostgreSQL is installed but not running, and there is no earlier dump of it. Start it, or uninstall it if it is not needed".into(),
+        ));
+    };
+    Ok(Some(format!(
+        "PostgreSQL is installed but not running: this backup holds its dump of {}. Start it, or uninstall it if it is not needed",
+        at.format("%Y-%m-%d %H:%M UTC")
+    )))
+}
+
+async fn dump_postgres(task: &crate::ipc::tasks::TaskHandle) -> AgentResult<Option<String>> {
     if exec::run("systemctl", ["is-active", "--quiet", "postgresql"]).await.is_err() {
-        task.log("PostgreSQL is not running here - skipping its dump");
-        return Ok(());
+        let last = std::path::Path::new(DUMP_ROOT).join("postgres/all-databases.sql");
+        if postgres_installed(std::path::Path::new("/etc/postgresql")) {
+            let at = tokio::fs::metadata(&last).await.ok().and_then(|m| m.modified().ok()).map(Into::into);
+            return stopped_postgres(at);
+        }
+        remove_old_dump(&last).await;
+        return Ok(None);
     }
     let dir = private_dump_dir("postgres").await?;
     let path = dir.join("all-databases.sql");
@@ -355,7 +426,7 @@ async fn dump_postgres(task: &crate::ipc::tasks::TaskHandle) -> AgentResult<()> 
         ],
     )
     .await
-    .map(|_| ())
+    .map(|_| None)
 }
 
 async fn dump_panel_db(
@@ -384,7 +455,7 @@ pub async fn restore(
         ));
     }
     crate::fs_atomic::ensure_dir(std::path::Path::new(RESTORE_ROOT), 0o700).await?;
-    let task = state.tasks.create_alone(&format!("backups.restore:{}", req.snapshot), &["backups.", "snapshots."])?;
+    let task = state.tasks.create_alone(&format!("backups.restore:{}", req.snapshot), &["backups.", "snapshots.", super::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     let cfg = state.config.clone();
     tokio::spawn(async move {
@@ -432,12 +503,15 @@ const AGE_KEY: &str = "backup.age";
 const AGE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 const AGE_CHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-fn newest_backup(snapshots: &[Snapshot]) -> Option<chrono::DateTime<chrono::Utc>> {
-    snapshots
-        .iter()
-        .filter_map(|s| chrono::DateTime::parse_from_rfc3339(&s.time).ok())
-        .map(|t| t.with_timezone(&chrono::Utc))
-        .max()
+fn backed_up_until(snapshots: &[Snapshot]) -> Option<chrono::DateTime<chrono::Utc>> {
+    let taken = |incomplete: bool| {
+        snapshots
+            .iter()
+            .filter(move |s| s.incomplete == incomplete)
+            .filter_map(|s| chrono::DateTime::parse_from_rfc3339(&s.time).ok())
+            .map(|t| t.with_timezone(&chrono::Utc))
+    };
+    taken(false).max().or_else(|| taken(true).min())
 }
 
 fn stale_days(newest: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
@@ -449,7 +523,7 @@ pub async fn age_loop(state: AppState) {
     tokio::time::sleep(AGE_CHECK_FIRST).await;
     loop {
         if let Ok(Json(snapshots)) = list(State(state.clone())).await {
-            report_age(&state.panel_db, newest_backup(&snapshots), chrono::Utc::now());
+            report_age(&state.panel_db, backed_up_until(&snapshots), chrono::Utc::now());
         }
         tokio::time::sleep(AGE_CHECK_EVERY).await;
     }
@@ -519,19 +593,20 @@ async fn dump_mariadb(task: &crate::ipc::tasks::TaskHandle) -> AgentResult<()> {
     let dump_path = dump_dir.join("all-databases.sql");
     remove_old_dump(&dump_path).await;
     task.log(format!("mariadb-dump -> {}", dump_path.display()));
-    exec::run(
-        "mariadb-dump",
-        [
-            "--all-databases",
-            "--single-transaction",
-            "--quick",
-            "--lock-tables=0",
-            "--result-file",
-            dump_path.to_str().unwrap(),
-        ],
-    )
-    .await
-    .map(|_| ())
+    exec::run("mariadb-dump", mariadb_dump_args(dump_path.to_str().unwrap())).await.map(|_| ())
+}
+
+fn mariadb_dump_args(target: &str) -> [&str; 8] {
+    [
+        "--all-databases",
+        "--single-transaction",
+        "--quick",
+        "--lock-tables=0",
+        "--routines",
+        "--events",
+        "--result-file",
+        target,
+    ]
 }
 
 fn repo_env(state: &AppState) -> Vec<(&'static str, String)> {
@@ -555,7 +630,7 @@ fn repo_env_from_cfg(cfg: &crate::config::Config) -> Vec<(&'static str, String)>
 #[cfg(test)]
 mod tests {
     use super::{
-        exec, newest_backup, prune_args, repo_exists, report_age, stale_days, Snapshot,
+        exec, incomplete_ids, mariadb_dump_args, backed_up_until, postgres_installed, prune_args, stopped_postgres, repo_exists, report_age, stale_days, Snapshot,
         adopt_old_dump_root, default_backup_paths_where, ensure_repo_at, repo_is_missing, restored_dump_dirs,
         validate_backup_path, validate_restore, StatusThrottle, BACKUP_EXCLUDES, DKIM_KEYS, DUMP_ROOT,
         OLD_DUMP_ROOT, RESTORE_ROOT, RETENTION, STATUS_EVERY, WEBSITES,
@@ -646,9 +721,9 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_backup_decides_whether_backups_are_old() {
-        let at = |time: &str| Snapshot { id: "a".into(), time: time.into(), paths: vec![], hostname: "h".into() };
-        let newest = newest_backup(&[
+    fn the_backed_up_until_decides_whether_backups_are_old() {
+        let at = |time: &str| Snapshot { id: "a".into(), time: time.into(), paths: vec![], hostname: "h".into(), incomplete: false };
+        let newest = backed_up_until(&[
             at("2026-01-02T03:04:05.123456789+02:00"),
             at("2026-01-05T00:00:00Z"),
             at("not a time"),
@@ -656,9 +731,56 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(newest.to_rfc3339(), "2026-01-05T00:00:00+00:00");
-        assert_eq!(newest_backup(&[]), None);
+        assert_eq!(backed_up_until(&[]), None);
         assert_eq!(stale_days(newest, newest + chrono::Duration::hours(71)), None);
         assert_eq!(stale_days(newest, newest + chrono::Duration::hours(72)), Some(3));
+    }
+
+    #[test]
+    fn a_backup_without_a_database_dump_does_not_count_as_the_newest_owner_2026_12_23() {
+        let at = |time: &str, incomplete| Snapshot {
+            id: "a".into(),
+            time: time.into(),
+            paths: vec![],
+            hostname: "h".into(),
+            incomplete,
+        };
+        let newest = backed_up_until(&[at("2026-01-02T00:00:00Z", false), at("2026-01-09T00:00:00Z", true)]).unwrap();
+        assert_eq!(newest.to_rfc3339(), "2026-01-02T00:00:00+00:00");
+        let only_incomplete = [at("2026-01-09T00:00:00Z", true), at("2026-01-06T00:00:00Z", true)];
+        assert_eq!(backed_up_until(&only_incomplete).unwrap().to_rfc3339(), "2026-01-06T00:00:00+00:00");
+    }
+
+    #[test]
+    fn only_backups_marked_as_having_no_database_dump_are_removed_by_a_complete_one() {
+        let list = r#"[
+            {"id":"aa11","tags":["vps-panel-no-database-dump"]},
+            {"id":"bb22"},
+            {"id":"cc33","tags":["by-hand"]},
+            {"id":"not hex","tags":["vps-panel-no-database-dump"]}
+        ]"#;
+        assert_eq!(incomplete_ids(list), ["aa11"]);
+        assert!(incomplete_ids("not json").is_empty());
+    }
+
+    #[test]
+    fn a_stopped_postgres_keeps_its_last_dump_and_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!postgres_installed(&dir.path().join("none")));
+        std::fs::create_dir_all(dir.path().join("16/main")).unwrap();
+        assert!(!postgres_installed(dir.path()));
+        std::fs::write(dir.path().join("16/main/postgresql.conf"), "").unwrap();
+        assert!(postgres_installed(dir.path()));
+        let at = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z").unwrap().to_utc();
+        assert!(stopped_postgres(Some(at)).unwrap().unwrap().contains("2026-01-02 03:04 UTC"));
+        assert!(stopped_postgres(None).is_err());
+    }
+
+    #[test]
+    fn events_and_routines_are_part_of_the_database_dump() {
+        let args = mariadb_dump_args("/x/all-databases.sql");
+        assert!(args.contains(&"--events") && args.contains(&"--routines"));
+        assert_eq!(args[args.len() - 2..], ["--result-file", "/x/all-databases.sql"]);
     }
 
     #[test]

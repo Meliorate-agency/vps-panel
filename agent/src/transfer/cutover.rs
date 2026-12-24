@@ -50,10 +50,20 @@ pub fn message_key(name: &str) -> &str {
 }
 
 fn walk(root: &Path, dir: &Path, since: i64, out: &mut Vec<(PathBuf, u64)>) -> std::io::Result<()> {
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
-        let m = e.metadata()?;
+    let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name() == "cur");
+    for e in entries {
         let p = e.path();
+        let m = match e.metadata() {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if p.strip_prefix(root).is_ok_and(sync_file_wanted) {
+                    out.push((p, 0));
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         if m.is_dir() {
             if p.file_name().is_some_and(|n| n == "tmp") {
                 continue;
@@ -98,7 +108,7 @@ pub async fn mailsync_export(State(state): State<AppState>, Json(req): Json<Mail
         return Err(AgentError::Conflict("this sync was packed already".into()));
     }
     crate::snapshot::export::ensure_private_dir(Path::new(OUT_DIR)).await?;
-    let task = state.tasks.create_alone(&format!("transfers.mailsync:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
+    let task = state.tasks.create_alone(&format!("transfers.mailsync:{}", req.id), &["backups.", "snapshots.", "transfers.", crate::handlers::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -115,6 +125,39 @@ pub async fn mailsync_export(State(state): State<AppState>, Json(req): Json<Mail
         }
     });
     Ok(Json(TaskAccepted { task_id }))
+}
+
+fn copy_message(root: &Path, file: &Path, to: &Path) -> std::io::Result<Option<String>> {
+    let mut from = file.to_path_buf();
+    for _ in 0..5 {
+        let rel = from.strip_prefix(root).unwrap_or(&from).to_path_buf();
+        let dst = to.join(&rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::copy(&from, &dst) {
+            Ok(_) => return Ok(Some(rel.to_string_lossy().into_owned())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(std::io::Error::other(format!("{} could not be read: {e}", from.display()))),
+        }
+        match renamed_message(file) {
+            Some(p) => from = p,
+            None => return Ok(None),
+        }
+    }
+    Err(std::io::Error::other(format!("{} keeps being renamed while it is copied", file.display())))
+}
+
+fn renamed_message(file: &Path) -> Option<PathBuf> {
+    let name = file.file_name()?.to_string_lossy().into_owned();
+    let folder = file.parent()?.parent()?;
+    ["cur", "new"].iter().find_map(|sub| {
+        std::fs::read_dir(folder.join(sub))
+            .ok()?
+            .flatten()
+            .find(|e| message_key(&e.file_name().to_string_lossy()) == message_key(&name))
+            .map(|e| e.path())
+    })
 }
 
 async fn run_mailsync_export(state: &AppState, req: &MailSyncExport, staging: &Path, task: &crate::ipc::tasks::TaskHandle) -> AgentResult<()> {
@@ -145,19 +188,21 @@ async fn run_mailsync_export(state: &AppState, req: &MailSyncExport, staging: &P
         .await
         .map_err(|e| AgentError::Other(anyhow::anyhow!("walk: {e}")))??;
         let mut bytes = 0;
+        let mut copied = BTreeSet::new();
+        let mut gone = 0;
         for (p, len) in &files {
-            let rel = p.strip_prefix(&root).unwrap_or(p);
-            let dst = staging.join(d).join(rel);
-            if let Some(parent) = dst.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            if tokio::fs::copy(p, &dst).await.is_err() {
+            let Some(rel) = copy_message(&root, p, &staging.join(d))? else {
+                gone += 1;
+                continue;
+            };
+            if !copied.insert(rel.clone()) {
                 continue;
             }
             bytes += len;
-            staged.push(Staged { archive_path: format!("{SYNC_PREFIX}/{d}/{}", rel.to_string_lossy()), path: dst });
+            staged.push(Staged { path: staging.join(d).join(&rel), archive_path: format!("{SYNC_PREFIX}/{d}/{rel}") });
         }
-        task.log(format!("{d}: {} file(s), {} changed since the transfer", files.len(), crate::snapshot::export::human(bytes)));
+        let gone = if gone > 0 { format!(", {gone} deleted while copying") } else { String::new() };
+        task.log(format!("{d}: {} file(s), {} changed since the transfer{gone}", copied.len(), crate::snapshot::export::human(bytes)));
         m.total_bytes += bytes;
         m.mail.push(MailItem { name: d.clone(), bytes, ..Default::default() });
     }
@@ -216,7 +261,7 @@ pub async fn mailsync_import(State(state): State<AppState>, Json(req): Json<Mail
         }
     }
     super::source::refuse_overlap(&state)?;
-    let task = state.tasks.create_alone(&format!("transfers.mailsync-import:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
+    let task = state.tasks.create_alone(&format!("transfers.mailsync-import:{}", req.id), &["backups.", "snapshots.", "transfers.", crate::handlers::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -367,7 +412,7 @@ pub async fn remove(State(state): State<AppState>, Json(m): Json<Manifest>) -> A
     if state.tasks.live_task_id(server_reset::TASK_KIND).is_some() || state.tasks.any_live_with_prefix("transfers.") {
         return Err(AgentError::Conflict("a reset or another transfer step is running; wait for it to finish".into()));
     }
-    let task = state.tasks.create_alone(&format!("transfers.remove:{}", m.id), &["transfers."])?;
+    let task = state.tasks.create_alone(&format!("transfers.remove:{}", m.id), &["transfers.", server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -599,6 +644,29 @@ mod tests {
         assert!(!sync_file_wanted(Path::new("info/tmp/123")));
         assert!(!sync_file_wanted(Path::new("info/cur/../../etc/passwd")));
         assert!(!sync_file_wanted(Path::new("/etc/cur/x")));
+    }
+
+    #[test]
+    fn a_message_read_while_it_is_copied_is_still_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("example.com");
+        for d in ["ana/new", "ana/cur"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("ana/new/1.M1.host"), "one").unwrap();
+        std::fs::write(root.join("ana/new/2.M2.host"), "two").unwrap();
+        std::fs::write(root.join("ana/new/3.M3.host"), "three").unwrap();
+        let mut files = Vec::new();
+        walk(&root, &root, 1, &mut files).unwrap();
+        assert_eq!(files.len(), 3);
+        std::fs::rename(root.join("ana/new/1.M1.host"), root.join("ana/cur/1.M1.host:2,S")).unwrap();
+        std::fs::remove_file(root.join("ana/new/2.M2.host")).unwrap();
+        let to = tmp.path().join("out");
+        let copy = |name: &str| copy_message(&root, &root.join(name), &to).unwrap();
+        assert_eq!(copy("ana/new/1.M1.host").as_deref(), Some("ana/cur/1.M1.host:2,S"));
+        assert_eq!(copy("ana/new/2.M2.host"), None);
+        assert_eq!(copy("ana/new/3.M3.host").as_deref(), Some("ana/new/3.M3.host"));
+        assert_eq!(std::fs::read_to_string(to.join("ana/cur/1.M1.host:2,S")).unwrap(), "one");
     }
 
     #[test]

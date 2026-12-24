@@ -46,12 +46,18 @@ export default function ReconcileButton({
 }
 
 function ReconcileSummary({ data }: { data: ReconcileZoneResp }) {
+  const removed = data.removed ?? [];
   return (
     <div className={styles.notice} style={{ marginTop: 8 }}>
       <div>
         <strong>+{data.added.length}</strong> added,{" "}
         <strong>{data.updated.length}</strong> updated,{" "}
         <strong>{data.unchanged.length}</strong> unchanged
+        {removed.length > 0 && (
+          <>
+            , <strong>{removed.length}</strong> removed
+          </>
+        )}
         {data.non_standard_extras.length > 0 && (
           <>
             , <strong>{data.non_standard_extras.length}</strong> non-standard
@@ -61,6 +67,7 @@ function ReconcileSummary({ data }: { data: ReconcileZoneResp }) {
         .
       </div>
       {data.added.length > 0 && <ChangeList label="Added" items={data.added} />}
+      {removed.length > 0 && <ChangeList label="Removed" items={removed} />}
       {data.updated.length > 0 && (
         <ChangeList label="Updated" items={data.updated} />
       )}

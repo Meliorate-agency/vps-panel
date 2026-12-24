@@ -1,6 +1,7 @@
 import { agent } from "@/lib/agent";
 import { getSession, requireSession } from "@/lib/auth";
 import Table from "@/components/Table/Table";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import styles from "@/components/page.module.css";
 import {
@@ -35,8 +36,8 @@ export default async function UsersPage() {
     getSession(),
   ]);
   const currentUserId = session?.userId ?? -1;
-  const humanLinuxUsers = linuxUsers.filter((u) => u.is_human);
-  const serviceLinuxUsers = linuxUsers.filter((u) => !u.is_human);
+  const humanLinuxUsers = (linuxUsers ?? []).filter((u) => u.is_human);
+  const serviceLinuxUsers = (linuxUsers ?? []).filter((u) => !u.is_human);
 
   return (
     <div>
@@ -147,75 +148,79 @@ export default async function UsersPage() {
             <AddSystemUserForm action={createSystemUserAction} />
           </FormDialogButton>
         </div>
-        <Table
-          columns={[
-            { key: "name", label: "Username" },
-            { key: "uid", label: "UID", width: "70px" },
-            { key: "home", label: "Home" },
-            { key: "shell", label: "Shell", width: "120px" },
-            { key: "sudo", label: "sudo", width: "70px" },
-            { key: "actions", label: "", width: "220px" },
-          ]}
-          rowKey={(_r, i) => humanLinuxUsers[i].name}
-          rows={humanLinuxUsers.map((u) => {
-            const isRoot = u.name === "root";
-            return {
-              name: (
-                <span>
-                  <strong>{u.name}</strong>
-                  {isRoot && (
-                    <span className={styles.muted} style={{ marginLeft: 6 }}>
-                      (system root)
-                    </span>
-                  )}
-                </span>
-              ),
-              uid: <span className={styles.muted}>{u.uid}</span>,
-              home: <span className={styles.code}>{u.home}</span>,
-              shell: <span className={styles.code}>{u.shell || "—"}</span>,
-              sudo: u.sudo ? (
-                <StatusBadge text="yes" tone="ok" />
-              ) : (
-                <StatusBadge text="no" tone="muted" />
-              ),
-              actions: isRoot ? (
-                <FormDialogButton
-                  label="Reset password"
-                  title="Set the root password"
-                  className={styles.btnGhost}
-                  buttonStyle={{ fontSize: 12, padding: "4px 10px" }}
-                >
-                  <p className={styles.muted} style={{ marginBottom: 12 }}>
-                    Resets the OS-level <span className={styles.code}>root</span>{" "}
-                    password (<span className={styles.code}>/etc/shadow</span>). Useful
-                    when the password for the Hetzner / OVH web console is lost: that
-                    console authenticates against{" "}
-                    <span className={styles.code}>/etc/shadow</span> through PAM and
-                    accepts the new value.
-                  </p>
-                  <SshAvailabilityNotice config={sshConfig} />
-                  <RootPasswordForm action={setRootPasswordAction} />
-                </FormDialogButton>
-              ) : u.reserved ? (
-                <span
-                  className={styles.muted}
-                  title="Reserved system account: the panel does not reset or delete it"
-                  style={{ fontSize: 12 }}
-                >
-                  reserved
-                </span>
-              ) : (
-                <SystemUserActions
-                  name={u.name}
-                  home={u.home}
-                  resetAction={setSystemUserPasswordAction.bind(null, u.name)}
-                  deleteAction={deleteSystemUserAction.bind(null, u.name)}
-                />
-              ),
-            };
-          })}
-          empty="No Linux user accounts beyond root yet."
-        />
+        {linuxUsers ? (
+          <Table
+            columns={[
+              { key: "name", label: "Username" },
+              { key: "uid", label: "UID", width: "70px" },
+              { key: "home", label: "Home" },
+              { key: "shell", label: "Shell", width: "120px" },
+              { key: "sudo", label: "sudo", width: "70px" },
+              { key: "actions", label: "", width: "220px" },
+            ]}
+            rowKey={(_r, i) => humanLinuxUsers[i].name}
+            rows={humanLinuxUsers.map((u) => {
+              const isRoot = u.name === "root";
+              return {
+                name: (
+                  <span>
+                    <strong>{u.name}</strong>
+                    {isRoot && (
+                      <span className={styles.muted} style={{ marginLeft: 6 }}>
+                        (system root)
+                      </span>
+                    )}
+                  </span>
+                ),
+                uid: <span className={styles.muted}>{u.uid}</span>,
+                home: <span className={styles.code}>{u.home}</span>,
+                shell: <span className={styles.code}>{u.shell || "-"}</span>,
+                sudo: u.sudo ? (
+                  <StatusBadge text="yes" tone="ok" />
+                ) : (
+                  <StatusBadge text="no" tone="muted" />
+                ),
+                actions: isRoot ? (
+                  <FormDialogButton
+                    label="Reset password"
+                    title="Set the root password"
+                    className={styles.btnGhost}
+                    buttonStyle={{ fontSize: 12, padding: "4px 10px" }}
+                  >
+                    <p className={styles.muted} style={{ marginBottom: 12 }}>
+                      Resets the OS-level <span className={styles.code}>root</span>{" "}
+                      password (<span className={styles.code}>/etc/shadow</span>). Useful
+                      when the password for the Hetzner / OVH web console is lost: that
+                      console authenticates against{" "}
+                      <span className={styles.code}>/etc/shadow</span> through PAM and
+                      accepts the new value.
+                    </p>
+                    <SshAvailabilityNotice config={sshConfig} />
+                    <RootPasswordForm action={setRootPasswordAction} />
+                  </FormDialogButton>
+                ) : u.reserved ? (
+                  <span
+                    className={styles.muted}
+                    title="Reserved system account: the panel does not reset or delete it"
+                    style={{ fontSize: 12 }}
+                  >
+                    reserved
+                  </span>
+                ) : (
+                  <SystemUserActions
+                    name={u.name}
+                    home={u.home}
+                    resetAction={setSystemUserPasswordAction.bind(null, u.name)}
+                    deleteAction={deleteSystemUserAction.bind(null, u.name)}
+                  />
+                ),
+              };
+            })}
+            empty="No Linux user accounts beyond root yet."
+          />
+        ) : (
+          <ReadFailed what="The Linux users" />
+        )}
 
         {serviceLinuxUsers.length > 0 && (
           <details style={{ marginTop: 16 }}>
@@ -237,9 +242,9 @@ export default async function UsersPage() {
                   name: <strong>{u.name}</strong>,
                   uid: <span className={styles.muted}>{u.uid}</span>,
                   home: <span className={styles.code}>{u.home}</span>,
-                  shell: <span className={styles.code}>{u.shell || "—"}</span>,
+                  shell: <span className={styles.code}>{u.shell || "-"}</span>,
                 }))}
-                empty="—"
+                empty="-"
               />
             </div>
           </details>

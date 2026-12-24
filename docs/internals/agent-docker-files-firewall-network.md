@@ -170,12 +170,15 @@ Starts the app on `source_ref` (a registry image, or the app's `:build`). Order:
 
 1. `require_port`; refuse (409) when the slot port is held by something other than this unit (`apps::port_held_by_other`).
 2. A registry image not on the server yet is pulled. A Git-built app with no `:build` image yet fails with "there is no build of this app yet: Build first".
-3. Write the settings file, then the env file (`apps::write_deploy_env`). The settings file is what makes this a Docker app, and with it what says the env file is in docker's form. Before the first deploy there is none: an env file already there was written for systemd (by `patch_env`, or by a Node deploy of the same name that never got its unit) and is rewritten (`first_deploy` flag). If writing the env fails on a first deploy, the settings file is removed again, so it is not left behind over an env file that is still systemd's.
-4. Volumes: one per folder. A missing volume is created with label `vps-panel.app=<name>`. An existing one with this app's label, or with no label (made before volumes were labelled), is reused. One labelled for another app is a 409: the two names run together, so keep that folder under another path or give this app another name.
-5. The image the app ran until now is kept as `:previous` (only when it differs from the new one), so a redeploy onto another image can still be rolled back by hand; then the new image is tagged `:current`.
-6. Write the unit, `daemon-reload`, `enable`, restart. If the restart fails, a `docker run` failing in `ExecStartPre` (a port already taken, a bad flag) only shows in the journal, so the last 40 journal lines are logged; the unit is disabled and stopped, and a unit that did not exist before is rolled back (`apps::rollback_unit`).
-7. Wait up to `START_WAIT_SECS` for the app to answer on `127.0.0.1:<port>`, then 10 s to confirm it stays up. On failure: log the reason and the last 80 journal lines, disable and stop the unit, and return 409 saying the unit is left installed (stopped and disabled) so the operator can fix the settings and Deploy again.
-8. Publish the vhost (`apps::publish_vhost`) and drop stale vhosts of the app (`apps::drop_stale_app_vhosts`).
+3. `apps::PreviousVersion` keeps the unit, env file and settings file, and the ids of `:current` and `:previous`.
+4. `prepare_folders_and_env`: the settings file, then the env file (`apps::write_deploy_env`). The settings file is what makes this a Docker app, and with it what says the env file is in docker's form. Before the first deploy there is none: an env file already there was written for systemd (by `patch_env`, or by a Node deploy of the same name that never got its unit) and is rewritten (`first_deploy` flag). If writing the env fails on a first deploy, the settings file is removed again, so it is not left behind over an env file that is still systemd's.
+5. Volumes: one per folder. A missing volume is created with label `vps-panel.app=<name>`. An existing one with this app's label, or with no label (made before volumes were labelled), is reused. One labelled for another app is a 409: the two names run together, so keep that folder under another path or give this app another name.
+6. The image the app ran until now is kept as `:previous` (only when it differs from the new one); then the new image is tagged `:current`.
+7. Write the unit, `daemon-reload`, `enable`, restart. If the restart fails, a `docker run` failing in `ExecStartPre` (a port already taken, a bad flag) only shows in the journal, so the last 40 journal lines are logged.
+8. Wait up to `START_WAIT_SECS` for the app to answer on `127.0.0.1:<port>`, then 10 s to confirm it stays up. On failure: log the reason and the last 80 journal lines.
+9. Publish the vhost (`apps::publish_vhost`) and, after that, drop stale vhosts of the app (`apps::drop_stale_app_vhosts`).
+
+When step 4 to 9 fails, an app that ran before goes back to its image tags, settings, env file and unit and is started again; a first deploy is stopped and disabled, with its unit left installed for a fixed re-run. A Git-built app's checkout goes back too, when `:current` is still the old build.
 
 ### `resolve_build_paths`
 
@@ -197,14 +200,14 @@ Uses BuildKit (`docker buildx`) when it is there or can be installed (`apt-get i
 
 `POST /apps/:name/update` for a Docker app.
 
-- From a registry: an image pinned to a digest (`@`) has nothing newer to pull and returns Ok. Otherwise pull again; a failed pull says "The app keeps running the current image." Then `swap_in`.
-- Built from Git: pull the checkout (`apps::pull_checkout`); when HEAD equals the commit label of `:current`, log "already running commit" and stop. Otherwise build; a failed build says "The app keeps running the current build." Then `swap_in` from `:build`. When the build or `swap_in` fails, the checkout goes back to the commit it was on before the pull (`app_git::roll_back`), so the update stays offered.
+- From a registry: an image pinned to a digest (`@`) has nothing newer to pull and returns Ok. Otherwise pull again; a failed pull says "The app keeps running the current image." Then `swap_in`. With nothing newer, `start_if_down` still starts an app that is down when `AfterUpdate` says so, and reports when it does not start.
+- Built from Git: pull the checkout (`apps::pull_checkout`); when HEAD equals the commit label of `:current`, log "already running commit" and only start the app if it is down (`start_if_down`). Otherwise build; a failed build says "The app keeps running the current build." Then `swap_in` from `:build`. When the build or `swap_in` fails, the checkout goes back to the commit it was on before the pull (`app_git::roll_back`), so the update stays offered.
 
 Either way the app moves onto the new image only if it changed, and back to the previous one if it does not come up.
 
 ### `swap_in`
 
-Moves the app onto `source_ref`'s image: `:current` becomes `:previous`, the new image becomes `:current`, restart and verify. Nothing happens when it is the image already running. With no slot port (no domain assigned) the tags move but nothing restarts: the new image starts once it has one. On success the image that was `:previous` before (two updates back) is no longer a rollback target and is removed with `docker rmi`, unless it is the old current or the new image. On failure: log the reason and 60 journal lines; with no previous image there is nothing to roll back to; otherwise `:previous` is tagged back as `:current`, restarted and verified, and the error reports whether the previous image came back up.
+Moves the app onto `source_ref`'s image: `:current` becomes `:previous`, the new image becomes `:current`, restart and verify. When it is the image already running, only `start_if_down` runs. `AfterUpdate::port_to_start` decides about the restart: with no slot port, or for a stopped app in Update all, the tags move but nothing starts. On success the image that was `:previous` before (two updates back) is no longer a rollback target and is removed with `docker rmi`, unless it is the old current or the new image. On failure: log the reason and 60 journal lines; with no previous image there is nothing to roll back to; otherwise `:previous` is tagged back as `:current`, restarted and verified, and the error reports whether the previous image came back up. An app that was stopped before the update, or was stopped meanwhile, is not started.
 
 ### `remove_app`
 
@@ -318,9 +321,11 @@ Directories the server's data and the panel itself live in. Unlike `PROTECTED`, 
 
 ### Moving and the trash disk
 
-- `move_path`: `rename(2)`, falling back to `mv -T` (`move_across`) when source and destination sit on different mounts. `/home` and `/var` are separate filesystems on plenty of VPS images, and trashing (and restore) must work across that boundary.
+- `Item`: a file or folder a handler works on: its opened parent folder (`fs_atomic::Dir`), its name, and the path to show. The guards check the path; everything after that goes through the opened folder, so a path that changes meanwhile is not followed.
+- `move_item`: `rename` between two opened folders, falling back to `move_across` when they sit on different mounts. `/home` and `/var` are separate filesystems on plenty of VPS images, and trashing (and restore) must work across that boundary.
+- `move_across`: copies to a hidden name in the target folder (`.vps-panel-move.<run>.<uuid>.tmp`), renames it to the real name, then removes the original. So the target is whole or not there. It runs in its own task and goes on when the request ends. An original that cannot be removed completely is a 409 saying the copy is there. `is_abandoned_move`: such a hidden copy made by an earlier run of the agent, removed by the next move or upload into the folder.
 - `EXDEV` = 18: what `rename(2)` fails with between two filesystems.
-- `move_to_trash`: `move_path` into the trash. From another filesystem (`/home` or `/srv/drive` on its own volume) the move is a copy onto the filesystem the trash is on, which is the system disk; trashing a large folder used to fill it. Such a move is refused when it does not fit (`check_fits_in_trash`); a move within one filesystem is a rename and is not looked at.
+- A move to another filesystem is refused when it does not fit there with `MIN_FREE_BYTES` to spare: `check_fits` for a normal move, `check_fits_in_trash` for the trash. A move within one filesystem is a rename and is not looked at.
 - `check_fits_in_trash`: refuses (409) to copy `src` into the trash when that would leave its filesystem, which has `free` bytes left, with less than `MIN_FREE_BYTES`. The message names the free MB and the reserve, and says to empty the trash, free space on the system disk, or delete it from the terminal. The tree is measured on a blocking thread.
 - `tree_bytes`: disk space a path and everything in it takes (allocated blocks x 512), symlinks not followed (`symlink_metadata`, and `DirEntry::metadata` does not follow a symlink either). Stops once the total is over `stop_above`: the caller only has to know that it is too much, and the tree can hold millions of files. Unreadable paths count 0. Non-unix stub returns 0.
 
@@ -329,10 +334,10 @@ Directories the server's data and the panel itself live in. Unlike `PROTECTED`, 
 - `RootRow.exists`: false when the directory does not exist on this box (e.g. no `/var/backups` yet); the UI greys the card out. `roots` checks each root's path.
 - `Entry` fields: `kind` is `"dir" | "file" | "symlink" | "other"`; `modified` is RFC3339 UTC (seconds); `mode` is the permission bits as four octal digits, e.g. `"0755"`; `link_target` is where a symlink points, verbatim (not resolved); `link_is_dir` is true when a symlink resolves to a directory (the UI still lets you open it, and `resolve_dir` re-checks the jail on the way in); `locked` is true when the entry cannot be renamed, moved or deleted (`entry_locked`).
 - `ListResponse`: `path` is relative to the root, forward-slashed, `""` at the root itself; `writable` is true when new items may be created in THIS directory (`guard_write_into` passes); `truncated` is true when the directory holds more than `MAX_ENTRIES` items.
-- `list`: uses `symlink_metadata`, not `metadata`, so a broken or hostile symlink still renders as a symlink rather than erroring the whole listing; entries whose metadata cannot be read are skipped. Owner and group names are looked up once per id (cache). Sorted directories first (including symlinks to directories), then case-insensitive by name: the ordering every file manager uses, done server-side so the client stays dumb.
+- `list`: uses `symlink_metadata`, not `metadata`, so a broken or hostile symlink still renders as a symlink rather than erroring the whole listing; entries whose metadata cannot be read are skipped. A name that is not valid text is shown with replacement characters and `locked`. Owner and group names are looked up once per id (cache). Sorted directories first (including symlinks to directories), then case-insensitive by name: the ordering every file manager uses, done server-side so the client stays dumb.
 - `perm_bits`: rwx bits only (`& 0o777`), so a replaced file does not hand setuid on to new content.
-- `inherit_owner`: new files and folders inherit their parent's owner, so an app's tree stays readable by the `apps` user instead of turning into root-owned islands the service cannot read. Best-effort: a failure is not worth failing the whole create over.
-- Non-unix stubs (`mode_string` "0000", `perm_bits` 0o644, uid/gid 0, names as numbers, no-op `inherit_owner`): the agent only ever runs on Linux (`main.rs` bails on other targets), but keeping the crate type-checkable on a Windows dev box is worth these trivial fallbacks ("six" in the original comment; seven stubs follow it, `owner_uid`, `owner_gid`, `uid_name` and `gid_name` among them), the same trade `fs_atomic.rs` already makes.
+- `give_to_folder_owner`: new files and folders get their parent's owner, so an app's tree stays readable by the `apps` user instead of turning into root-owned islands the service cannot read. Directly in `/srv/apps`, which is root's, a new entry goes to `apps` (`apps::owner_of_new_app_folder`). Best-effort: a failure is not worth failing the whole create over.
+- Non-unix stubs (`mode_string` "0000", `perm_bits` 0o644, uid/gid 0, names as numbers, no-op `Dir` calls): the agent only ever runs on Linux (`main.rs` bails on other targets), but keeping the crate type-checkable on a Windows dev box is worth these trivial fallbacks ("six" in the original comment; seven stubs follow it, `owner_uid`, `owner_gid`, `uid_name` and `gid_name` among them), the same trade `fs_atomic.rs` already makes.
 
 ### Create / rename / move
 
@@ -340,7 +345,7 @@ Directories the server's data and the panel itself live in. Unlike `PROTECTED`, 
 - `create_entry` (`mkdir`, `new_file`): `guard_new_entry`, 409 if the name exists; folders are created 0755, files empty with 0644; owner inherited from the parent.
 - `RenameReq.path`: the existing item, relative to the root. `rename`: resolves the leaf, `guard_write` on the source; renaming to the same name is a no-op success; 409 if the destination exists. The destination is guarded too: it inherits the source's guard, so renaming cannot be used to walk something INTO a protected location.
 - `MoveReq.paths`: items to move, each relative to the root; `MoveReq.dest`: destination directory relative to the root, `""` is the root itself. `MoveResponse.errors`: per-item failures, so a partially-successful drop still reports what landed and what did not instead of failing the whole batch; `ok` is true only with no errors.
-- `move_one`: `guard_write` on the source, `guard_new_entry` for the destination name; moving onto itself is a no-op; dropping a folder onto itself or onto one of its own descendants is refused ("cannot move a folder into itself"), since it would otherwise produce an unreachable subtree; 409 if the target exists. Uses `move_path` (cross-device safe).
+- `move_one`: `guard_write` on the source, `guard_new_entry` for the destination name; moving onto itself is a no-op; dropping a folder onto itself or onto one of its own descendants is refused ("cannot move a folder into itself"), since it would otherwise produce an unreachable subtree; 409 if the target exists. Uses `move_item` (cross-device safe).
 - `join_rel`: joins a root-relative dir and a name with `/`, trimming slashes.
 
 ### Upload / download
@@ -348,7 +353,7 @@ Directories the server's data and the panel itself live in. Unlike `PROTECTED`, 
 - `UploadQuery.path`: the directory to upload into, relative to the root; `overwrite`: replace an existing file of the same name instead of 409ing.
 - `available_bytes` (`pub(crate)`): free bytes (statvfs available blocks x fragment size) on the filesystem holding a path. Shared with the SQL-dump importer in `databases.rs`, which refuses an import that could fill the partition (everything on this box shares one). Non-unix: `None`.
 - `upload`: streamed upload. The body is the file's raw bytes, no multipart, so the bytes flow browser -> panel -> agent -> disk without any hop buffering the whole file in memory. It writes to a dotfile temp (part file) in the destination directory and renames on completion, so a half-finished 2 GB upload never appears in the listing as a real file, and an aborted one leaves nothing behind (the temp is removed on any error). Refused up front when the filesystem has less than `MIN_FREE_BYTES` free. During the stream, more than `MAX_UPLOAD_BYTES` aborts; free space is re-checked every 8 MiB written rather than per chunk (statvfs on every 8 KB chunk of a multi-GB upload would cost more than the write) and dropping under `MIN_FREE_BYTES` aborts with 409 "ran out of disk space partway through". The file is flushed and fsynced before the rename. A file that is replaced keeps its mode (rwx bits, `perm_bits`) and owner; a new file gets 0644 and the parent's owner. History: every upload used to end up 0644 and owned like the folder, so replacing a 0600 `.env` made it readable by every user on the server.
-- `remove_stale_upload_parts`: a part file is the upload's own temporary file, renamed or removed when the upload ends. One whose agent was killed mid-upload (an update, a reboot) used to stay in the folder for good. Part files older than a day (24 h by mtime, regular files only) are removed when the next upload into the same folder starts.
+- `remove_stale_parts`: a part file is the upload's own temporary file, renamed or removed when the upload ends. One whose agent was killed mid-upload (an update, a reboot) used to stay in the folder for good. Part files older than a day (24 h by mtime, regular files only) are removed when the next upload into the same folder starts.
 - `is_upload_part`: exactly `.vps-panel-upload.<uuid>.tmp`, the name `upload` gives its part file (test `only_the_uploads_own_part_files_are_recognised`: `.vps-panel-upload.tmp`, `.vps-panel-upload.notes.tmp`, `upload.tmp`, `.env` are not).
 - `DownloadQuery.inline`: render in the browser instead of prompting a save, where the type is safe to inline; ignored for everything else.
 - `inline_safe`: content types that may be rendered in the panel's own origin: png, jpeg, gif, webp, avif, bmp, x-icon, pdf, text/plain. SVG and HTML are deliberately absent: both can carry script, and serving operator-uploaded script inline from the panel origin is stored XSS against the panel session. They download instead.
@@ -363,15 +368,15 @@ Directories the server's data and the panel itself live in. Unlike `PROTECTED`, 
 - `TrashRow.days_left`: whole days until the purge loop collects the item; never negative.
 - `trash_items` / `trash_one`: ensure `TRASH_DIR` (mode 0700), resolve the leaf, `guard_write`, `trash_path`; per-item errors like `move_items`.
 - `trash_system_path` (`pub(crate)`): trashes an absolute path for another feature (e.g. a deleted mailbox's maildir) under the whole-filesystem root (`fs`), with the file browser's own protected-path guard (`guard_write`). It shows up in Files > Trash and can be restored until the purge loop collects it after `TRASH_RETENTION_DAYS`. Returns the trash entry id.
-- `trash_path`: moves an already resolved and guarded path into a new trash entry `<TRASH_DIR>/<YYYYmmddHHMMSS>-<8 hex of a uuid>/payload/<name>` (payload dir 0700). The manifest goes in before the item. Written after it, a failed write (a full disk, which is when people delete things) left the item gone from its folder and in no list: an entry without a manifest is never shown, restored or purged. If the move fails, nothing arrived and the entry is dropped; but `remove_dir` only takes an empty payload folder, so whatever a cross-device `mv` copied before it stopped stays in the trash.
+- `trash_path`: moves an already resolved and guarded path into a new trash entry `<TRASH_DIR>/<YYYYmmddHHMMSS>-<8 hex of a uuid>/payload/<name>` (payload dir 0700). The manifest goes in before the item. Written after it, a failed write (a full disk, which is when people delete things) left the item gone from its folder and in no list: an entry without a manifest is never shown, restored or purged. If the move fails, nothing arrived and the entry is dropped; but `remove_dir` only takes an empty payload folder, so nothing that did arrive is lost.
 - `trash_list`: collects expired entries on read too (`purge_expired`), so the list is honest even if the agent restarted between purge ticks. No trash directory yet means empty trash, not an error. Entries without a readable manifest are skipped. Sorted newest first.
 - `days_left`: rounds UP to whole days. Truncating would show "29 days" the instant something is deleted under a 30-day policy, and "0 days" for anything with hours left; both read as the item expiring sooner than it does. An unparseable timestamp gives 0.
 - `is_expired`: older than `TRASH_RETENTION_DAYS`. An unparseable timestamp means a hand-edited or corrupt manifest; it is left alone rather than deleted on a guess.
 - `is_safe_trash_id`: 1-64 characters of ASCII alphanumerics and `-`, constrained to what `trash_path` generates (so `../../etc` or `has/slash` are refused).
-- `trash_restore`: re-runs the guard on restore (`guard_restore`), because the protected list may have grown, or the original location may now sit inside one. 409 when something already exists at the original path ("rename or move it first"). Moves the payload back with `move_path` and removes the entry.
+- `trash_restore`: re-runs the guard on restore (`guard_restore`), because the protected list may have grown, or the original location may now sit inside one. 409 when something already exists at the original path ("rename or move it first"). Moves the payload back with `move_item` and removes the entry.
 - `restore_target`: where a trashed item goes back to: its original folder as it resolves NOW (canonicalised), which must still be inside the root, plus its name, which must still pass `guard_restore` there. A missing folder or root is a 409 "no longer exists". History: only the stored path used to be checked, so when a folder on the way had been swapped for a symlink (an app can do that in its own tree), root moved the item to wherever the link pointed. Test `restore_follows_the_folder_as_it_resolves_now`: a folder swapped for a link to `/usr` is refused, as is a folder that is gone.
-- `trash_purge_one`: delete one entry by id (404 if missing). `trash_empty`: delete every entry, best-effort.
-- `purge_expired`: deletes every trash entry older than `TRASH_RETENTION_DAYS`, logging each purge or failure.
+- `trash_purge_one`: delete one entry by id (404 if missing). `trash_empty`: delete every entry; what cannot be deleted stays in the trash and is named in the 409. `remove_trash_entry` removes the payload first and the manifest last, so an entry that was only partly deleted is still listed.
+- `purge_expired`: deletes every trash entry older than `TRASH_RETENTION_DAYS`, and folders without a manifest older than a day by their name (`is_leftover_entry`), logging each purge or failure. A manifest that cannot be read is left alone.
 - `ensure_drive_dir`: creates `/srv/drive` (mode 0755) if it is not there yet. Called at agent startup so the Drive root works on boxes installed before it existed, not just fresh ones.
 - `purge_loop`: background purge, spawned from `main`. Runs once at boot then every 6h (six hours): frequent enough that a 30-day retention is accurate to within a quarter of a day, cheap enough to be invisible.
 
@@ -413,7 +418,9 @@ ufw and fail2ban: firewall status, opening and closing ports, fail2ban jails, ba
 
 ### `DATABASE_PORTS`, `public_rule`, `open_databases`
 
-One warning per database port (3306, 5432, 6379, 9200, 11211, 27017) that is allowed from anywhere. `public_rule` reads a `ufw show added` line: single ports, lists, ranges and "every port" rules, with or without a protocol. A rule limited to a source address or to a private interface (`PRIVATE_INTERFACES`: `docker0`, the tailnet and similar) is not public, nor are outgoing and `route` rules. The first rule that covers the port decides, as in ufw, so a deny before an allow means closed. `reachable` is true when something listens on that port on a non-loopback address now.
+One warning per database port (3306, 5432, 6379, 9200, 11211, 27017) that is allowed from anywhere. `public_rule` reads a `ufw show added` line: single ports, lists, ranges and "every port" rules, with or without a protocol. A rule limited to a source address or to a private network card is not public, nor are outgoing and `route` rules. `Cards::read` says which cards are public: one with a public IPv4 or IPv6 address, or the one the default route uses (behind NAT that card has only a private address). Every other card is private, and so are the names in `PRIVATE_INTERFACES` (`docker0`, the tailnet and similar) whatever they carry. `eth+` in a rule means every card that starts so. When no public card can be found, only the names decide. The first rule that covers the port decides, as in ufw, so a deny before an allow means closed. `reachable` is true when something listens on that port on a non-loopback address now.
+
+`Rule::parse` reads one `ufw show added` line for all of this file: action, ports (named app profiles through `APP_PORTS`), protocol, source, interface and comment. Outgoing and `route` rules are not read.
 
 ### `list_listening_ports` / `split_addr_port` / `extract_process_name`
 
@@ -427,13 +434,19 @@ Parses `ss -tulpnHl`: tcp/tcp6 -> `tcp`, udp/udp6 -> `udp`; the local address co
 
 Allows SSH first so enabling ufw can never lock the operator out, on whatever port sshd really listens on (`ssh::effective_ports`; 22 used to be hard-coded here), then `ufw --force enable`.
 
+`ssh_ports_to_open` decides per port. A public rule that lets SSH in is enough. When only a rule for some addresses or one private card does, the query `ssh_from` decides: `ask` (the default) is a 409 that names the rule, `anywhere` adds an open rule, `rules` keeps it as it is. With no rule at all the port is opened. Test: `turning_the_firewall_on_asks_when_a_rule_limits_who_can_use_ssh`.
+
 ### `deny_lockout`
 
 What closing `port` would cut the operator off from: SSH, or the web ports the panel and every site are served on. `ssh_ports` are the ports sshd listens on. Only TCP counts. Messages: SSH port "Denying it locks you out of SSH."; 80 is HTTP, used by the panel, every site and certificate renewal; 443 is HTTPS, used by the panel and every site, "this panel included".
 
 ### `deny`
 
-`ufw deny` replaces an allow rule for the same port, so this is how a port gets closed. History: it went straight through for the SSH port and for 80 / 443; now those need `force`, otherwise 409 with the `deny_lockout` reason.
+`ufw deny` replaces an allow rule for exactly the same port. Another public rule that opens the port as well (an app profile, a range, a port without a protocol) used to stay in front of it, so `plan_deny` adds the deny, allows the rest of that rule again piece by piece with its comment, and removes the rule. A rule that cannot be split safely (every port of one public card, a list on one card, a later deny in between) is left alone, and so are rules for one address or a private card. Afterwards the rules are read again, and a port that is still open is an error that names the rule in the way; the deny and the pieces that could be closed stay closed. History: it went straight through for the SSH port and for 80 / 443; now those need `force`, otherwise 409 with the `deny_lockout` reason.
+
+### `plan_ssh_port`, `SshPortRules`, `rule_for_ssh`
+
+The firewall side of an SSH port change (`ssh.rs`). `open_new` copies every rule about the old port to the new one, limits, addresses and comments included, before sshd moves; with no rule and ufw off it allows the new port, for when ufw is switched on later. A rule it cannot read, a rule ufw does not take, or a rule that blocks the new port refuses the change and takes back what was added. `close_new` undoes it when sshd did not move, `close_old` removes the rules that were only for the old port once it did.
 
 ### `jails`
 
@@ -453,7 +466,7 @@ The jails fail2ban runs, from the `Jail list:` line of `fail2ban-client status`,
 
 ### `unban_all`
 
-Unbans every IP in the given jail in one shot (`fail2ban-client set <jail> unbanip --all`, which clears both the runtime ban list and the persisted database for that jail), then restarts fail2ban so the in-memory state is fresh. The restart guarantees no stale state is left in any other in-memory cache. Restart, not reload, so any in-memory failure counter resets too: reload would clear the bans but keep the per-IP "Found" counters that can re-trigger a ban in seconds; restart wipes the slate. Destructive: the UI confirms before calling. Meant as an "I've fixed the misconfigured client, let everyone retry" panic button after, for example, an iOS mail retry storm bans the operator's home or phone IPs.
+Unbans every address the jail lists (`banned_in`, 100 per `unbanip` call), then restarts fail2ban and reads the list again: an address still on it is an error. Restart, not reload, so the failure counters that can re-trigger a ban in seconds are gone too. The UI confirms before calling. Meant for "I've fixed the misconfigured client, let everyone retry", for example after a mail client's retries banned the operator's home or phone addresses.
 
 ### `failed_by_ip`
 
@@ -468,7 +481,11 @@ Unbans every IP in the given jail in one shot (`fail2ban-client set <jail> unban
 
 ### `Fail2banPolicyReq` / `set_fail2ban_policy`
 
-`bantime`, `findtime`, `maxretry`, `jails`. Writes the operator's fail2ban policy to `POLICY_PATH` (mode 0644) and reloads fail2ban. Idempotent. Sorts after the base file so it wins on conflicts, and preserves the dovecot per-jail safety overrides shipped with the base config. The doc comment put it as "this file does NOT set `[dovecot]`"; precisely, the only key it writes under `[dovecot]` is `enabled` (from `KNOWN_JAILS`), never the dovecot safety overrides. Reload, not restart, so existing bans persist; best-effort: if fail2ban is not running yet (fresh install), the file is on disk for the next start.
+`bantime`, `findtime`, `maxretry`, `jails`. Writes the operator's fail2ban policy to `POLICY_PATH` (mode 0644) and reloads fail2ban. Idempotent. Sorts after the base file so it wins on conflicts, and preserves the dovecot per-jail safety overrides shipped with the base config. The doc comment put it as "this file does NOT set `[dovecot]`"; precisely, the only key it writes under `[dovecot]` is `enabled` (from `KNOWN_JAILS`), never the dovecot safety overrides. Goes through `apply_fail2ban_file`.
+
+### `apply_fail2ban_file`
+
+Writes one of the two files above, checks the configuration (`fail2ban-client -t`) and reloads, not restarts, so existing bans persist. When fail2ban is not running, the file waits for its next start. When fail2ban does not accept the file, the one before goes back and the save is an error; when the old file does not pass either, another fail2ban file is wrong, the new one stays and the error says so.
 
 ### `policy_body`
 
@@ -480,7 +497,7 @@ fail2ban accepts seconds (an integer) or an integer with a unit suffix `s`, `m`,
 
 ### `sync_operator_ignoreip`
 
-Reads `panel.ip_allowlist` from the panel SQLite DB and mirrors those IPs into the dovecot jail's `ignoreip`, so the operator can never lock themselves out by misconfiguring a mail client during setup. Writes `OPERATOR_IGNOREIP_PATH` (mode 0644) and reloads fail2ban. Idempotent: safe to call on every `settings.ip_allowlist` write. The `ignoreip` always starts with `127.0.0.0/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16`, then the allowlist entries. The override targets the `[dovecot]` jail, not `[DEFAULT]`, because fail2ban resolves a jail-specific `ignoreip` over the default: a `[DEFAULT]` override in a separate jail.d file does NOT merge into a dovecot `ignoreip` already set in another file (confirmed empirically in the field). The written file repeats this in its own comment (mirrored from panel.db, regenerated by the agent whenever the panel writes the setting, prevents lock-out while debugging mail clients, targets `[dovecot]` because the jail-specific ignoreip supersedes the default rather than merging). Reload, not restart, so existing in-memory bans persist; if fail2ban is not installed or running, the error is swallowed: the file is on disk and is picked up the next time fail2ban starts.
+Reads `panel.ip_allowlist` from the panel SQLite DB and mirrors those IPs into the dovecot jail's `ignoreip`, so the operator can never lock themselves out by misconfiguring a mail client during setup. Writes `OPERATOR_IGNOREIP_PATH` (mode 0644) and reloads fail2ban. Idempotent: safe to call on every `settings.ip_allowlist` write. The `ignoreip` always starts with `127.0.0.0/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16`, then the allowlist entries. The override targets the `[dovecot]` jail, not `[DEFAULT]`, because fail2ban resolves a jail-specific `ignoreip` over the default: a `[DEFAULT]` override in a separate jail.d file does NOT merge into a dovecot `ignoreip` already set in another file (confirmed empirically in the field). The written file repeats this in its own comment (mirrored from panel.db, regenerated by the agent whenever the panel writes the setting, prevents lock-out while debugging mail clients, targets `[dovecot]` because the jail-specific ignoreip supersedes the default rather than merging). Goes through `apply_fail2ban_file`.
 
 ### `read_operator_allowlist`
 
@@ -565,7 +582,7 @@ The source is laid out in sections: settings, `GET /ipv6/status`, `PUT /ipv6/set
 ### Constants and shared state
 
 - `LOCK`: one change to the IPv6 settings or a domain's switch at a time (held by `put_settings` and `put_zone`).
-- `ADDRESS_KEY` = `ipv6.address`, `NEW_DOMAINS_KEY` = `ipv6.new_domains`, `MIGRATED_KEY` = `ipv6.migrated` (set once the step at start has run).
+- `ADDRESS_KEY` = `ipv6.address`, `NEW_DOMAINS_KEY` = `ipv6.new_domains`, `MIGRATED_KEY` = `ipv6.migrated` (set once the step at start has run), `IN_DNS_KEY` = `ipv6.address_in_dns` (the address the DNS records were written with).
 - `CHECKS_TIMEOUT` = 20 s: all checks of one domain together.
 - `TOOL_TIMEOUT` = 8 s: `nginx -T`, and one query to PowerDNS (`dig`).
 - `PDNS_CONF` = `/etc/powerdns/pdns.conf`.
@@ -591,10 +608,12 @@ The source is laid out in sections: settings, `GET /ipv6/status`, `PUT /ipv6/set
 - `build_status`: gathers `server_ip::ipv6_facts` and `ipv6_devices` concurrently; zone states via `dns::zone_ipv6_states`; a failure to read the zones adds the note "The DNS zones could not be read".
 - `status`: the `GET /ipv6/status` handler.
 
+- `note_address_in_dns` (at start and with every status): notes the address in effect as `ipv6.address_in_dns`, and keeps the old one for as long as DNS records name it. When the two differ, `moved_note` says the server's address changed and how to move the records: save the new address in Settings, or press Reconcile on a domain. Until then the old address counts as this server's own.
+
 ### `PUT /ipv6/settings`
 
 - `refuse_clearing`: the 409 for an address change that leaves no address while zones have IPv6 on: their records would point at nothing that is this server. Says to choose an address, or switch IPv6 off for them first (Domains > the domain > IPv6).
-- `put_settings`: body `{ address?: string, new_domains?: "on" | "off" }`, under `LOCK`. When the address in effect changes, the records of every zone with IPv6 on move to the new address, in one transaction with the setting (`dns::move_zones_ipv6`, which writes the settings inside it and calls a rollback closure that writes back the previous values, logging a warning if that fails). For the move the old address stays counted as this server's (added to `own_v6`), so its records are recognised and replaced. Clearing to no address while zones are on is refused (`refuse_clearing`). Without a move, the settings are written directly. After an address change, outgoing mail is told: `mail_ip::ensure_at_startup` is spawned so it looks at its address again. Returns the new status.
+- `put_settings`: body `{ address?: string, new_domains?: "on" | "off" }`, under `LOCK`. When the address in effect changes, the records of every zone with IPv6 on move to the new address, in one transaction with the setting (`dns::move_zones_ipv6`, which writes the settings inside it and calls a rollback closure that writes back the previous values, logging a warning if that fails). For the move the old address stays counted as this server's (added to `own_v6`), so its records are recognised and replaced. Clearing to no address while zones are on is refused (`refuse_clearing`). Without a move, the settings are written directly. After an address change, outgoing mail is told: `mail_ip::ensure_at_startup` is spawned so it looks at its address again. Returns the new status. Saving also moves the records when DNS still names an earlier address, even though the setting itself does not change.
 
 ### `GET /dns/zones/{name}/ipv6` and the checks
 
@@ -622,7 +641,7 @@ The source is laid out in sections: settings, `GET /ipv6/status`, `PUT /ipv6/set
 ### The step at start
 
 - `migration_decision`: the decision of the one-time step. `published`: the address the old rule gives (the panel hostname's AAAA, on an interface). `aaaa_published`: a zone has an AAAA for it. `aaaa_own`: a zone has an AAAA for any address on the interfaces (`None`: MariaDB not reachable). Result `Some(true)`: store `new_domains = on`; `Some(false)`: nothing to store; `None`: not known yet, try again. When zones name this server but the hostname's AAAA was not found, the lookup may have failed at boot, so it is asked again a few times (decides `Some(false)` only on the last try).
-- `migrate_at_startup`: runs at every agent start until it has decided once. A server that publishes IPv6 today (the panel hostname's AAAA is on an interface and a zone has an AAAA for it) gets `ipv6.new_domains = on`, so new domains keep getting IPv6 as they did. Nothing else changes: no zone is rewritten, and a zone without a stored choice keeps what it has (`dns::ipv6_enabled`). An operator's own choice of `new_domains` is never replaced (`INSERT OR IGNORE`). Recorded in `ipv6.migrated` (an RFC3339 timestamp, in the same transaction). Up to 6 tries, 10 s apart; undecided (MariaDB not reachable) logs a warning and tries again at the next start. Nothing is created when MariaDB or the pdns database are not there yet.
+- `migrate_at_startup`: runs at every agent start until it has decided once. A server that publishes IPv6 today (the panel hostname's AAAA is on an interface and a zone has an AAAA for it) gets `ipv6.new_domains = on`, so new domains keep getting IPv6 as they did. Nothing else changes: no zone is rewritten, and a zone without a stored choice keeps what it has (`dns::ipv6_enabled`). An operator's own choice of `new_domains` is never replaced (`INSERT OR IGNORE`). Recorded in `ipv6.migrated` (an RFC3339 timestamp, in the same transaction). Up to 6 tries, 10 s apart; undecided (MariaDB not reachable) logs a warning and tries again at the next start. Nothing is created when MariaDB or the pdns database are not there yet. It also stays undecided while the addresses of this server cannot be read, or while an AAAA record names the hostname's address and no interface has it yet.
 
 ### Tests
 

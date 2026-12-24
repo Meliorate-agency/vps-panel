@@ -38,7 +38,10 @@ export default function TrashTable({ rows }: { rows: TrashRow[] }) {
 
   const run = (fn: () => Promise<{ ok: true } | { ok: false; error: string }>, ok: string) =>
     startTransition(async () => {
-      const res = await fn();
+      const res = await fn().catch(() => ({
+        ok: false as const,
+        error: "The server did not answer. Try again in a moment.",
+      }));
       if (res.ok) {
         setError(null);
         setNotice(ok);
@@ -46,13 +49,15 @@ export default function TrashTable({ rows }: { rows: TrashRow[] }) {
         setEmptying(false);
         router.refresh();
       } else {
+        setNotice(null);
         setError(res.error);
+        router.refresh();
       }
     });
 
   return (
     <div>
-      {error && <div className={pageStyles.error}>{error}</div>}
+      {error && !purging && !emptying && <div className={pageStyles.error}>{error}</div>}
       {notice && <div className={pageStyles.notice}>{notice}</div>}
 
       {rows.length > 0 && (
@@ -60,7 +65,10 @@ export default function TrashTable({ rows }: { rows: TrashRow[] }) {
           <button
             type="button"
             className={pageStyles.btnDanger}
-            onClick={() => setEmptying(true)}
+            onClick={() => {
+              setError(null);
+              setEmptying(true);
+            }}
             disabled={pending}
           >
             Empty trash ({rows.length})
@@ -106,7 +114,10 @@ export default function TrashTable({ rows }: { rows: TrashRow[] }) {
               <button
                 type="button"
                 className={pageStyles.btnDanger}
-                onClick={() => setPurging(r)}
+                onClick={() => {
+                  setError(null);
+                  setPurging(r);
+                }}
                 disabled={pending}
               >
                 Delete
@@ -135,6 +146,11 @@ export default function TrashTable({ rows }: { rows: TrashRow[] }) {
           <span className={pageStyles.code}>{purging?.original_path}</span> and cannot be
           recovered afterwards.
         </div>
+        {error && (
+          <div className={pageStyles.error} role="alert" style={{ marginTop: 10 }}>
+            {error}
+          </div>
+        )}
       </ConfirmDialog>
 
       <ConfirmDialog
@@ -150,6 +166,11 @@ export default function TrashTable({ rows }: { rows: TrashRow[] }) {
           Everything in the trash is erased from disk, including items still inside their
           30-day window. This cannot be undone.
         </div>
+        {error && (
+          <div className={pageStyles.error} role="alert" style={{ marginTop: 10 }}>
+            {error}
+          </div>
+        )}
       </ConfirmDialog>
     </div>
   );

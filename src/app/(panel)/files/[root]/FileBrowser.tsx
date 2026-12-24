@@ -88,8 +88,16 @@ function formatTs(iso: string | null): string {
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
 }
 
+function folderUrl(root: string, path: string): string {
+  return path ? `/files/${root}?path=${encodeURIComponent(path)}` : `/files/${root}`;
+}
+
 function isDirLike(e: FileEntry): boolean {
   return e.kind === "dir" || (e.kind === "symlink" && e.link_is_dir);
+}
+
+function nameUnreadable(e: FileEntry): boolean {
+  return e.locked && e.name.includes("\uFFFD");
 }
 
 function extOf(name: string): string {
@@ -204,30 +212,47 @@ export default function FileBrowser({
   pathRef.current = path;
   const previewSeq = useRef(0);
 
+  const navSeq = useRef(0);
+
   const load = useCallback(
     (next: string, push: boolean) => {
+      const seq = ++navSeq.current;
       startTransition(async () => {
         const res = await listDirAction(root.id, next);
+        if (seq !== navSeq.current) return;
         if (!res.ok) {
           setError(agentSentence(res.error));
+          if (!push && next !== pathRef.current) {
+            window.history.replaceState(null, "", folderUrl(root.id, pathRef.current));
+          }
           return;
         }
         setListing(res.listing);
         setSelected(new Set());
         setError(null);
         setNotice(null);
-        if (push) {
-          const url = next
-            ? `/files/${root.id}?path=${encodeURIComponent(next)}`
-            : `/files/${root.id}`;
-          window.history.pushState(null, "", url);
-        }
+        if (push) window.history.pushState(null, "", folderUrl(root.id, next));
       });
     },
     [root.id],
   );
 
+  useEffect(() => {
+    const onPop = () => {
+      if (window.location.pathname !== folderUrl(root.id, "")) return;
+      load(new URLSearchParams(window.location.search).get("path") ?? "", false);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [load, root.id]);
+
   const reload = useCallback(() => load(path, false), [load, path]);
+
+  const refreshAfterChange = useCallback(async () => {
+    const seq = navSeq.current;
+    const fresh = await listDirAction(root.id, pathRef.current);
+    if (fresh.ok && seq === navSeq.current) setListing(fresh.listing);
+  }, [root.id]);
 
   const selectedEntries = listing.entries.filter((e) => selected.has(e.name));
   const canActOnSelection =
@@ -264,8 +289,7 @@ export default function FileBrowser({
           `Moved ${paths.length} item${paths.length === 1 ? "" : "s"} to ${dest || root.path}.`,
         );
       }
-      const fresh = await listDirAction(root.id, path);
-      if (fresh.ok) setListing(fresh.listing);
+      await refreshAfterChange();
       if (res.ok) setSelected(new Set());
     });
   };
@@ -335,10 +359,9 @@ export default function FileBrowser({
       setUploading(null);
       if (failures.length > 0) setError(failures.join("; "));
       if (done > 0) setNotice(`Uploaded ${done} file${done === 1 ? "" : "s"}.`);
-      const fresh = await listDirAction(root.id, pathRef.current);
-      if (fresh.ok) setListing(fresh.listing);
+      await refreshAfterChange();
     },
-    [root.id, path, maxUploadMb],
+    [root.id, path, maxUploadMb, refreshAfterChange],
   );
 
   const openPreview = useCallback(
@@ -400,8 +423,7 @@ export default function FileBrowser({
         setDialog(null);
         setNameInput("");
       }
-      const fresh = await listDirAction(root.id, path);
-      if (fresh.ok) setListing(fresh.listing);
+      await refreshAfterChange();
       if (res.ok) setSelected(new Set());
     });
   };
@@ -525,7 +547,9 @@ export default function FileBrowser({
               />
             </>
           )}
-          {selectedEntries.length === 1 && !isDirLike(selectedEntries[0]) && (
+          {selectedEntries.length === 1 &&
+            !isDirLike(selectedEntries[0]) &&
+            !nameUnreadable(selectedEntries[0]) && (
             <a
               className={pageStyles.btnGhost}
               href={downloadUrl(root.id, joinPath(path, selectedEntries[0].name))}
@@ -667,13 +691,14 @@ export default function FileBrowser({
           </div>
         )}
 
-        {listing.entries.map((e) => {
+        {listing.entries.map((e, i) => {
+          const unreadable = nameUnreadable(e);
           const dir = isDirLike(e);
           const isSelected = selected.has(e.name);
           const isDropTarget = dropTarget === e.name;
           return (
             <div
-              key={e.name}
+              key={unreadable ? `/${i}` : e.name}
               className={[
                 styles.row,
                 isSelected ? styles.rowSelected : "",
@@ -688,15 +713,17 @@ export default function FileBrowser({
                 setDropTarget(null);
               }}
               onDragOver={(ev) => {
-                if (!dir || dragPaths.current.includes(joinPath(path, e.name))) return;
+                if (!dir || unreadable || dragPaths.current.includes(joinPath(path, e.name))) return;
                 allowDrop(ev, e.name);
               }}
               onDragLeave={(ev) => leaveDrop(ev, e.name)}
               onDrop={() => {
-                if (!dir) return;
+                if (!dir || unreadable) return;
                 dropInto(joinPath(path, e.name));
               }}
-              onClick={() => toggle(e.name)}
+              onClick={() => {
+                if (!unreadable) toggle(e.name);
+              }}
             >
               <input
                 type="checkbox"
@@ -713,7 +740,7 @@ export default function FileBrowser({
                 >
                   {dir ? "▸" : e.kind === "symlink" ? "↳" : "·"}
                 </span>
-                {dir ? (
+                {dir && !unreadable ? (
                   <button
                     type="button"
                     className={styles.nameBtn}
@@ -726,7 +753,7 @@ export default function FileBrowser({
                   >
                     {e.name}
                   </button>
-                ) : e.kind === "file" && previewKind(e.name) ? (
+                ) : e.kind === "file" && !unreadable && previewKind(e.name) ? (
                   <button
                     type="button"
                     className={styles.nameBtn}
@@ -749,8 +776,20 @@ export default function FileBrowser({
                   </span>
                 )}
                 {e.locked && (
-                  <span className={styles.lockIcon} title="Protected system path — read-only">
+                  <span
+                    className={styles.lockIcon}
+                    title={
+                      unreadable
+                        ? "The name has characters the panel cannot read. Rename it in the terminal."
+                        : "Protected system path, read-only"
+                    }
+                  >
                     🔒
+                  </span>
+                )}
+                {unreadable && (
+                  <span className={pageStyles.muted}>
+                    name can&apos;t be read here, rename it in the terminal
                   </span>
                 )}
               </span>

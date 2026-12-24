@@ -121,6 +121,14 @@ Keeps `MARIADB_UNIT_DROPIN_PATH` in step with the bind the panel wrote: present 
 
 Agent start: a server whose MariaDB already listens on the bridge address (phpMyAdmin installed before the unit drop-in existed) gets the drop-in on its next agent update, without MariaDB being restarted. Called from `ensure_roundcube_managesieve`.
 
+### PostgreSQL after Docker: `POSTGRES_UNIT_DROPIN_PATH`, `sync_postgres_docker_ordering`
+
+`/etc/systemd/system/postgresql@.service.d/10-vps-panel-docker.conf`: `After=docker.service` only, present while the active `listen_addresses` lists 172.17.0.1, gone otherwise. PostgreSQL starts without an address that is not there yet and would then never listen on it. Checked at agent start and before every restart the panel does; the running server is not restarted for it.
+
+### `restart_mariadb_with`, `restart_needed`
+
+How MariaDB's address is changed: write the drop-in, restart, and look with `current_system_db_bind` whether it listens where the setting says. If not, the previous drop-in goes back, MariaDB restarts on it, and the change counts as failed. `restart_needed`: a server that does not listen where its unchanged file says is restarted too. PostgreSQL's toggle does the same with its two files (`restore_postgres_config`).
+
 ### `sync_mariadb_docker_ordering_logged`
 
 `sync_mariadb_docker_ordering` from a task, with what it did said in the task log.
@@ -193,6 +201,8 @@ For the n8n card, when the caller opted in (`?check_updates=true`, used by the `
 ### `detect_mail_hostname`
 
 `postconf -h myhostname`, rejected (`None`) when empty, when it parses as an IP address (postfix sometimes ends up with the raw IP), or when it has no dot (a dotted FQDN is required, otherwise TLS verification cannot match).
+
+`roundcube_mail_host` is the other direction: the mail name an installed Roundcube signs in to, for the warning of a hostname change.
 
 ### `install_roundcube_dynamic`
 
@@ -273,14 +283,14 @@ PUBLIC means: rewrite the drop-in at `MARIADB_DOCKER_DROPIN_PATH` to `bind-addre
 - `MARIADB_PUBLIC_DROPIN`: `bind-address = 0.0.0.0`. Header text: managed by vps-panel (do not edit by hand), PUBLIC bind meaning MariaDB listens on every interface, PUBLIC bind set via the bind dropdown on the MariaDB quick-install card, flip back to LOCAL to revert; security note that anyone with TCP reach to the host on 3306 can attempt auth, so every MariaDB user needs a strong password and no `'user'@'%'` account may have a weak one.
 - `MARIADB_LOCAL_DROPIN`: `bind-address = 127.0.0.1` (loopback only; its header also says managed by vps-panel, do not edit by hand), the LOCAL bind on a server without the docker bridge. Installing phpMyAdmin (or touching its settings) adds the bridge address again.
 - Choice of LOCAL content: `MARIADB_DOCKER_DROPIN` when `docker_bridge_gateway_present`, else `MARIADB_LOCAL_DROPIN`, because mariadbd does not start when an address in `bind-address` is on no interface; the bridge is listed only where it exists (as for PostgreSQL).
-- When the file already has the wanted content, no restart happens (the ordering is still synced). Otherwise the file is written (0644), `sync_mariadb_docker_ordering_logged` runs (MariaDB waits for Docker exactly while its bind needs docker0), then `systemctl restart mariadb`; a failed write or restart fails the task before any UFW change.
+- When the file already has the wanted content and MariaDB listens there, no restart happens (the ordering is still synced). Otherwise `restart_mariadb_with` runs; when it does not take, the previous setting is back, the task fails and the firewall is not changed.
 - UFW: PUBLIC `ufw allow 3306/tcp`; LOCAL `ufw delete allow 3306/tcp` then re-ensures `ufw allow in on docker0 to any port 3306 proto tcp` so phpMyAdmin keeps working (idempotent, UFW prints "Skipping adding existing rule").
 
 ### PostgreSQL bind toggle: `PG_HBA_MARKER`, `PG_HBA_PUBLIC_LINE`, `set_postgres_bind`
 
 PUBLIC means, in order: 1. `postgresql.conf`: `listen_addresses = '*'`; 2. `pg_hba.conf`: append a panel-managed `host all all 0.0.0.0/0 scram-sha-256` line so remote clients can actually authenticate (without a pg_hba entry they get "no pg_hba.conf entry for host" even if the network reaches the daemon); 3. `systemctl restart postgresql`; 4. `ufw allow 5432/tcp`. LOCAL reverts each of those (`listen_addresses='localhost'`, remove the panel-managed pg_hba line, restart, `ufw delete allow 5432/tcp`). The pg_hba line is tracked via the marker comment line `# vps-panel:public-bind` placed right above it, so exactly what was added can be removed; no other line the operator (or the distro) put in `pg_hba.conf` is ever touched.
 
-`set_postgres_bind` (task kind `quick-install-bind:postgresql`): fails when `detect_postgres_version` finds nothing. Paths are `/etc/postgresql/<ver>/main/postgresql.conf` and `/etc/postgresql/<ver>/main/pg_hba.conf`. Step order: `postgresql.conf` via `upsert_listen_addresses` (`*` or `localhost`), written 0644 and chowned; then `pg_hba.conf` via `ensure_public_hba` or `remove_public_hba` (a missing file reads as empty), written 0640 and chowned. Restart only if either changed; a failed restart fails the task. After the restart it checks `postgres_is_ready` BEFORE opening the firewall: the restart exit code is not trustworthy on Ubuntu (the `postgresql.service` umbrella unit reports success even when the real `postgresql@<ver>-main` cluster failed to start), and a bad config (historically an unreadable `pg_hba.conf`) would otherwise leave 5432 exposed to the internet over a dead database. On failure it stops there without touching ufw and points at `/var/log/postgresql/postgresql-*-main.log`. Then UFW: PUBLIC `ufw allow 5432/tcp`; LOCAL `ufw delete allow 5432/tcp` followed by `ensure_postgres_docker_bridge_bind`, because reverting to LOCAL set `listen_addresses` back to `localhost`, which drops the docker-bridge gateway and would break a Dockerised pgAdmin (idempotent, and a no-op when the bridge or Postgres is absent). The PUBLIC branch needs no restore: `*` plus the `0.0.0.0/0` pg_hba rule already cover the bridge subnet.
+`set_postgres_bind` (task kind `quick-install-bind:postgresql`): fails when `detect_postgres_version` finds nothing. Paths are `/etc/postgresql/<ver>/main/postgresql.conf` and `/etc/postgresql/<ver>/main/pg_hba.conf`. Step order: `postgresql.conf` via `upsert_listen_addresses` (`*` or `localhost`), written 0644 and chowned; then `pg_hba.conf` via `ensure_public_hba` or `remove_public_hba` (a missing file reads as empty), written 0640 and chowned. `pg_hba.conf` that exists and cannot be read stops the change. Restart if either changed or PostgreSQL does not listen where the setting says; when it does not come back or listens elsewhere, both files go back, it restarts on them, and the task fails without a firewall change. After the restart it checks `postgres_is_ready` BEFORE opening the firewall: the restart exit code is not trustworthy on Ubuntu (the `postgresql.service` umbrella unit reports success even when the real `postgresql@<ver>-main` cluster failed to start), and a bad config (historically an unreadable `pg_hba.conf`) would otherwise leave 5432 exposed to the internet over a dead database. On failure it stops there without touching ufw and points at `/var/log/postgresql/postgresql-*-main.log`. Then UFW: PUBLIC `ufw allow 5432/tcp`; LOCAL `ufw delete allow 5432/tcp` followed by `ensure_postgres_docker_bridge_bind`, because reverting to LOCAL set `listen_addresses` back to `localhost`, which drops the docker-bridge gateway and would break a Dockerised pgAdmin (idempotent, and a no-op when the bridge or Postgres is absent). The PUBLIC branch needs no restore: `*` plus the `0.0.0.0/0` pg_hba rule already cover the bridge subnet.
 
 ### `PG_HBA_BRIDGE_MARKER`, `PG_HBA_BRIDGE_LINE`
 
@@ -382,7 +392,7 @@ Only 301 or 302.
 
 ### `render`
 
-Renders the per-domain include file. Pure: validated input in, nginx config text out. Every rule is validated (path, target, code, `match_mode` must be `exact` or `prefix`), refused when `loops_back`, and refused as a duplicate when another rule has the same mode and source. For duplicates, a prefix source is normalised by `prefix_source` (so `/blog/` and `/blog` are one prefix) while exact sources are compared as written (they are two different exact locations, and both may have a rule).
+Renders the per-domain include file. Pure: validated input in, nginx config text out. A percent code in a source path is written as the letter it stands for (`decoded_path`), because nginx compares with the decoded path; paths and patterns with other than plain characters are quoted (`quoted`, `regex_escaped`), and `..`, `/.well-known` and duplicates are checked on the decoded path. Every rule is validated (path, target, code, `match_mode` must be `exact` or `prefix`), refused when `loops_back`, and refused as a duplicate when another rule has the same mode and source. For duplicates, a prefix source is normalised by `prefix_source` (so `/blog/` and `/blog` are one prefix) while exact sources are compared as written (they are two different exact locations, and both may have a rule).
 
 Prefix rules are sorted by source length descending, then alphabetically: nginx tests regex locations in file order and takes the first match, so the longer, more specific prefix must come first. Exact rules come first in the file (in input order). Output starts with `# vps-redirects:<domain>` and `# Managed by vps-panel (Redirects page). Rebuilt on every change - do not edit by hand.`, and each rule is preceded by `# id=<id> <mode> <code> <source> -> <target>`. Prefix targets are `<target without trailing slashes>/$1` passed through `with_request_query`; a whole-domain prefix (`/`) renders `location ~ ^/(?!\.well-known/acme-challenge/)(.*)$`, any other prefix `location ~ ^<source with . escaped>(?:/(.*))?$`.
 
@@ -420,7 +430,7 @@ Turns a failed `nginx -t` (`AgentError::Subprocess`) into an invalid-input error
 
 ### `put`
 
-- The domain must pass `is_safe_subdomain`, and must not be the configured panel host (conflict: "refusing to add redirects to the panel host vhost").
+- The domain must pass `is_safe_subdomain`, and must not be the panel's hostname as it is now (conflict: "refusing to add redirects to the panel host vhost").
 - Empty rule set: no vhost lookup, because clearing the last rule must work even after the site or app that carried it is gone. It reads the old file, removes the files, runs `nginx -t`; if the test fails, nginx was not reloaded and still serves the rules, and the panel keeps its row on an error, so the old file is put back (mode 0644) to keep the two in step, and the error is returned. Otherwise `systemctl reload nginx`.
 - Non-empty: `render`, `find_vhost`, `with_include`; if the vhost (after injection) still has no include line, it is a conflict: the vhost has no `server_name <domain>;` line to attach the include to. Then the directory (0755), the conf (0644) and, if it changed, the vhost (0644) are written. If `nginx -t` fails, everything goes back to the last known-good layout before the error is surfaced (previous conf restored, or the domain files removed when there was none; the vhost restored if it was changed), so a bad rule never leaves nginx un-reloadable for the next change; the error is mapped through `nginx_rejection`. Otherwise `systemctl reload nginx`.
 
@@ -437,7 +447,7 @@ Turns a failed `nginx -t` (`AgentError::Subprocess`) into an invalid-input error
 
 ## `agent/src/handlers/server_snapshots.rs`
 
-Server snapshots over HTTP (Backups > Server snapshot): list, size estimate, export, pull, delete and the file itself. The work is in `crate::snapshot` (`export`, `format`, `http_range`, `pull`, `import`).
+Server snapshots over HTTP (the Server snapshots page): list, size estimate, export, pull, delete and the file itself. The work is in `crate::snapshot` (`export`, `format`, `http_range`, `pull`, `import`).
 
 ### `Item`, `ListResp`
 
@@ -489,11 +499,11 @@ The Sites tab and the `/domains` routing slots: nginx vhosts named `site-<domain
 
 ### `CreateSite`, `UpdateSite`, `default_mode`
 
-`mode` defaults to `"port"`. `UpdateSite.issue_ssl`: order a certificate when the one on disk does not cover the site; false orders nothing, and it does not take HTTPS away (that is `remove_ssl`). `UpdateSite.remove_ssl`: rewrite the site to HTTP only although it serves HTTPS with a valid certificate. Setting both is invalid (`update`).
+`mode` defaults to `"port"`. `CreateSite.replace` (default false): take the place of the site or nginx file that has the name now. `UpdateSite.issue_ssl`: order a certificate when the one on disk does not cover the site; false orders nothing, and it does not take HTTPS away (that is `remove_ssl`). `UpdateSite.remove_ssl`: rewrite the site to HTTP only although it serves HTTPS with a valid certificate. Setting both is invalid (`update`).
 
-### `CreateSiteResponse`
+### `CreateSiteResponse`, `DeleteSiteResponse`
 
-`ok` and the `task_id` of the certificate order, when one was started.
+`ok` and the `task_id` of the certificate order, when one was started; for a delete `ok` and an optional `warning`.
 
 ### `SiteStatus`
 
@@ -520,13 +530,13 @@ Returns the `(fullchain, privkey)` of an actually existing certificate for the d
 
 ### `build_route`
 
-- `port`: `upstream_port` is required, must be `1..=65535`, and `folder_path` must be empty. Ports 80 and 443 are refused: nginx itself listens on them, so a site that proxies there proxies to itself and every request loops until nginx is out of connections, for all sites ("use the port the app listens on").
+- `port`: `upstream_port` is required, must be `1..=65535`, and `folder_path` must be empty. 10000 is refused: that is the panel itself. Ports 80 and 443 are refused: nginx itself listens on them, so a site that proxies there proxies to itself and every request loops until nginx is out of connections, for all sites ("use the port the app listens on").
 - `folder`: `folder_path` is required, must pass `is_safe_folder_path`, and `upstream_port` must be empty.
 - Any other mode is invalid ("expected 'port' or 'folder'").
 
 ### `ensure_folder`
 
-Creates the folder (`create_dir_all`) and runs `chown -R www-data:www-data` on it.
+Makes sure a folder site's folder exists and may be shown. `resolved_path` follows links to the real path; `is_private_folder` refuses one that is in, or contains, a place with the server's own private files (`PRIVATE_ROOTS`, restored backups included). A path that is a file is refused. Missing folders are created with mode 0755 and given to `www-data`. A folder that was already there changes owner only under `/var/www`: one in Drive or in an app keeps its owner, and nginx needs read permission on it.
 
 ### `cert_covers_names`
 
@@ -547,6 +557,14 @@ Renders `SiteVhostTemplate` and writes the vhost (0644), creating the sites-enab
 
 `render_and_install` plus `nginx -t`, putting the previous vhost back when the test fails (or removing it when there was none, and removing the link if it did not exist before). A config that fails the test must not stay on disk: every later reload fails with it, and an nginx restart would take all sites down. (Update and the SSL task used to leave it in place; create already rolled back.)
 
+### `replace_vhost_tested`
+
+A create with `replace: true`: takes every vhost file of the name away (`take_away`, both name forms, files and links), installs the new one with `install_vhost_tested`, and puts all of them back (`put_back`) when nginx refuses it. So Replace on the Domains page is one step, and the site stays up when it fails. Redirects, custom directives and DNS records are not touched.
+
+### `refuse_name_served_elsewhere`
+
+What a create is checked against besides its own file: a vhost under the plain name (an app's is always refused, with a pointer to the app's page; another one only without `replace`; a mail tenant's ACME helper does not count), and any other enabled vhost that serves the name.
+
 ### `refuse_while_issuing`
 
 Conflict while a `sites.ssl:<domain>` task is live. A certificate order for the site is running, and when it lands its task writes the vhost with the route it was started with, so a change made in the meantime would be undone without a word (and a deleted site written back): the change waits until the order is done ("a minute or two"). Used by `update` and `delete`.
@@ -557,7 +575,7 @@ The certificate order as a task of kind `sites.ssl:<domain>`. The ACME email com
 
 ### `vhost_serves_name`
 
-Whether the vhost has a `server_name` directive (keyword followed by a space or tab, up to the `;`) listing `name` exactly, ASCII case-insensitive. A wildcard is not counted: nginx prefers an exact name over it, so the two do not clash. Commented lines and directives such as `server_names_hash_bucket_size` do not match.
+Whether the vhost has a `server_name` directive (keyword followed by a space or tab, up to the `;`) listing `name` exactly, ASCII case-insensitive. A wildcard is not counted: nginx prefers an exact name over it, so the two do not clash. Commented lines and directives such as `server_names_hash_bucket_size` do not match. Also used for app names (`apps/names.rs`).
 
 ### `www_parent`
 
@@ -591,10 +609,10 @@ The file in `/etc/nginx/sites-enabled`, other than `own_files`, whose vhost has 
 
 - Domain must pass `is_safe_subdomain`.
 - Refused when it equals the panel's own hostname (`system::current_panel_host`, case-insensitive): that name is served by the panel vhost, and a site with the same name is loaded first by nginx and hides the panel (an empty folder site answered 403).
-- `build_route`; conflict if `site-<domain>` already exists; `refuse_www_site_under_force_www`; with Force www also `refuse_force_www_over_www_site`; `ensure_folder` for folder sites.
-- Initial HTTPS only when an existing certificate covers all `ssl_required_names` and `issue_ssl` is set. After `render_and_install`, a failed `nginx -t` removes the new link and vhost and returns the error.
+- `build_route`; conflict if `site-<domain>` already exists, unless `replace` is set; `refuse_name_served_elsewhere`; `refuse_www_site_under_force_www`; with Force www also `refuse_force_www_over_www_site`; `ensure_folder` for folder sites.
+- `https_for_new_site`: HTTPS from the start when `issue_ssl` is set and an existing certificate covers all `ssl_required_names`, also an expired one: a new certificate is ordered then, and Renew works on the site when that order fails. `install_vhost_tested`, or `replace_vhost_tested` with `replace`.
 - For `mail.<tenant>`, `mail::ensure_mail_http_vhost(tenant)` runs before the reload: a mail tenant's ACME helper vhost for `mail.<tenant>` is loaded before this site and keeps port 80 for the name (its 404) until it is gone. It removes itself once the site exists, but that used to run only at the next certificate order or renewal check; with the site in place the call never installs anything. A failure is only a warning.
-- Reload nginx; when `issue_ssl` is set and no covering certificate exists, `spawn_ssl_task` and return its id.
+- Reload nginx; when `issue_ssl` is set and no valid covering certificate exists, `spawn_ssl_task` and return its id.
 
 ### `https_after_update`
 
@@ -610,7 +628,7 @@ Whether the vhost has a server block on 443: some `listen` directive (keyword th
 - Only the Force www half of the clash check (`refuse_force_www_over_www_site`): an update keeps the site's own `server_name`, so an update of a `www.<d>` site adds no clash of its own.
 - Reads whether the current vhost serves HTTPS, ensures the folder, then computes from the existing certificate: covers all required names, covers the domain itself, and is valid (`ssl::cert_expiry` with days >= 0).
 - `ssl_now = https_after_update(...)` uses "covers the site" rather than "covers all names": a certificate that covers the site but not yet www stays in use while the new one is ordered. Turning Force www on used to rewrite the vhost without SSL first, and when the order then failed (no DNS record for www) the site was left on plain HTTP with a valid certificate on disk.
-- `install_vhost_tested`, reload nginx, and `spawn_ssl_task` when `issue_ssl` is set and the certificate does not cover all required names.
+- `install_vhost_tested`, reload nginx, and `spawn_ssl_task` when `issue_ssl` is set and the certificate does not cover all required names or has expired.
 
 ### `delete`
 
@@ -618,7 +636,8 @@ Whether the vhost has a server block on 443: some `listen` directive (keyword th
 - Hard refuse for the panel host vhost (the configured `panel_host`, or the live one from `system::current_panel_host`, case-insensitive): deleting it would lock the operator out. The UI already hides the Remove button for panel-host rows; this is defence in depth.
 - The vhost on disk can live under one of two filename conventions: `site-<domain>` (panel-managed sites created via `POST /sites`) and `<domain>` (external vhosts: manual deploys, `mail.<tenant>` ACME helpers and so on, surfaced by `GET /sites` with `kind="external"`). Both the link and the file of both are removed, so "Remove from agent" actually removes external vhosts instead of silently doing nothing.
 - Redirect rules ride on the vhost, so their include file goes with it (`redirects::remove_domain_files`).
-- `nginx -t` and reload, results ignored.
+- A name that an app's vhost serves is a 409 pointing to the app's page.
+- `nginx -t` and reload (`reload_after_delete`). When that fails the site is still removed, and the answer carries a `warning` that nginx may go on answering for it until its settings are fixed.
 - Symmetric DNS cleanup: if the panel auto-created A/AAAA records for this name in a managed parent zone (see `ensure_subdomain_records`), `dns::cleanup_subdomain_records` removes them so the record disappears from public DNS too. Best effort: a stale A row is harmless if the cleanup fails and the operator retries.
 
 ### `list`

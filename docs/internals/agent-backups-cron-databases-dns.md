@@ -58,14 +58,14 @@ Returns no snapshots (empty list) when `is_repo_initialized` says there is no re
 
 ### `run`
 
-Validates every explicit path with `validate_backup_path`, refuses while any `backups.` task is live ("a backup or restore is already running") or any `snapshots.` task is live (a server snapshot being made, pulled or imported), then spawns task `backups.run`:
+Validates every explicit path with `validate_backup_path`, refuses while any `backups.` or `snapshots.` task (a server snapshot being made, pulled or imported) or a server reset is live (`create_alone`), then spawns task `backups.run`:
 
 1. `ensure_repo`; failure ends the task ("cannot open the backup repository").
 2. `adopt_old_dump_root(OLD_DUMP_ROOT, DUMP_ROOT)`, logging the move when it happened.
 3. Dumps: `dump_mariadb`, `dump_postgres`, `dump_panel_db`. A failed dump fails the task (it used to be only a warning under a "succeeded" task), but the files are still backed up: failures are collected into `problems` and the run continues.
-4. `restic backup --json` with one `--exclude=` per `BACKUP_EXCLUDES` entry over the requested paths or `default_backup_paths()`; output goes through `StatusThrottle`.
+4. With a failed dump the snapshot gets the tag `vps-panel-no-database-dump` (`INCOMPLETE_TAG`). `restic backup --json` with one `--exclude=` per `BACKUP_EXCLUDES` entry over the requested paths or `default_backup_paths()`; output goes through `StatusThrottle`.
 5. Exit code 3 means the snapshot was made, but some files could not be read (`/srv/apps` and Docker volumes are copied live, and files there change or vanish meanwhile). It still counts as a problem ("restic could not read some files, so this snapshot is incomplete"), but the run continues: ending there used to skip forget/prune, so on a server where this happens every run no snapshot was ever removed. Any other non-zero exit fails the task immediately.
-6. When the dumps all succeeded and `DUMP_ROOT` was among the backed-up paths, the dumps of this run are in a snapshot from their new folder, so what an earlier version left in the old one (where it could not be moved) can go: `remove_old_dump_root`.
+6. When the dumps all succeeded and `DUMP_ROOT` was among the backed-up paths, the dumps of this run are in a snapshot from their new folder, so what an earlier version left in the old one (where it could not be moved) can go: `remove_old_dump_root`. The tagged snapshots of earlier runs go too (`forget_incomplete`), and `list` and `backed_up_until` do not count one as a backup of today.
 7. `restic forget <RETENTION> --prune` (`prune_args`), only when every dump succeeded. With a failed dump nothing is removed and the task ends as failed: this snapshot has no complete database dump, so it must not push out an older one that has. The repository lives on the same disk by default: without pruning, every snapshot was kept forever until the disk filled. A failed prune is a problem ("old snapshots were kept").
 8. The task succeeds only when `problems` is empty; otherwise it logs "backup finished with problems: ..." and fails.
 
@@ -117,7 +117,7 @@ Deletes the previous dump so the new one is a new file of root's. Written over i
 
 ### `dump_postgres`
 
-`pg_dumpall` as the postgres user, when PostgreSQL is installed (`systemctl is-active --quiet postgresql`; not running logs "skipping its dump" and succeeds). Databases created on `/pg` were never backed up before this. Writes `DUMP_ROOT/postgres/all-databases.sql` via `sh -c 'umask 077 && runuser -u postgres -- pg_dumpall > "$1"'`: runuser drops to postgres for the dump; root's shell writes the file into the root-only directory.
+`pg_dumpall` as the postgres user, when PostgreSQL runs (`systemctl is-active --quiet postgresql`). Installed but stopped (`postgres_installed`: a cluster folder under `/etc/postgresql`), its last dump stays in the backup and the run ends as failed with a sentence saying from when it is; without an earlier dump it counts as a failed dump. Uninstalled, the old dump is removed and there is nothing to do. Databases created on `/pg` were never backed up before this. Writes `DUMP_ROOT/postgres/all-databases.sql` via `sh -c 'umask 077 && runuser -u postgres -- pg_dumpall > "$1"'`: runuser drops to postgres for the dump; root's shell writes the file into the root-only directory.
 
 ### `dump_panel_db`
 
@@ -131,9 +131,9 @@ Validates with `validate_restore`, refuses while a `backups.` or `snapshots.` ta
 
 `restic snapshots --no-lock --latest 1 --json`, read by `repo_exists`: only `repo_is_missing` means there is no repository. Any other failure (a wrong password, a store that cannot be reached) is returned as an error, so the page and `backups.list` never show it as "no backups yet". `--no-lock`: reading the list needs none, and with a lock the page showed "No snapshots yet" for as long as a prune held its exclusive lock.
 
-### `age_loop`, `report_age`, `newest_backup`, `stale_days`
+### `age_loop`, `report_age`, `backed_up_until`, `stale_days`
 
-Started by `main.rs`: 15 minutes after the agent starts and then once a day it lists the snapshots (read-only, no lock) and reports the newest one when it is `STALE_AFTER_DAYS` (3) days old or more (`notify::backup_stale`), once until a newer backup exists. A server without any backup, or a repository that cannot be read, is not reported here. It never starts a backup: there is no backup schedule.
+Started by `main.rs`: 15 minutes after the agent starts and then once a day it lists the snapshots (read-only, no lock) and reports the newest one when it is `STALE_AFTER_DAYS` (3) days old or more (`notify::backup_stale`), once until a newer backup exists. When there are only backups without a complete database dump, the oldest of them counts: that long there has been no full one. A server without any backup, or a repository that cannot be read, is not reported here. It never starts a backup: there is no backup schedule.
 
 ### `remove_stale_locks`
 
@@ -156,7 +156,7 @@ True when a failed `restic snapshots` means there is no repository yet. restic 0
 
 ### `dump_mariadb`
 
-`mariadb-dump --all-databases --single-transaction --quick --lock-tables=0 --result-file DUMP_ROOT/mariadb/all-databases.sql`. It first deletes `/var/lib/vps-panel/mariadb-dump`: that old location was group-readable, so its copy is dropped.
+`mariadb-dump --all-databases --single-transaction --quick --lock-tables=0 --routines --events --result-file DUMP_ROOT/mariadb/all-databases.sql`. It first deletes `/var/lib/vps-panel/mariadb-dump`: that old location was group-readable, so its copy is dropped.
 
 ### `repo_env` / `repo_env_owned` / `repo_env_from_cfg`
 
@@ -199,7 +199,7 @@ One list item of a field: `*`, `N` or `N-M` (with `N <= M`), each with an option
 
 ### `escape_percent`
 
-Cron turns an unescaped `%` into a newline and feeds the rest to stdin, so `date +%F` was silently cut short at the first `%`. Every `%` is written as `\%`.
+Cron turns an unescaped `%` into a newline and feeds the rest to stdin, so `date +%F` was silently cut short at the first `%`. Every `%` is written as `\%`, except one the operator escaped already (an odd number of backslashes before it), which stays as typed.
 
 ### `parse_job_line`
 
@@ -277,7 +277,7 @@ Validate with `validate_ident` / `validate_host` and refuse reserved users. The 
 
 ### `grant`
 
-Validates names, refuses reserved users and databases, checks the privilege string with `is_valid_priv`, then `GRANT <privs> ON <spelling>.* TO user@host` and `FLUSH PRIVILEGES`. It normally uses the escaped spelling. Exception: a grant made before names were escaped sits in `mysql.db` under the plain name; when the account holds only the plain row, that row is extended in place. Reason: MariaDB applies only the most specific row, so a second, escaped row with fewer privileges would take away what the old one gives.
+Validates the user with `validate_ident` and the database with `validate_lenient` (a dump may have brought a name the create form refuses), refuses reserved users and databases, checks the privilege string with `is_valid_priv`, then `GRANT <privs> ON <spelling>.* TO user@host` and `FLUSH PRIVILEGES`. It normally uses the escaped spelling. Exception: a grant made before names were escaped sits in `mysql.db` under the plain name; when the account holds only the plain row, that row is extended in place. Reason: MariaDB applies only the most specific row, so a second, escaped row with fewer privileges would take away what the old one gives.
 
 ### `revoke`
 
@@ -289,7 +289,7 @@ Drops a user's db-level grants: the inverse of `grant`, wired to the remove butt
 
 ### `delete_database`
 
-`DROP DATABASE IF EXISTS`, then `revoke_grants_of_dropped_db`. Ordering: the revoke happens after the drop, never before it, so a drop that fails does not leave the database there with its users locked out. When the revoke fails, the error says the database was dropped but not all grants could be removed, and that a new database of this name would be open to the users that had them. A successful revoke of at least one grant is logged with `tracing::info!`.
+The name goes through `validate_lenient`. `DROP DATABASE IF EXISTS`, then `revoke_grants_of_dropped_db`. Ordering: the revoke happens after the drop, never before it, so a drop that fails does not leave the database there with its users locked out. When the revoke fails, the error says the database was dropped but not all grants could be removed, and that a new database of this name would be open to the users that had them. A successful revoke of at least one grant is logged with `tracing::info!`.
 
 ### `IMPORT_HEADER_SCAN_BYTES`
 
@@ -395,7 +395,7 @@ True when the client reported one of its own one-letter commands as unknown (`Un
 4. Client arguments: `--socket=<socket> -u root --default-character-set=utf8mb4 --max-allowed-packet=1G`, the `client_guard` option, and `--local-infile=0`. LOAD DATA LOCAL INFILE has the client send any file root can read (`/etc/shadow`, the panel's `.env`) into a table the dump names; both sides allow it by default, the sandbox mode too. Only headerless dumps get a database argument: a dump with its own CREATE DATABASE may target a database that does not exist yet, and the client refuses to start in a missing one.
 5. The file is fed by the agent itself instead of handing the client a file descriptor: counting bytes here is what turns a silent multi-minute import into a progress log. Buffer 256 KB; a `Progress` event every 32 MB. Without sandbox mode the first `SANDBOX_COMMENT.len()` bytes are read separately and passed through `without_sandbox_comment`, because this client would stop at the comment. A write error (broken pipe) means the client exited early (SQL error); the exit code and stderr carry the real story, so feeding stops. Dropping stdin at the end gives the child EOF.
 6. All three senders are owned by spawned tasks, so the receiver closes when the pump and both drains are done. Progress lines read "fed X MB of Y MB (P%)".
-7. Exit 0: a broken pump is still logged as a warning (it would mean the client quit while bytes remained). Then a verification query logs the table count and the engine's row estimate for the database. Non-zero exit: logs the code, any early pump stop, and `import_error_hints`.
+7. Exit 0 counts only when every byte of the file was used (`dump_not_used_to_its_end`): else the task fails and says the database may hold only part of the dump. Then a verification query logs the table count and the engine's row estimate for the database. Non-zero exit: logs the code, any early pump stop, and `import_error_hints`.
 
 ### `validate_ident` / `validate_host` / `is_valid_priv` / `escape` / `escape_string`
 
@@ -568,11 +568,11 @@ Brings an existing PowerDNS zone up to the panel's standard shape. Never deletes
 Steps, in order:
 
 - SOA: a single record per zone, identified by type alone. It counts as changed only if the primary NS field differs from the target; otherwise the existing serial is left alone so resolvers do not see spurious bumps. A changed SOA is rewritten with a new `YYYYmmddHH` serial.
-- NS: there are two at the apex, identified by content. Any that are missing are inserted; extras are left alone (they surface in `non_standard_extras`).
-- A records: apex, `www`, `mail`, and ns1/ns2 if they are in-zone, via `upsert_single`, when the server IPv4 is known.
-- AAAA records, and the SPF `ip6:` term of a zone without mail: what the zone's IPv6 choice means (a mail domain's SPF record is written whole further down). A zone that only counts as off keeps what it has (`removes_ipv6`), so `plan_ipv6` only runs when IPv6 is on or the off was stored. Skipped items go to `non_standard_extras` when IPv6 is on, as does a note when IPv6 is on but the server has no IPv6 address to publish (its AAAA and SPF records are then left as they are). The IPv6 address used for SPF: the server's when on; none when stored off; and when it only counts as off, the `ip6:` term the SPF record already has for this server stays (`spf_own_ip6`).
+- NS: there are two at the apex, identified by content (`same_host`: case and a trailing dot do not matter). Any that are missing are inserted, a disabled one is switched on; extras are left alone (they surface in `non_standard_extras`).
+- A records: apex, `www`, `mail`, and ns1/ns2 if they are in-zone, via `upsert_single`, when the server's public IPv4 is known; otherwise they stay and a note says so. Reconcile points `mail.<zone>` here also when it names another server, because that is what the mail check asks it for; setting up mail or adding a mailbox leaves such a record alone (`ensure_mail_host_a`).
+- AAAA records, and the SPF `ip6:` term of a zone without mail: what the zone's IPv6 choice means (a mail domain's SPF record is written whole further down). A zone that only counts as off keeps what it has (`removes_ipv6`), so `plan_ipv6` only runs when IPv6 is on or the off was stored. Skipped items go to `non_standard_extras` when IPv6 is on, as does a note when IPv6 is on but the server has no IPv6 address to publish (its AAAA and SPF records are then left as they are). For the SPF record of a mail domain that is `SpfIpv6`: `Add` when on, `Remove` when stored off, `Leave` when it only counts as off.
 - CAA at the apex (`0 issue "letsencrypt.org"`).
-- Mail records, only if this zone has a mail domain configured: MX `mail.<zone>` priority 10; SPF via `format_spf` (skipped when IPv6 is on and there is no address to name, so the `ip6:` term it has stays); DMARC `"v=DMARC1; p=none; rua=mailto:postmaster@<zone>"` at `_dmarc.<zone>`; DKIM `"v=DKIM1; k=rsa; p=<key>"` at `default._domainkey.<zone>` when the key file can be read.
+- Mail records, only if this zone has a mail domain configured: `publish_mail_set`.
 - Finally every record is walked and anything that does not match a known standard slot (`is_standard_record`) is reported in `non_standard_extras` (content truncated to 80 characters). Informational only; left in the database untouched.
 
 ### `mail_domain_exists`
@@ -585,11 +585,20 @@ Reads `DKIM_DIR/<zone>.default.key` and derives the base64 public key with `open
 
 ### `upsert_single`
 
-Upserts a record where (name, type) is unique in the zone: SOA-like, but generalized to A / CAA / MX. Tracks the outcome on the supplied report. A non-CNAME write to a name that is a CNAME is not made and is reported in `non_standard_extras` ("not written: ... is a CNAME"). Updates reset TTL to 3600 and `disabled` to 0.
+Upserts a record where (name, type) is unique in the zone: SOA-like, but generalized to A / CAA / MX. Tracks the outcome on the supplied report. A non-CNAME write to a name that is a CNAME is not made and is reported in `non_standard_extras` ("not written: ... is a CNAME"). An active record that is already right is left alone, whatever else is at the name; otherwise a disabled right one is preferred over changing another. Updates reset TTL to 3600 and `disabled` to 0. `updated_label`: the report names the value that was replaced, `A mail.<zone> (was 203.0.113.9)`, so it can be put back.
+
+### `publish_mail_set`, `plan_mx`, `spf_for_server`
+
+The mail records of a zone, written the same way by Reconcile and by setting up mail (`mail.rs`). What the operator put there stays:
+
+- MX: `mail.<zone>` priority 10 is added only when no active MX names another host. When one does, nothing is written and a note says where mail arrives (`MxPlan::Elsewhere`); both side by side gives a note too.
+- SPF: an existing record gets this server's `ip4:` (and `ip6:`, see `SpfIpv6`) next to what it has, before `all`; a relay's `include:` and other addresses stay. Only a record in the panel's own form (`written_by_the_panel`) has its old address replaced. One that cannot be read is left with a note. Without a record, `format_spf`.
+- DMARC: an existing record stays; otherwise `"v=DMARC1; p=none; rua=mailto:postmaster@<zone>"` at `_dmarc.<zone>`.
+- DKIM: `"v=DKIM1; k=rsa; p=<key>"` at `default._domainkey.<zone>` when there is a key.
 
 ### `upsert_txt_by_prefix`
 
-Upserts a TXT record identified by its content prefix (e.g. `"v=spf1`, `"v=DMARC1`, `"v=DKIM1`). Lets a zone keep other TXT records on the same name (M365 verification tokens, third-party verification, etc.) without the reconcile clobbering them. Skipped (and reported) when the name is a CNAME.
+`wanted` gets the record there is now and says what it should be; `None` leaves it with a note. Upserts a TXT record identified by its content prefix (e.g. `"v=spf1`, `"v=DMARC1`, `"v=DKIM1`). Lets a zone keep other TXT records on the same name (M365 verification tokens, third-party verification, etc.) without the reconcile clobbering them. Skipped (and reported) when the name is a CNAME.
 
 ### `txt_has_prefix`
 
@@ -648,10 +657,6 @@ Finds the longest panel-managed zone that is a suffix of `domain`, walking up on
 
 Makes `fqdn` (in `zone`) answer with this server only: one A record with `ipv4`, no CNAME, and the AAAA the zone's IPv6 choice gives it. Used for the panel's hostname, which the operator explicitly wants here. The old path only added an A, so an existing A to another server stayed next to it (two answers, part of the visits going elsewhere) and a CNAME or an old AAAA kept pointing away. `ipv6s` are this server's own IPv6 addresses (merged with `ipv6_facts(...).own()`). With IPv6 on the name gets one AAAA, for the server's address in effect; switched off it keeps none; in a zone that only counts as off its AAAA for this server stays. When IPv6 is on without an address, or off without the operator's say (`removes_ipv6` false), this server's own AAAA records stay and none is added (`keep_own`). Removed records are logged with the reason (IPv6 off for the zone, with a hint to switch it on on the domain's page, or "the panel's name must point here"). Disabled records that are kept are re-enabled. Returns what changed, for the task log.
 
-### `upsert_record_basic`
-
-Upserts a record by (name, type): a smaller variant of `upsert_single` for callers that do not want to track changes in a `ReconcileResp`. Will not add a non-CNAME record next to a CNAME (warns and returns Ok).
-
 ### `SubdomainRecords` / `ensure_subdomain_records`
 
 `ensure_subdomain_records`: if `domain`'s enclosing zone lives in the panel's PowerDNS database, upsert A/AAAA records pointing at this server. (The doc comment above the enum still described an older bool return: `Ok(true)` when records were written, `Ok(false)` when the zone is external, i.e. caller-managed DNS. The enum replaced it.) `SubdomainRecords` is what it did for a name:
@@ -663,7 +668,7 @@ Upserts a record by (name, type): a smaller variant of `upsert_single` for calle
 - `PointsElsewhere(String)`: an A record already sends the name to other address(es).
 - `IsCname`.
 
-A name the operator pointed at another host stays that way: issuing a certificate here used to rewrite its A record to this server. The AAAA is as the zone's IPv6 choice has it: with IPv6 on the name gets one for this server, unless an AAAA of the operator points elsewhere (`plan_name`); with IPv6 off none is added. Nothing is removed here: certificate renewals run this too, and must not change a zone by themselves.
+A name the operator pointed at another host stays that way, and so do several A records when one of them is this server; an A is only added where there is none. The AAAA is as the zone's IPv6 choice has it: with IPv6 on the name gets one for this server, unless an AAAA of the operator points elsewhere (`plan_name`); with IPv6 off none is added. Nothing is removed here: certificate renewals run this too, and must not change a zone by themselves.
 
 ### `dig_public`
 
@@ -800,10 +805,6 @@ Is IPv6 on for this zone (`ipv6_enabled`), and the stored choice.
 
 A writer that is not the switch itself removes IPv6 records only from a zone switched off by the operator (`stored == Some(false)`). A zone that merely counts as off (no stored choice, no AAAA at its apex) keeps what it has: the update must not change existing zones, and a mail domain whose SPF record lost its `ip6:` term this way would keep sending over IPv6 until the mail routing is built again, and fail SPF meanwhile.
 
-### `spf_own_ip6`
-
-The address of the first `ip6:` term of the SPF record that names this server (`own`), to keep it where a writer must not remove it (parsed with `server_ip::parse_ipv6`, `/128` stripped).
-
 ### `apply_ipv6`
 
 Applies an `Ipv6Plan`: deletes `remove`, then with a target address sets `update` rows to it (enabled) and inserts `add` AAAA records, then rewrites the `spf` records.
@@ -818,7 +819,7 @@ After an A record for `name` was created: when it points at this server and the 
 
 ### `own_addrs` / `own_addrs_from`
 
-This server's addresses, for the record writers, from `server_ip::ipv6_facts` and `ipv4_facts`. `own_v4` is the interface addresses plus the address in effect.
+This server's addresses, for the record writers, from `server_ip::ipv6_facts` and `ipv4_facts`. `own_v4` is the interface addresses plus the address in effect. `own_addrs_moving` adds the address the records may still carry from before a change of the server's IPv6 address (the setting `ipv6.address_in_dns`), so Reconcile and the IPv6 switch replace it too.
 
 ### `own_ipv6s_quick`
 
@@ -872,7 +873,7 @@ Fixtures: `V4` `198.51.100.127`, `V6` `2001:db8:1::1`, `V6B` `2001:db8:1::2` (an
 - `off_removes_every_aaaa_of_this_server_and_nothing_else`: the panel is still told what on would mean; off with no address in effect still knows this server's addresses; on with no address there is nothing to do (an empty plan), and what is there is listed.
 - `duplicates_and_disabled_records_of_this_server_end_up_as_one`: at the apex `V6` (the target) is already there, so the second own address `V6B` next to it goes (`remove`); www's disabled own AAAA is switched on again (`update`) and is listed in `records` as not present.
 - `only_this_servers_ip6_term_comes_and_goes_in_a_hand_edited_spf_record`: on and off round-trip the panel's own record and a hand-edited one (softfail, include, another IPv6 range, an `exp=` modifier); twice on or twice off changes nothing more; without quotes and without any ip term the term goes before `all`; without `all` at the end; the other address of this server is replaced in place and a `/128` counts as it; a term that refuses the address or names a range is the operator's; a record split into strings is read whole and written back in strings of at most 255 bytes; escapes are not guessed at (None).
-- `only_a_zone_switched_off_loses_records_to_writers_other_than_the_switch`: `removes_ipv6` only for a stored off (a zone that only counts as off, with no stored choice, keeps what it has, as does one stored on); `spf_own_ip6` finds the term a writer keeps in any spelling, not a range.
+- `only_a_zone_switched_off_loses_records_to_writers_other_than_the_switch`: `removes_ipv6` only for a stored off (a zone that only counts as off, with no stored choice, keeps what it has, as does one stored on); `spf_for_server` keeps or removes this server's `ip6:` term in any spelling, and never touches a range.
 - `the_spf_record_follows_on_and_off_and_reconcile_can_leave_it_alone`: on adds the term and shows the TXT as not present; the verification TXT next to it is not touched; with `spf = false` (reconcile writes a mail domain's record whole) no edit is planned; off restores the hand-written record; no SPF record means none is made.
 - `a_new_address_moves_the_records_of_a_zone_that_has_ipv6_on`: a zone naming the old address (`V6B`) counts as on; its AAAA records and SPF term move to the new address, and names without an AAAA yet get one.
 

@@ -107,7 +107,10 @@ async fn platform() -> Platform {
 
 pub async fn panel_info() -> PanelInfo {
     let dir = crate::handlers::system::repo_dir();
-    let commit = stdout("git", &["-C", &dir, "rev-parse", "HEAD"]).await.unwrap_or_default();
+    let commit = match crate::handlers::system::installed_commit().await {
+        Some(commit) => commit,
+        None => stdout("git", &["-C", &dir, "rev-parse", "HEAD"]).await.unwrap_or_default(),
+    };
     let dirty = stdout("git", &["-C", &dir, "status", "--porcelain", "--untracked-files=no"]).await.is_some();
     PanelInfo { commit, dirty }
 }
@@ -320,6 +323,22 @@ async fn firewall() -> Value {
     })
 }
 
+async fn stopped_apps() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(mut rd) = tokio::fs::read_dir("/etc/systemd/system").await else { return out };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let unit = e.file_name().to_string_lossy().into_owned();
+        let Some(name) = unit.strip_prefix("vps-app-").and_then(|n| n.strip_suffix(".service")) else { continue };
+        let active = crate::handlers::apps::unit_prop(&unit, "ActiveState").await;
+        let enabled = crate::handlers::apps::unit_prop(&unit, "UnitFileState").await;
+        if crate::transfer::source::stopped_on_purpose(&active, &enabled) {
+            out.push(name.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
 async fn settings() -> Value {
     const PORTABLE: &[&str] = &["MCP_TOKEN", "ADMIN_EMAIL", "ACME_EMAIL", "NETWORK_PUBLIC_URL", "PANEL_HOST"];
     let env = tokio::fs::read_to_string("/etc/vps-panel/.env").await.unwrap_or_default();
@@ -337,6 +356,7 @@ async fn settings() -> Value {
         "env": keys,
         "hostname": stdout("hostname", &[]).await,
         "swaps": swaps.lines().skip(1).collect::<Vec<_>>(),
+        "stopped_apps": stopped_apps().await,
         "swappiness": swappiness.trim().parse::<u32>().ok(),
     })
 }

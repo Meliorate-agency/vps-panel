@@ -18,6 +18,17 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::time::{sleep, Duration};
 
+mod after_update;
+mod folder;
+mod names;
+mod previous;
+
+pub(crate) use after_update::AfterUpdate;
+pub(crate) use folder::{home_for, owner_of_new_app_folder, protect_apps_root, read_plain_file};
+pub(crate) use previous::PreviousVersion;
+
+use folder::PinnedDir;
+
 #[cfg(unix)]
 fn symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(src, dst)
@@ -330,109 +341,123 @@ pub struct GitStatus {
     pub error: Option<String>,
 }
 
+const PAGE_CHECK_LIMIT: Duration = Duration::from_secs(15);
+
 pub async fn git_status(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> AgentResult<Json<GitStatus>> {
-    validate_name(&name)?;
-    let (_, _, source_dir) = lookup_app(&state, &name).await.unwrap_or_default();
-    let git_dir = if source_dir.is_empty() {
-        PathBuf::from(format!("{APPS_BASE_DIR}/{name}/.git"))
-    } else {
-        PathBuf::from(&source_dir).join(".git")
-    };
-    if !git_dir.is_dir() {
-        return Ok(Json(GitStatus {
-            has_repo: false,
-            behind: 0,
-            ahead: 0,
-            current_sha: None,
-            upstream_sha: None,
-            error: None,
-        }));
-    }
-    let dir = git_dir
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    check_git(&state, &name, PAGE_CHECK_LIMIT, false).await.map(Json)
+}
 
-    normalize_checkout_owner(&state.config, &dir).await;
+pub(crate) async fn check_git(
+    state: &AppState,
+    name: &str,
+    limit: Duration,
+    wait_for_first_copy: bool,
+) -> AgentResult<GitStatus> {
+    validate_name(name)?;
+    let managed = lookup_app(state, name).await;
+    let is_managed = managed.is_some();
+    let dir = match managed {
+        Some((_, _, dir)) if !dir.is_empty() => dir,
+        _ => format!("{APPS_BASE_DIR}/{name}"),
+    };
+    let mut status = GitStatus {
+        has_repo: false,
+        behind: 0,
+        ahead: 0,
+        current_sha: None,
+        upstream_sha: None,
+        error: None,
+    };
+    if !std::path::Path::new(&dir).join(".git").is_dir() {
+        return Ok(status);
+    }
+    status.has_repo = true;
+    PinnedDir::open(std::path::Path::new(&dir))?;
+    if is_managed {
+        normalize_checkout_owner(&state.config, &dir).await;
+    }
     let owner = app_git::owner_of(std::path::Path::new(&dir))?;
-    let fetch_err = match fetch_url(&state, &name, owner.as_ref(), &dir).await {
-        None => Some(
-            "no Repository URL: set it on the app page so the panel can check for updates".to_string(),
-        ),
-        Some(url) if check_repo_url(&url).is_err() => check_repo_url(&url).err().map(|e| e.to_string()),
-        Some(url) => {
-            let gid = owner.as_ref().map(|o| o.gid);
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                app_git::update_mirror(&name, &url, gid, None),
-            )
-            .await
-            {
-                Err(_) => Some("git fetch timed out after 15s".to_string()),
-                Ok(Err(e)) => Some(format!("git fetch failed: {e}")),
-                Ok(Ok(mirror)) => {
-                    let synced = async {
-                        app_git::point_origin_at_mirror(owner.as_ref(), &dir, &mirror).await?;
-                        app_git::owner_git(owner.as_ref(), Some(&dir), Some(&mirror), &["fetch", "--quiet", "origin"])
-                            .await
-                    }
-                    .await;
-                    synced.err().map(|e| format!("git fetch failed: {e}"))
-                }
-            }
-        }
+    let owner = owner.as_ref();
+    status.error = if is_managed {
+        fetch_for_check(state, name, owner, &dir, limit, wait_for_first_copy).await
+    } else {
+        Some("the panel does not manage this app, so it does not check for updates".to_string())
     };
 
-    let current_sha = app_git::owner_git(owner.as_ref(), Some(&dir), None, &["rev-parse", "--short", "HEAD"])
+    let short = |out: exec::ExecOutput| out.stdout.trim().to_string();
+    let running = running_commit(name, owner, &dir).await;
+    let running = running.as_deref().unwrap_or("HEAD");
+    status.current_sha = app_git::owner_git(owner, Some(&dir), None, &["rev-parse", "--short", running])
         .await
         .ok()
-        .map(|o| o.stdout.trim().to_string());
-    let upstream_sha = app_git::owner_git(owner.as_ref(), Some(&dir), None, &["rev-parse", "--short", "@{u}"])
+        .map(short);
+    status.upstream_sha = app_git::owner_git(owner, Some(&dir), None, &["rev-parse", "--short", "@{u}"])
         .await
         .ok()
-        .map(|o| o.stdout.trim().to_string());
-
-    if upstream_sha.is_none() {
-        return Ok(Json(GitStatus {
-            has_repo: true,
-            behind: 0,
-            ahead: 0,
-            current_sha,
-            upstream_sha: None,
-            error: Some(
-                "no upstream tracking branch (HEAD doesn't track a remote)".into(),
-            ),
-        }));
+        .map(short);
+    if status.upstream_sha.is_none() {
+        if status.error.is_none() {
+            status.error = Some(match app_git::followed_branch(owner, &dir).await {
+                Some(branch) => format!(
+                    "the repository no longer has the branch {branch} that this app follows - \
+                     bring that branch back in the repository, or delete the app together with its folder \
+                     (save any files it keeps there first) and deploy it again"
+                ),
+                None => "no upstream tracking branch (HEAD doesn't track a remote)".to_string(),
+            });
+        }
+        return Ok(status);
     }
 
-    let count_out = app_git::owner_git(
-        owner.as_ref(),
-        Some(&dir),
-        None,
-        &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
-    )
-    .await;
-    let (ahead, behind) = match count_out {
-        Ok(o) => {
-            let mut parts = o.stdout.split_whitespace();
-            let a = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-            let b = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-            (a, b)
-        }
-        Err(_) => (0, 0),
-    };
+    let range = format!("{running}...@{{u}}");
+    if let Ok(o) =
+        app_git::owner_git(owner, Some(&dir), None, &["rev-list", "--left-right", "--count", &range]).await
+    {
+        let mut parts = o.stdout.split_whitespace().map(|s| s.parse::<u32>().unwrap_or(0));
+        status.ahead = parts.next().unwrap_or(0);
+        status.behind = parts.next().unwrap_or(0);
+    }
+    Ok(status)
+}
 
-    Ok(Json(GitStatus {
-        has_repo: true,
-        behind,
-        ahead,
-        current_sha,
-        upstream_sha,
-        error: fetch_err,
-    }))
+async fn fetch_for_check(
+    state: &AppState,
+    name: &str,
+    owner: Option<&app_git::Owner>,
+    dir: &str,
+    limit: Duration,
+    wait_for_first_copy: bool,
+) -> Option<String> {
+    let Some(url) = fetch_url(state, name, owner, dir).await else {
+        return Some("no Repository URL: set it on the app page so the panel can check for updates".to_string());
+    };
+    if let Err(e) = check_repo_url(&url) {
+        return Some(e.to_string());
+    }
+    let gid = owner.map(|o| o.gid);
+    let mirror = match app_git::update_mirror_within(name, &url, gid, limit, wait_for_first_copy).await {
+        Ok(mirror) => mirror,
+        Err(AgentError::Conflict(still_copying)) => return Some(still_copying),
+        Err(e) => return Some(format!("git fetch failed: {e}")),
+    };
+    let synced = async {
+        app_git::point_origin_at_mirror(owner, dir, &mirror).await?;
+        app_git::owner_git(owner, Some(dir), Some(&mirror), &["fetch", "--quiet", "--prune", "origin"]).await
+    }
+    .await;
+    synced.err().map(|e| format!("git fetch failed: {e}"))
+}
+
+async fn running_commit(name: &str, owner: Option<&app_git::Owner>, dir: &str) -> Option<String> {
+    let commit = if docker_apps::is_docker_app(name) {
+        docker_apps::built_commit(name).await?
+    } else {
+        held_running_commit(&running_commit_file(name)).await?
+    };
+    (app_git::is_commit(&commit) && app_git::has_commit(owner, dir, &commit).await).then_some(commit)
 }
 
 pub async fn get(
@@ -496,9 +521,7 @@ pub async fn create(
     if !is_safe_subdomain(&req.subdomain) {
         return Err(AgentError::Invalid("invalid subdomain".into()));
     }
-    if !(1024..65535).contains(&req.port) {
-        return Err(AgentError::Invalid("port must be in 1024..65535".into()));
-    }
+    check_port(req.port)?;
     validate_source_dir(&req.source_dir)?;
     if !is_unit_path(&req.source_dir) {
         return Err(AgentError::Invalid(
@@ -529,6 +552,7 @@ pub async fn create(
             }
         }
     }
+    names::refuse_taken_name(&state.config.panel_host, &req.name, &req.subdomain).await?;
     refuse_if_app_task_running(&state, &req.name)?;
 
     let task = state.tasks.create(&format!("apps.create:{}", req.name));
@@ -553,6 +577,18 @@ pub async fn create(
     });
 
     Ok(Json(TaskAccepted { task_id }))
+}
+
+fn check_port(port: u16) -> AgentResult<()> {
+    if port < 1024 {
+        return Err(AgentError::Invalid("port must be between 1024 and 65535".into()));
+    }
+    if port == crate::handlers::sites::PANEL_PORT {
+        return Err(AgentError::Invalid(format!(
+            "port {port} is this panel itself; use the port the app listens on"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_source_dir(dir: &str) -> AgentResult<()> {
@@ -625,6 +661,22 @@ async fn run_deploy(
         )));
     }
 
+    let start_command = if do_deploy {
+        let kept = match &req.exec_start {
+            Some(given) => given.clone(),
+            None => existing_exec_start(&unit_path)
+                .await
+                .unwrap_or_else(|| "/usr/bin/npm start".to_string()),
+        };
+        clean_exec_start(&kept)?
+    } else {
+        String::new()
+    };
+    protect_apps_root().await;
+    if PathBuf::from(&req.source_dir).exists() {
+        PinnedDir::open(std::path::Path::new(&req.source_dir))?;
+    }
+
     let mut snapshot = if (do_install || do_build) && PathBuf::from(&req.source_dir).is_dir() {
         Some(ArtifactSnapshot::take(&req.name, &req.source_dir, task).await)
     } else {
@@ -642,107 +694,103 @@ async fn run_deploy(
         pulled?;
     }
     if let Some(snapshot) = &snapshot {
-        if !(do_install && has_lockfile(&req.source_dir)) {
+        if !(do_install && has_lockfile(&req.source_dir).await) {
             snapshot.separate_modules(task).await;
         }
     }
     let staged: AgentResult<()> = async {
-        if do_install {
-            let src = PathBuf::from(&req.source_dir);
-            if !src.is_dir() {
-                return Err(AgentError::Invalid(format!(
-                    "source_dir does not exist: {} - run Pull first",
-                    req.source_dir
-                )));
-            }
-            if cfg.apps_uid != 0 {
-                let _ = exec::run("chown", ["-R", "apps:apps", &req.source_dir]).await;
-            }
-            if src.join("package-lock.json").is_file() {
-                task.log("installing deps (npm ci)");
-                run_npm(
-                    cfg,
-                    &["--prefix", &req.source_dir, "ci", "--no-audit", "--no-fund"],
-                    &[],
-                    task,
-                )
-                .await?;
-            } else if src.join("package.json").is_file() {
-                task.log("installing deps (npm install)");
-                run_npm(
-                    cfg,
-                    &[
-                        "--prefix",
-                        &req.source_dir,
-                        "install",
-                        "--no-audit",
-                        "--no-fund",
-                    ],
-                    &[],
-                    task,
-                )
-                .await?;
-            } else {
-                task.log("no package.json - skipping npm install");
-            }
-            if cfg.apps_uid != 0 {
-                let _ = exec::run("chown", ["-R", "apps:apps", &req.source_dir]).await;
-            }
+        if (do_install || do_build) && !PathBuf::from(&req.source_dir).is_dir() {
+            return Err(AgentError::Invalid(format!(
+                "source_dir does not exist: {} - run Pull first",
+                req.source_dir
+            )));
         }
-
+        if do_install {
+            install_packages(cfg, &req.source_dir, task).await?;
+        }
         if do_build {
-            let src = PathBuf::from(&req.source_dir);
-            if !src.is_dir() {
-                return Err(AgentError::Invalid(format!(
-                    "source_dir does not exist: {} - run Pull first",
-                    req.source_dir
-                )));
-            }
-            let pkg_path = src.join("package.json");
-            let mut has_build = false;
-            if let Ok(body) = tokio::fs::read_to_string(&pkg_path).await {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                    has_build = json
-                        .get("scripts")
-                        .and_then(|s| s.get("build"))
-                        .and_then(|v| v.as_str())
-                        .is_some();
-                }
-            }
-            if has_build {
-                task.log("running npm run build");
-                if cfg.apps_uid != 0 {
-                    let _ = exec::run("chown", ["-R", "apps:apps", &req.source_dir]).await;
-                }
-                let build_env: Vec<(String, String)> = match &req.env {
-                    Some(env) => env.iter().map(|kv| (kv.key.clone(), kv.value.clone())).collect(),
-                    None => build_env_for(&req.name).await,
-                };
-                run_npm(cfg, &["--prefix", &req.source_dir, "run", "build"], &build_env, task).await?;
-                if cfg.apps_uid != 0 {
-                    let _ = exec::run("chown", ["-R", "apps:apps", &req.source_dir]).await;
-                }
-            } else {
-                task.log("no `build` script in package.json - skipping build step");
-            }
+            let build_env: Vec<(String, String)> = match &req.env {
+                Some(env) => env.iter().map(|kv| (kv.key.clone(), kv.value.clone())).collect(),
+                None => build_env_for(&req.name).await,
+            };
+            run_build(cfg, &req.source_dir, &build_env, task).await?;
+        }
+        if do_deploy {
+            check_ready_to_start(req, &unit_name, task).await?;
         }
         Ok(())
     }
     .await;
-    if let Some(snapshot) = &snapshot {
-        match &staged {
-            Ok(()) => snapshot.discard().await,
-            Err(_) => {
-                snapshot.restore(task).await;
-            }
+    if let Err(e) = staged {
+        if let Some(snapshot) = &snapshot {
+            snapshot.restore(task).await;
         }
+        return Err(e);
     }
-    staged?;
-
     if !do_deploy {
+        if let Some(snapshot) = &snapshot {
+            snapshot.discard().await;
+        }
         return Ok(());
     }
 
+    let mut before = PreviousVersion::read(&unit_name, &unit_path, &env_path, &[]).await;
+    let mut keep_unit = before.existed;
+    let live: AgentResult<()> = async {
+        before.wrote_env(write_deploy_env(cfg, req.env.as_deref(), false, true, &env_path, task).await?);
+        task.log(format!("writing systemd unit {}", unit_path.display()));
+        let unit_body = AppServiceTemplate {
+            name: &req.name,
+            working_dir: &req.source_dir,
+            exec_start: &start_command,
+            user: "apps",
+            env_file: env_path.to_str().unwrap(),
+            port: req.port,
+        }
+        .render()
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("askama: {e}")))?;
+        fs_atomic::write(&unit_path, unit_body.as_bytes(), 0o644).await?;
+
+        task.log("systemctl daemon-reload");
+        exec::run("systemctl", ["daemon-reload"]).await?;
+        task.log(format!("systemctl enable + restart {unit_name}"));
+        let _ = exec::run("systemctl", ["enable", &unit_name]).await;
+        if let Some(snapshot) = &snapshot {
+            snapshot.mark_restarted().await;
+        }
+        app_systemctl(&["restart"], &unit_name).await?;
+        keep_unit = true;
+
+        task.log(format!(
+            "waiting up to {}s for the app to bind 127.0.0.1:{}, then {APP_STABLE_SECS}s to confirm it stays up",
+            BIND_WAIT.as_secs(),
+            req.port
+        ));
+        if let Err(reason) = verify_app_up(&unit_name, req.port, BIND_WAIT).await {
+            task.log(format!("=== {reason} ==="));
+            log_journal_tail(&unit_name, 80, task).await;
+            return Err(AgentError::Conflict(format!("{reason}. See the journal lines above for why")));
+        }
+        keep_unit = before.existed;
+        publish_vhost(cfg, acme_email, req, task).await
+    }
+    .await;
+    if let Err(e) = live {
+        return Err(before.undo_deploy(e, req.port, keep_unit, snapshot.as_ref(), task).await);
+    }
+    if let Some(snapshot) = &snapshot {
+        snapshot.discard().await;
+    }
+    forget_running_commit(&req.name).await;
+    drop_stale_app_vhosts(&req.name, &req.subdomain).await;
+    Ok(())
+}
+
+async fn check_ready_to_start(
+    req: &CreateApp,
+    unit_name: &str,
+    task: &crate::ipc::tasks::TaskHandle,
+) -> AgentResult<()> {
     task.log(format!("validating source dir {}", req.source_dir));
     if !PathBuf::from(&req.source_dir).is_dir() {
         return Err(AgentError::Invalid(format!(
@@ -750,73 +798,18 @@ async fn run_deploy(
             req.source_dir
         )));
     }
-
-    if port_held_by_other(req.port, &unit_name).await {
+    if port_held_by_other(req.port, unit_name).await {
         return Err(AgentError::Conflict(format!(
             "port {} is in use by something other than {unit_name}",
             req.port
         )));
     }
-
     if !req.skip_dns_check {
         task.log(format!("checking DNS for {}", req.subdomain));
         if let Err(e) = dns_resolves_locally(&req.subdomain).await {
             task.log(format!("dns check warning: {e} (continuing)"));
         }
     }
-
-    write_deploy_env(cfg, req.env.as_deref(), false, true, &env_path, task).await?;
-    let exec_start = match &req.exec_start {
-        Some(s) => s.clone(),
-        None => existing_exec_start(&unit_path)
-            .await
-            .unwrap_or_else(|| "/usr/bin/npm start".to_string()),
-    };
-    let exec_start = clean_exec_start(&exec_start)?;
-
-    let unit_existed = unit_path.exists();
-    task.log(format!("writing systemd unit {}", unit_path.display()));
-    let unit_body = AppServiceTemplate {
-        name: &req.name,
-        working_dir: &req.source_dir,
-        exec_start: &exec_start,
-        user: "apps",
-        env_file: env_path.to_str().unwrap(),
-        port: req.port,
-    }
-    .render()
-    .map_err(|e| AgentError::Other(anyhow::anyhow!("askama: {e}")))?;
-    fs_atomic::write(&unit_path, unit_body.as_bytes(), 0o644).await?;
-
-    task.log("systemctl daemon-reload");
-    exec::run("systemctl", ["daemon-reload"]).await?;
-    task.log(format!("systemctl enable + restart {unit_name}"));
-    let _ = exec::run("systemctl", ["enable", &unit_name]).await;
-    if let Err(e) = app_systemctl(&["restart"], &unit_name).await {
-        if !unit_existed {
-            rollback_unit(&unit_path).await;
-        }
-        return Err(e);
-    }
-
-    const PORT_WAIT_SECS: u64 = 45;
-    task.log(format!(
-        "waiting up to {PORT_WAIT_SECS}s for the app to bind 127.0.0.1:{}, then {APP_STABLE_SECS}s to confirm it stays up",
-        req.port
-    ));
-    if let Err(reason) = verify_app_up(&unit_name, req.port, Duration::from_secs(PORT_WAIT_SECS)).await {
-        task.log(format!("=== {reason} ==="));
-        log_journal_tail(&unit_name, 80, task).await;
-        let _ = exec::run("systemctl", ["disable", "--now", &unit_name]).await;
-        return Err(AgentError::Conflict(format!(
-            "{reason}. See the journal lines above for why. The systemd unit is left installed at {} \
-             (stopped and disabled) so you can `systemctl status {unit_name}` or re-run Deploy after fixing.",
-            unit_path.display(),
-        )));
-    }
-
-    publish_vhost(cfg, acme_email, req, &unit_name, &unit_path, unit_existed, task).await?;
-    drop_stale_app_vhosts(&req.name, &req.subdomain).await;
     Ok(())
 }
 
@@ -849,12 +842,16 @@ pub(crate) async fn write_deploy_env(
     kept_is_for_systemd: bool,
     env_path: &std::path::Path,
     task: &crate::ipc::tasks::TaskHandle,
-) -> AgentResult<()> {
+) -> AgentResult<Option<Vec<u8>>> {
+    let _guard = crate::handlers::agent_env::env_lock().await;
+    let mut written = None;
     match env {
         Some(env) => {
             task.log(format!("writing env file {}", env_path.display()));
             fs_atomic::ensure_dir(env_path.parent().unwrap(), 0o750).await?;
-            fs_atomic::write(env_path, render_app_env(env, docker).as_bytes(), 0o640).await?;
+            let body = render_app_env(env, docker);
+            fs_atomic::write(env_path, body.as_bytes(), 0o640).await?;
+            written = Some(body.into_bytes());
         }
         None if env_path.exists() && docker && kept_is_for_systemd => {
             let body = tokio::fs::read_to_string(env_path).await.map_err(AgentError::Io)?;
@@ -867,6 +864,7 @@ pub(crate) async fn write_deploy_env(
                     env_path.display()
                 ));
                 fs_atomic::write(env_path, for_docker.as_bytes(), 0o640).await?;
+                written = Some(for_docker.into_bytes());
             }
         }
         None if env_path.exists() => {
@@ -876,112 +874,97 @@ pub(crate) async fn write_deploy_env(
             task.log(format!("writing an empty env file {}", env_path.display()));
             fs_atomic::ensure_dir(env_path.parent().unwrap(), 0o750).await?;
             fs_atomic::write(env_path, b"", 0o640).await?;
+            written = Some(Vec::new());
         }
     }
     if cfg.apps_uid != 0 {
         let _ = fs_atomic::chown_blocking(env_path, 0, cfg.apps_gid);
     }
-    Ok(())
+    Ok(written)
 }
 
 pub(crate) async fn publish_vhost(
     cfg: &crate::config::Config,
     acme_email: &str,
     req: &CreateApp,
-    unit_name: &str,
-    unit_path: &std::path::Path,
-    unit_existed: bool,
     task: &crate::ipc::tasks::TaskHandle,
 ) -> AgentResult<()> {
+    names::refuse_taken_name(&cfg.panel_host, &req.name, &req.subdomain).await?;
     let vhost_path = PathBuf::from(format!("/etc/nginx/sites-available/{}", req.subdomain));
-    let vhost_link = PathBuf::from(format!("/etc/nginx/sites-enabled/{}", req.subdomain));
-
-    let site_vhost = PathBuf::from(format!(
-        "/etc/nginx/sites-available/site-{}",
-        req.subdomain
-    ));
-    let site_owns_slot = site_vhost.exists();
-    let cert_path = format!("/etc/vps-panel/certs/{}/fullchain.pem", req.subdomain);
-    let key_path = format!("/etc/vps-panel/certs/{}/privkey.pem", req.subdomain);
-    let acme_webroot = crate::nginx_template::ACME_WEBROOT;
-    let cert_exists = std::path::Path::new(&cert_path).exists();
-
-    if site_owns_slot {
+    let site_vhost = PathBuf::from(format!("/etc/nginx/sites-available/site-{}", req.subdomain));
+    if site_vhost.exists() {
         task.log(format!(
-            "skipping app vhost — site already serves {} ({})",
+            "skipping app vhost - site already serves {} ({})",
             req.subdomain,
             site_vhost.display()
         ));
-    } else {
-        task.log(format!("writing nginx vhost {}", vhost_path.display()));
-        let vhost_body = AppVhostTemplate {
+        return Ok(());
+    }
+    let cert_path = format!("/etc/vps-panel/certs/{}/fullchain.pem", req.subdomain);
+    let key_path = format!("/etc/vps-panel/certs/{}/privkey.pem", req.subdomain);
+    let cert_exists = std::path::Path::new(&cert_path).exists();
+    let vhost_body = |ssl_enabled: bool| {
+        AppVhostTemplate {
             name: &req.name,
             server_name: &req.subdomain,
             upstream_port: req.port,
-            ssl_enabled: cert_exists,
+            ssl_enabled,
             cert_path: &cert_path,
             key_path: &key_path,
-            acme_webroot,
+            acme_webroot: crate::nginx_template::ACME_WEBROOT,
         }
         .render()
-        .map_err(|e| AgentError::Other(anyhow::anyhow!("askama: {e}")))?;
-        let previous_vhost = tokio::fs::read(&vhost_path).await.ok();
-        let link_existed = vhost_link.exists();
-        fs_atomic::write(&vhost_path, vhost_body.as_bytes(), 0o644).await?;
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("askama: {e}")))
+    };
 
-        if !link_existed {
-            symlink(&vhost_path, &vhost_link).map_err(AgentError::Io)?;
-        }
-
-        task.log("nginx -t");
-        if let Err(e) = nginx_handler::test_config().await {
-            let restored = match (&previous_vhost, link_existed) {
-                (Some(body), true) => fs_atomic::write(&vhost_path, body, 0o644).await.is_ok(),
-                _ => false,
-            };
-            if restored && unit_existed {
-                task.log("nginx refused the configuration: the previous vhost is back and the app keeps running");
-                return Err(e);
-            }
-            if !restored {
-                let _ = std::fs::remove_file(&vhost_link);
-                let _ = std::fs::remove_file(&vhost_path);
-            }
-            let _ = exec::run("systemctl", ["stop", unit_name]).await;
-            let _ = exec::run("systemctl", ["disable", unit_name]).await;
-            if !unit_existed {
-                rollback_unit(unit_path).await;
-            }
-            return Err(e);
-        }
-        task.log("systemctl reload nginx");
-        exec::run("systemctl", ["reload", "nginx"]).await?;
+    task.log(format!("writing nginx vhost {}", vhost_path.display()));
+    if let Err(e) = put_vhost(&req.subdomain, &vhost_body(cert_exists)?).await {
+        task.log("nginx did not take the new configuration, so it was removed again");
+        return Err(e);
     }
 
-    if req.issue_ssl && !cert_exists && !site_owns_slot {
+    if req.issue_ssl && !cert_exists {
         task.log("issuing SSL via instant-acme");
         if let Err(e) = crate::handlers::ssl::issue_for(cfg, acme_email, &req.subdomain, task).await {
             task.log(format!("ssl issuance failed: {e} (vhost remains on HTTP)"));
         } else {
             task.log("rewriting vhost with SSL enabled");
-            let vhost_body = AppVhostTemplate {
-                name: &req.name,
-                server_name: &req.subdomain,
-                upstream_port: req.port,
-                ssl_enabled: true,
-                cert_path: &cert_path,
-                key_path: &key_path,
-                acme_webroot,
+            if let Err(e) = put_vhost(&req.subdomain, &vhost_body(true)?).await {
+                task.log(format!("nginx did not take the HTTPS configuration: {e} (vhost remains on HTTP)"));
             }
-            .render()
-            .map_err(|e| AgentError::Other(anyhow::anyhow!("askama: {e}")))?;
-            fs_atomic::write(&vhost_path, vhost_body.as_bytes(), 0o644).await?;
-            nginx_handler::test_config().await?;
-            exec::run("systemctl", ["reload", "nginx"]).await?;
         }
     }
 
     Ok(())
+}
+
+async fn put_vhost(subdomain: &str, body: &str) -> AgentResult<()> {
+    let vhost = PathBuf::from(format!("/etc/nginx/sites-available/{subdomain}"));
+    let link = PathBuf::from(format!("/etc/nginx/sites-enabled/{subdomain}"));
+    let previous = tokio::fs::read(&vhost).await.ok();
+    let link_existed = tokio::fs::symlink_metadata(&link).await.is_ok();
+    let taken = async {
+        fs_atomic::write(&vhost, body.as_bytes(), 0o644).await?;
+        if !link_existed {
+            symlink(&vhost, &link).map_err(AgentError::Io)?;
+        }
+        nginx_handler::test_config().await?;
+        exec::run("systemctl", ["reload", "nginx"]).await.map(|_| ())
+    }
+    .await;
+    if taken.is_err() {
+        if !link_existed {
+            let _ = fs_atomic::remove_if_exists(&link).await;
+        }
+        let _ = match &previous {
+            Some(body) => fs_atomic::write(&vhost, body, 0o644).await,
+            None => fs_atomic::remove_if_exists(&vhost).await,
+        };
+        if nginx_handler::test_config().await.is_ok() {
+            let _ = exec::run("systemctl", ["reload", "nginx"]).await;
+        }
+    }
+    taken
 }
 
 pub(crate) async fn pull_source(
@@ -1007,8 +990,10 @@ pub(crate) async fn pull_source(
             .await?;
         if is_existing_clone {
             app_git::point_origin_at_mirror(owner.as_ref(), source_dir, &mirror).await?;
+            drop_own_lockfile(source_dir, task).await;
             task.log(format!(
-                "pulling latest from {repo_url} into {}",
+                "pulling latest from {} into {}",
+                app_git::shown_url(repo_url),
                 src.display()
             ));
             app_git::owner_git_logged(
@@ -1029,13 +1014,13 @@ pub(crate) async fn pull_source(
                     )));
                 }
             } else {
-                tokio::fs::create_dir_all(&src).await.map_err(AgentError::Io)?;
+                fs_atomic::ensure_dir(&src, 0o755).await?;
             }
             if cfg.apps_uid != 0 {
                 fs_atomic::chown_blocking(&src, cfg.apps_uid, cfg.apps_gid)?;
             }
             app_git::trust_mirror(owner.as_ref(), &mirror).await?;
-            task.log(format!("cloning {repo_url} into {}", src.display()));
+            task.log(format!("cloning {} into {}", app_git::shown_url(repo_url), src.display()));
             app_git::owner_git_logged(
                 owner.as_ref(),
                 None,
@@ -1045,9 +1030,7 @@ pub(crate) async fn pull_source(
             )
             .await?;
         }
-        if cfg.apps_uid != 0 {
-            let _ = exec::run("chown", ["-R", "apps:apps", source_dir]).await;
-        }
+        give_to_apps(cfg, source_dir).await?;
     } else if required {
         return Err(AgentError::Invalid(
             "pull step requires a repo_url".into(),
@@ -1062,7 +1045,8 @@ pub(crate) async fn pull_source(
 fn check_repo_url(repo_url: &str) -> AgentResult<()> {
     if !is_safe_git_url(repo_url) {
         return Err(AgentError::Invalid(format!(
-            "refusing repo URL {repo_url:?} - must be https://… or git@…:…"
+            "refusing repo URL {:?} - must be https://… or git@…:…",
+            app_git::shown_url(repo_url)
         )));
     }
     if let Some(misuse_hint) = misused_alias_hint(repo_url) {
@@ -1123,31 +1107,37 @@ fn is_safe_git_url(url: &str) -> bool {
 }
 
 const NPM_STEP_LIMIT: Duration = Duration::from_secs(docker_apps::BUILD_TIMEOUT_SECS);
+const STEP_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-async fn stream_subprocess<S, I>(
-    cmd: &str,
-    args: I,
-    what: &str,
-    limit: Duration,
+async fn run_npm(
+    cfg: &crate::config::Config,
+    source_dir: &str,
+    args: &[&str],
+    app_env: &[(String, String)],
     task: &crate::ipc::tasks::TaskHandle,
-) -> AgentResult<()>
-where
-    S: AsRef<std::ffi::OsStr>,
-    I: IntoIterator<Item = S>,
-{
-    let ended = exec::run_streaming_limited(cmd, args, Vec::<(&str, &str)>::new(), limit, |line| {
-        task.log(line.to_string());
-    })
-    .await?;
+) -> AgentResult<()> {
+    let what = format!("npm {}", npm_step_name(args));
+    let argv: Vec<String> = std::iter::once("npm").chain(args.iter().copied()).map(str::to_string).collect();
+    let app_env = app_env.iter().filter(|(key, _)| is_valid_env_key(key)).cloned();
+    let log = |line: &str| task.log(line.to_string());
+    let ended = if cfg.apps_uid == 0 {
+        let script = ["-c", r#"umask 022; exec "$@""#, "sh"].map(str::to_string);
+        exec::run_streaming_limited("sh", script.iter().chain(&argv), app_env, NPM_STEP_LIMIT, log).await?
+    } else {
+        let mut envs = step_env(cfg.apps_uid);
+        envs.extend(app_env);
+        let dir = std::path::Path::new(source_dir);
+        exec::run_streaming_as_user(&argv, &envs, dir, (cfg.apps_uid, cfg.apps_gid), NPM_STEP_LIMIT, log).await?
+    };
     match ended {
         exec::Ended::Exited(0) => Ok(()),
         exec::Ended::Exited(code) => Err(AgentError::Subprocess {
-            cmd: cmd.to_string(),
+            cmd: "npm".to_string(),
             code,
-            stderr: format!("{cmd} exited with code {code} (see task log above)"),
+            stderr: format!("{what} exited with code {code} (see task log above)"),
         }),
         exec::Ended::TimedOut => {
-            let minutes = limit.as_secs() / 60;
+            let minutes = NPM_STEP_LIMIT.as_secs() / 60;
             task.log(format!(
                 "=== {what} was still running after {minutes} minutes and was stopped ==="
             ));
@@ -1159,40 +1149,21 @@ where
     }
 }
 
-fn shell_quote(s: &str) -> String {
-    let escaped = s.replace('\'', "'\\''");
-    format!("'{escaped}'")
-}
-
-async fn run_npm(
-    cfg: &crate::config::Config,
-    args: &[&str],
-    envs: &[(String, String)],
-    task: &crate::ipc::tasks::TaskHandle,
-) -> AgentResult<()> {
-    let mut script = String::from("umask 022");
-    for (key, value) in envs {
-        if is_valid_env_key(key) {
-            script.push_str(&format!(" && export {key}={}", shell_quote(value)));
-        }
-    }
-    script.push_str(" && exec npm");
-    for arg in args {
-        script.push(' ');
-        script.push_str(&shell_quote(arg));
-    }
-    let what = format!("npm {}", npm_step_name(args));
-    if cfg.apps_uid == 0 {
-        return stream_subprocess("sh", ["-c", script.as_str()], &what, NPM_STEP_LIMIT, task).await;
-    }
-    stream_subprocess(
-        "sudo",
-        ["-u", "apps", "-H", "sh", "-c", script.as_str()],
-        &what,
-        NPM_STEP_LIMIT,
-        task,
-    )
-    .await
+fn step_env(uid: u32) -> Vec<(String, String)> {
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)).ok().flatten();
+    let (name, home) = user.map_or(("apps".to_string(), APPS_BASE_DIR.to_string()), |u| {
+        (u.name, u.dir.display().to_string())
+    });
+    [
+        ("PATH", STEP_PATH.to_string()),
+        ("LANG", "C.UTF-8".to_string()),
+        ("TERM", "dumb".to_string()),
+        ("HOME", home_for(&home)),
+        ("USER", name.clone()),
+        ("LOGNAME", name),
+    ]
+    .map(|(key, value)| (key.to_string(), value))
+    .to_vec()
 }
 
 fn npm_step_name(args: &[&str]) -> String {
@@ -1229,6 +1200,8 @@ StartLimitBurst=5
 ";
 
 pub async fn ensure_app_unit_defaults() {
+    protect_apps_root().await;
+    app_git::take_logins_out_of_mirrors().await;
     let current = tokio::fs::read_to_string(APP_UNIT_DROPIN).await.ok();
     if current.as_deref() == Some(APP_UNIT_DROPIN_BODY) {
         return;
@@ -1266,6 +1239,15 @@ async fn unit_restarts(unit: &str) -> u64 {
 }
 
 const APP_STABLE_SECS: u64 = 10;
+const BIND_WAIT: Duration = Duration::from_secs(45);
+
+pub(crate) async fn meant_to_run(unit: &str) -> bool {
+    unit_prop(unit, "UnitFileState").await.starts_with("enabled") || is_up(unit).await
+}
+
+async fn is_up(unit: &str) -> bool {
+    matches!(unit_prop(unit, "ActiveState").await.as_str(), "active" | "activating" | "reloading")
+}
 
 async fn verify_app_up(unit: &str, port: u16, bind_wait: Duration) -> Result<(), String> {
     verify_unit_up(unit, port, bind_wait, Readiness::Listening).await
@@ -1362,11 +1344,13 @@ const BUILD_SNAPSHOT_BASE: &str = "/var/lib/vps-panel/build-snapshots";
 const SNAPSHOT_COMPLETE: &str = ".complete";
 const SNAPSHOT_COMMIT: &str = ".commit";
 const SNAPSHOT_RESTARTED: &str = ".restarted";
+const RUNNING_COMMITS: &str = ".running";
 const LINKED_ARTIFACT: &str = "node_modules";
 const DISK_HEADROOM: u64 = 512 * 1024 * 1024;
 
 pub(crate) struct ArtifactSnapshot {
     source_dir: PathBuf,
+    live: Option<PinnedDir>,
     dir: PathBuf,
     names: Vec<&'static str>,
     commit: Option<String>,
@@ -1384,22 +1368,54 @@ impl Restored {
     }
 }
 
-fn has_lockfile(source_dir: &str) -> bool {
-    std::path::Path::new(source_dir).join("package-lock.json").is_file()
+const LOCKFILE: &str = "package-lock.json";
+
+async fn has_lockfile(source_dir: &str) -> bool {
+    std::path::Path::new(source_dir).join(LOCKFILE).is_file()
+        && app_git::tracks_file(source_dir, LOCKFILE).await != Some(false)
 }
 
-async fn artifact_parts(dir: &std::path::Path) -> AgentResult<Option<Vec<PathBuf>>> {
+async fn drop_own_lockfile(source_dir: &str, task: &crate::ipc::tasks::TaskHandle) {
+    if !std::path::Path::new(source_dir).join(LOCKFILE).is_file()
+        || app_git::tracks_file(source_dir, LOCKFILE).await != Some(false)
+    {
+        return;
+    }
+    let Ok(dir) = PinnedDir::open(std::path::Path::new(source_dir)) else {
+        return;
+    };
+    if tokio::fs::remove_file(dir.join(LOCKFILE)).await.is_ok() {
+        task.log(format!("removed a {LOCKFILE} that an earlier install made and the repository does not have"));
+    }
+}
+
+fn running_commit_file(name: &str) -> PathBuf {
+    PathBuf::from(format!("{BUILD_SNAPSHOT_BASE}/{RUNNING_COMMITS}/{name}"))
+}
+
+async fn held_running_commit(file: &std::path::Path) -> Option<String> {
+    let commit = tokio::fs::read_to_string(file).await.ok()?;
+    let commit = commit.trim();
+    app_git::is_commit(commit).then(|| commit.to_string())
+}
+
+async fn forget_running_commit(name: &str) {
+    let _ = fs_atomic::remove_if_exists(&running_commit_file(name)).await;
+}
+
+async fn artifact_parts(dir: &std::path::Path) -> AgentResult<Option<(PinnedDir, Vec<PathBuf>)>> {
     if !dir.ends_with(".next") {
         return Ok(None);
     }
     let mut parts = Vec::new();
-    let mut entries = tokio::fs::read_dir(dir).await?;
+    let pinned = PinnedDir::open(dir)?;
+    let mut entries = tokio::fs::read_dir(pinned.join(".")).await?;
     while let Some(entry) = entries.next_entry().await? {
         if entry.file_name() != "cache" {
             parts.push(entry.path());
         }
     }
-    Ok(Some(parts))
+    Ok(Some((pinned, parts)))
 }
 
 async fn fits_on_disk(paths: &[PathBuf], target: &std::path::Path) -> bool {
@@ -1420,7 +1436,7 @@ async fn fits_on_disk(paths: &[PathBuf], target: &std::path::Path) -> bool {
 
 async fn copy_artifact(live: &std::path::Path, saved: &std::path::Path) -> AgentResult<bool> {
     let parts = artifact_parts(live).await?;
-    let sources = parts.clone().unwrap_or_else(|| vec![live.to_path_buf()]);
+    let sources = parts.as_ref().map_or_else(|| vec![live.to_path_buf()], |(_, parts)| parts.clone());
     let room = saved.parent().unwrap_or(saved);
     if !sources.is_empty() && !fits_on_disk(&sources, room).await {
         return Ok(false);
@@ -1465,11 +1481,20 @@ impl ArtifactSnapshot {
     }
 
     async fn take_in(dir: PathBuf, source_dir: &str, task: &crate::ipc::tasks::TaskHandle) -> Self {
+        let source = PathBuf::from(source_dir);
+        let live = PinnedDir::open(&source);
+        if let Err(e) = &live {
+            task.log(format!("could not save the current build ({e}); a failed build cannot be undone"));
+        }
         let mut snap = ArtifactSnapshot {
-            source_dir: PathBuf::from(source_dir),
+            source_dir: source,
+            live: live.ok(),
             dir: dir.clone(),
             names: Vec::new(),
             commit: None,
+        };
+        let Some(pinned) = snap.live.clone() else {
+            return snap;
         };
         snap.recover_interrupted(task).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1478,7 +1503,7 @@ impl ArtifactSnapshot {
             return snap;
         }
         for name in RUNTIME_ARTIFACT_DIRS {
-            let live = snap.source_dir.join(name);
+            let live = pinned.join(name);
             let is_dir = tokio::fs::symlink_metadata(&live)
                 .await
                 .map(|m| m.is_dir())
@@ -1492,7 +1517,7 @@ impl ArtifactSnapshot {
                     let _ = tokio::fs::remove_dir_all(dir.join(name)).await;
                     task.log(format!(
                         "could not save {} ({e}); a failed build cannot restore it",
-                        live.display()
+                        snap.source_dir.join(name).display()
                     ));
                 }
             }
@@ -1599,13 +1624,21 @@ impl ArtifactSnapshot {
 
     pub(crate) async fn restore(&self, task: &crate::ipc::tasks::TaskHandle) -> Restored {
         let _ = tokio::fs::remove_file(self.dir.join(SNAPSHOT_RESTARTED)).await;
+        let Some(pinned) = self.live.as_ref().filter(|dir| dir.still_in_place()) else {
+            task.log(format!(
+                "{} is not the folder the build was saved from any more, so nothing was put back in it",
+                self.source_dir.display()
+            ));
+            return Restored { build: false, checkout: app_git::Rollback::Stuck };
+        };
         let mut ok = true;
         let mut cleared = Vec::new();
         for name in &self.names {
-            let live = self.source_dir.join(name);
+            let live = pinned.join(name);
             if tokio::fs::symlink_metadata(&live).await.is_ok() {
                 if let Err(e) = tokio::fs::remove_dir_all(&live).await {
-                    task.log(format!("could not remove the failed {}: {e}", live.display()));
+                    let shown = self.source_dir.join(name);
+                    task.log(format!("could not remove the failed {}: {e}", shown.display()));
                     ok = false;
                     continue;
                 }
@@ -1614,11 +1647,14 @@ impl ArtifactSnapshot {
         }
         let checkout =
             app_git::roll_back(&self.source_dir.to_string_lossy(), self.commit.as_deref(), task).await;
+        if checkout == app_git::Rollback::Stuck {
+            self.remember_running_commit().await;
+        }
         for name in cleared {
-            let (saved, live) = (self.dir.join(name), self.source_dir.join(name));
-            let shown = live.display().to_string();
+            let (saved, live) = (self.dir.join(name), pinned.join(name));
+            let shown = self.source_dir.join(name).display().to_string();
             let _ = tokio::fs::remove_dir_all(&live).await;
-            let moved = tokio::task::spawn_blocking(move || crate::snapshot::import::move_path(&saved, &live)).await;
+            let moved = tokio::task::spawn_blocking(move || folder::put_in_place(&saved, &live)).await;
             if let Err(e) = moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
                 task.log(format!("could not restore {shown}: {e}"));
                 ok = false;
@@ -1637,6 +1673,16 @@ impl ArtifactSnapshot {
         Restored { build: ok, checkout }
     }
 
+    async fn remember_running_commit(&self) {
+        let (Some(commit), Some(base), Some(app)) = (&self.commit, self.dir.parent(), self.dir.file_name()) else {
+            return;
+        };
+        let file = base.join(RUNNING_COMMITS).join(app);
+        if held_running_commit(&file).await.is_none() {
+            let _ = fs_atomic::write(&file, commit.as_bytes(), 0o600).await;
+        }
+    }
+
     pub(crate) async fn discard(&self) {
         let _ = tokio::fs::remove_dir_all(&self.dir).await;
     }
@@ -1645,8 +1691,10 @@ impl ArtifactSnapshot {
         if !dir.join(SNAPSHOT_COMPLETE).is_file() || !PathBuf::from(source_dir).is_dir() {
             return None;
         }
+        let pinned = PinnedDir::open(std::path::Path::new(source_dir)).ok()?;
         let mut snap = ArtifactSnapshot {
             source_dir: PathBuf::from(source_dir),
+            live: Some(pinned.clone()),
             commit: Self::held_commit(&dir).await,
             dir,
             names: Vec::new(),
@@ -1658,7 +1706,7 @@ impl ArtifactSnapshot {
                 continue;
             }
             snap.names.push(name);
-            broken |= artifact_is_broken(name, &saved, &snap.source_dir.join(name)).await;
+            broken |= artifact_is_broken(name, &saved, &pinned.join(name)).await;
         }
         broken.then_some(snap)
     }
@@ -1777,6 +1825,12 @@ pub async fn source_state(
     }))
 }
 
+#[derive(Serialize)]
+pub struct DeleteResp {
+    pub ok: bool,
+    pub folder_kept: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 pub struct DeleteQuery {
     #[serde(default)]
@@ -1787,7 +1841,7 @@ pub async fn delete(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Query(q): Query<DeleteQuery>,
-) -> AgentResult<Json<OkResponse>> {
+) -> AgentResult<Json<DeleteResp>> {
     validate_name(&name)?;
     if let Some((what, id)) = running_app_task(&state, &name) {
         return Err(AgentError::Conflict(format!(
@@ -1804,6 +1858,7 @@ pub async fn delete(
     let _ = fs_atomic::remove_if_exists(&unit_path).await;
     let env_path = PathBuf::from(format!("/etc/vps-panel/apps/{name}.env"));
     let _ = fs_atomic::remove_if_exists(&env_path).await;
+    remove_env_backups(std::path::Path::new("/etc/vps-panel/apps/env-backups"), &name).await;
 
     if !subdomain.is_empty() {
         remove_app_vhost(&name, &subdomain).await;
@@ -1814,25 +1869,52 @@ pub async fn delete(
     if let Some(spec) = &docker {
         docker_apps::remove_app(&name, spec, q.wipe).await;
         if spec.build.is_none() {
-            return Ok(Json(OkResponse::default()));
+            return Ok(Json(DeleteResp { ok: true, folder_kept: None }));
         }
     }
 
     app_git::remove_mirror(&name).await;
     let _ = tokio::fs::remove_dir_all(format!("{BUILD_SNAPSHOT_BASE}/{name}")).await;
+    forget_running_commit(&name).await;
 
+    let mut folder_kept = None;
     if q.wipe {
         let dir = if !source_dir.is_empty() {
             source_dir
         } else {
             format!("{APPS_BASE_DIR}/{name}")
         };
-        if is_wipeable_app_dir(&dir) && PathBuf::from(&dir).is_dir() {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
+        if PathBuf::from(&dir).is_dir() {
+            folder_kept = wipe_app_dir(&dir).await.err().map(|e| e.to_string());
         }
     }
 
-    Ok(Json(OkResponse::default()))
+    Ok(Json(DeleteResp { ok: true, folder_kept }))
+}
+
+async fn wipe_app_dir(dir: &str) -> AgentResult<()> {
+    if !is_wipeable_app_dir(dir) {
+        return Err(AgentError::Invalid(format!(
+            "{dir} is not inside {APPS_BASE_DIR}, and the panel only removes folders from there"
+        )));
+    }
+    folder::remove_folder(std::path::Path::new(dir)).await
+}
+
+async fn remove_env_backups(dir: &std::path::Path, name: &str) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let prefix = format!("{name}.env.");
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let own = file
+            .strip_prefix(&prefix)
+            .is_some_and(|stamp| !stamp.is_empty() && stamp.chars().all(|c| c.is_ascii_alphanumeric()));
+        if own {
+            let _ = fs_atomic::remove_if_exists(&entry.path()).await;
+        }
+    }
 }
 
 fn is_wipeable_app_dir(dir: &str) -> bool {
@@ -1851,12 +1933,14 @@ pub async fn start(
     validate_name(&name)?;
     ensure_has_slot(&state, &name).await?;
     app_systemctl(&["enable", "--now"], &format!("{VPS_APP_PREFIX}{name}.service")).await?;
+    crate::transfer::source::switched_by_a_person(&name).await;
     Ok(Json(OkResponse::default()))
 }
 
 pub async fn stop(Path(name): Path<String>) -> AgentResult<Json<OkResponse>> {
     validate_name(&name)?;
     exec::run("systemctl", ["disable", "--now", &format!("{VPS_APP_PREFIX}{name}.service")]).await?;
+    crate::transfer::source::switched_by_a_person(&name).await;
     Ok(Json(OkResponse::default()))
 }
 
@@ -1881,7 +1965,7 @@ pub async fn update(
     if let Some(task_id) = super::app_update_queue::join(&state, &name)? {
         return Ok(Json(TaskAccepted { task_id }));
     }
-    let job = prepare_update(&state, &name).await?;
+    let job = prepare_update(&state, &name, true).await?;
     let task = state.tasks.create(&format!("apps.update:{name}"));
     let task_id = task.id.clone();
     tokio::spawn(job.run(task));
@@ -1891,7 +1975,7 @@ pub async fn update(
 pub(crate) struct UpdateJob {
     cfg: std::sync::Arc<crate::config::Config>,
     name: String,
-    slot_port: Option<u16>,
+    after: AfterUpdate,
     repo_url: Option<String>,
     node: Option<NodeJob>,
 }
@@ -1902,14 +1986,14 @@ struct NodeJob {
     before_restart: Option<super::app_command::BeforeRestart>,
 }
 
-pub(crate) async fn prepare_update(state: &AppState, name: &str) -> AgentResult<UpdateJob> {
-    let (_subdomain, port, source_dir) = lookup_app(state, name)
+pub(crate) async fn prepare_update(state: &AppState, name: &str, by_hand: bool) -> AgentResult<UpdateJob> {
+    let (_, _, source_dir) = lookup_app(state, name)
         .await
         .ok_or(AgentError::NotFound)?;
     let mut job = UpdateJob {
         cfg: state.config.clone(),
         name: name.to_string(),
-        slot_port: (port != 0).then_some(port),
+        after: AfterUpdate::new(state, name, by_hand).await,
         repo_url: stored_repo_url(state, name),
         node: None,
     };
@@ -1947,12 +2031,13 @@ pub(crate) async fn prepare_update(state: &AppState, name: &str) -> AgentResult<
 impl UpdateJob {
     pub(crate) async fn run(self, task: crate::ipc::tasks::TaskHandle) -> bool {
         task.start();
+        protect_apps_root().await;
         let result = match &self.node {
             None => {
                 Box::pin(docker_apps::run_update(
                     &self.cfg,
                     &self.name,
-                    self.slot_port,
+                    &self.after,
                     self.repo_url.as_deref(),
                     &task,
                 ))
@@ -1964,7 +2049,7 @@ impl UpdateJob {
                     &self.name,
                     node,
                     self.repo_url.as_deref(),
-                    self.slot_port,
+                    &self.after,
                     &task,
                 ))
                 .await
@@ -2010,11 +2095,12 @@ async fn run_app_update(
     name: &str,
     job: &NodeJob,
     repo_url: Option<&str>,
-    slot_port: Option<u16>,
+    after: &AfterUpdate,
     task: &crate::ipc::tasks::TaskHandle,
 ) -> AgentResult<()> {
     let (source_dir, unit) = (job.source_dir.as_str(), job.unit.as_str());
     let was_active = unit_prop(unit, "ActiveState").await == "active";
+    PinnedDir::open(std::path::Path::new(source_dir))?;
 
     let mut snapshot = ArtifactSnapshot::take(name, source_dir, task).await;
     normalize_checkout_owner(cfg, source_dir).await;
@@ -2023,19 +2109,14 @@ async fn run_app_update(
         snapshot.discard().await;
         return Err(e);
     }
-    if !has_lockfile(source_dir) {
+    if !has_lockfile(source_dir).await {
         snapshot.separate_modules(task).await;
     }
     let build_env = build_env_for(name).await;
     if let Err(e) = install_and_build(cfg, source_dir, &build_env, task).await {
         task.log(format!("install/build failed: {e}"));
         let restored = snapshot.restore(task).await;
-        if slot_port.is_some() && was_active {
-            match app_systemctl(&["restart"], unit).await {
-                Ok(()) => task.log(format!("restarted {unit} on the previous build")),
-                Err(re) => task.log(format!("could not restart {unit}: {re}")),
-            }
-        }
+        restart_on_previous_build(unit, was_active, after, task).await;
         return Err(AgentError::Other(anyhow::anyhow!(
             "update failed and was rolled back to the previous build: {e}{}",
             restored.checkout.sentence()
@@ -2046,16 +2127,17 @@ async fn run_app_update(
         if let Err(e) = command.run(name, source_dir, task).await {
             task.log(format!("the command to run before restart failed: {e}"));
             let restored = snapshot.restore(task).await;
+            restart_on_previous_build(unit, was_active, after, task).await;
             return Err(AgentError::Other(anyhow::anyhow!(
-                "the command to run before restart failed, so the previous build was put back and the app was not restarted: {e}{}",
+                "the command to run before restart failed, so the new version was not started and the previous build was put back: {e}{}",
                 restored.checkout.sentence()
             )));
         }
     }
 
-    let Some(port) = slot_port else {
+    let Some(port) = after.port_to_start(task).await else {
         snapshot.discard().await;
-        task.log("app has no domain assigned - skipping restart");
+        forget_running_commit(name).await;
         return Ok(());
     };
     task.log(format!("restarting {unit}"));
@@ -2065,13 +2147,14 @@ async fn run_app_update(
             task.log(format!(
                 "waiting for port {port}, then {APP_STABLE_SECS}s to confirm the new version stays up"
             ));
-            verify_app_up(unit, port, Duration::from_secs(45)).await
+            verify_app_up(unit, port, BIND_WAIT).await
         }
         Err(e) => Err(format!("{unit} could not be restarted: {e}")),
     };
     match up {
         Ok(()) => {
             snapshot.discard().await;
+            forget_running_commit(name).await;
             task.log("restarted; the new version is up");
             Ok(())
         }
@@ -2086,16 +2169,37 @@ async fn run_app_update(
             }
             task.log("rolling back to the previous build");
             let restored = snapshot.restore(task).await;
-            let _ = app_systemctl(&["restart"], unit).await;
-            let rollback = match verify_app_up(unit, port, Duration::from_secs(45)).await {
-                Ok(()) => "the previous build is running again".to_string(),
-                Err(e) => format!("the previous build did not come back up either: {e}"),
+            let rollback = if !after.ran_before() {
+                after.stop_again().await.to_string()
+            } else if !after.still_wanted().await {
+                "the app was stopped meanwhile, so the previous build is back but not started".to_string()
+            } else {
+                let _ = app_systemctl(&["restart"], unit).await;
+                match verify_app_up(unit, port, BIND_WAIT).await {
+                    Ok(()) => "the previous build is running again".to_string(),
+                    Err(e) => format!("the previous build did not come back up either: {e}"),
+                }
             };
             Err(AgentError::Other(anyhow::anyhow!(
                 "the new version did not stay up ({reason}); {rollback}{}",
                 restored.checkout.sentence()
             )))
         }
+    }
+}
+
+async fn restart_on_previous_build(
+    unit: &str,
+    was_active: bool,
+    after: &AfterUpdate,
+    task: &crate::ipc::tasks::TaskHandle,
+) {
+    if !was_active || !after.still_wanted().await {
+        return;
+    }
+    match app_systemctl(&["restart"], unit).await {
+        Ok(()) => task.log(format!("restarted {unit} on the previous build")),
+        Err(e) => task.log(format!("could not restart {unit}: {e}")),
     }
 }
 
@@ -2107,6 +2211,7 @@ pub(crate) async fn pull_checkout(
     task: &crate::ipc::tasks::TaskHandle,
 ) -> AgentResult<()> {
     normalize_checkout_owner(cfg, source_dir).await;
+    drop_own_lockfile(source_dir, task).await;
     let owner = app_git::owner_of(std::path::Path::new(source_dir))?;
     let url = match repo_url {
         Some(u) => {
@@ -2136,10 +2241,7 @@ pub(crate) async fn pull_checkout(
                 .await?;
         }
     }
-    if cfg.apps_uid != 0 {
-        let _ = exec::run("chown", ["-R", "apps:apps", source_dir]).await;
-    }
-    Ok(())
+    give_to_apps(cfg, source_dir).await
 }
 
 async fn install_and_build(
@@ -2148,59 +2250,59 @@ async fn install_and_build(
     build_env: &[(String, String)],
     task: &crate::ipc::tasks::TaskHandle,
 ) -> AgentResult<()> {
-    let src = PathBuf::from(source_dir);
-    if src.join("package-lock.json").is_file() {
-        task.log("installing deps (npm ci)");
-        run_npm(
-            cfg,
-            &["--prefix", source_dir, "ci", "--no-audit", "--no-fund"],
-            &[],
-            task,
-        )
-        .await?;
-    } else if src.join("package.json").is_file() {
-        task.log("installing deps (npm install)");
-        run_npm(
-            cfg,
-            &[
-                "--prefix",
-                source_dir,
-                "install",
-                "--no-audit",
-                "--no-fund",
-            ],
-            &[],
-            task,
-        )
-        .await?;
-    } else {
-        task.log("no package.json - skipping npm install");
-    }
-    if cfg.apps_uid != 0 {
-        let _ = exec::run("chown", ["-R", "apps:apps", source_dir]).await;
-    }
+    install_packages(cfg, source_dir, task).await?;
+    run_build(cfg, source_dir, build_env, task).await
+}
 
-    let pkg_path = src.join("package.json");
-    let has_build = match tokio::fs::read_to_string(&pkg_path).await {
-        Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|j| {
-                j.get("scripts")
-                    .and_then(|s| s.get("build"))
-                    .and_then(|v| v.as_str())
-                    .map(|_| ())
-            })
-            .is_some(),
-        Err(_) => false,
-    };
-    if has_build {
-        task.log("running npm run build");
-        run_npm(cfg, &["--prefix", source_dir, "run", "build"], build_env, task).await?;
-        if cfg.apps_uid != 0 {
-            let _ = exec::run("chown", ["-R", "apps:apps", source_dir]).await;
+async fn install_packages(
+    cfg: &crate::config::Config,
+    source_dir: &str,
+    task: &crate::ipc::tasks::TaskHandle,
+) -> AgentResult<()> {
+    give_to_apps(cfg, source_dir).await?;
+    let mut args = vec!["--prefix", source_dir];
+    if has_lockfile(source_dir).await {
+        task.log("installing deps (npm ci)");
+        args.push("ci");
+    } else if PathBuf::from(source_dir).join("package.json").is_file() {
+        task.log("installing deps (npm install)");
+        args.push("install");
+        if app_git::tracks_file(source_dir, LOCKFILE).await == Some(false) {
+            args.push("--no-package-lock");
         }
     } else {
-        task.log("no `build` script in package.json - skipping build");
+        task.log("no package.json - skipping npm install");
+        return Ok(());
+    }
+    args.extend(["--no-audit", "--no-fund"]);
+    run_npm(cfg, source_dir, &args, &[], task).await?;
+    give_to_apps(cfg, source_dir).await
+}
+
+async fn run_build(
+    cfg: &crate::config::Config,
+    source_dir: &str,
+    build_env: &[(String, String)],
+    task: &crate::ipc::tasks::TaskHandle,
+) -> AgentResult<()> {
+    let package = tokio::fs::read_to_string(PathBuf::from(source_dir).join("package.json")).await;
+    let has_build = package
+        .ok()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+        .is_some_and(|json| json["scripts"]["build"].is_string());
+    if !has_build {
+        task.log("no `build` script in package.json - skipping build step");
+        return Ok(());
+    }
+    task.log("running npm run build");
+    give_to_apps(cfg, source_dir).await?;
+    run_npm(cfg, source_dir, &["--prefix", source_dir, "run", "build"], build_env, task).await?;
+    give_to_apps(cfg, source_dir).await
+}
+
+async fn give_to_apps(cfg: &crate::config::Config, dir: &str) -> AgentResult<()> {
+    if cfg.apps_uid != 0 {
+        PinnedDir::open(std::path::Path::new(dir))?.give_to(cfg.apps_uid, cfg.apps_gid).await;
     }
     Ok(())
 }
@@ -2223,7 +2325,8 @@ pub async fn patch_env(
     validate_env_keys(&req.env)?;
     let env_path = PathBuf::from(format!("/etc/vps-panel/apps/{name}.env"));
     let docker = docker_apps::is_docker_app(&name);
-    let mut entries = parse_app_env(&tokio::fs::read_to_string(&env_path).await.unwrap_or_default(), docker);
+    let guard = crate::handlers::agent_env::env_lock().await;
+    let mut entries = parse_app_env(&read_app_env(&env_path).await?, docker);
     for kv in req.env {
         match entries.iter_mut().find(|e| e.key == kv.key) {
             Some(existing) => existing.value = kv.value,
@@ -2235,6 +2338,7 @@ pub async fn patch_env(
     if state.config.apps_gid != 0 {
         let _ = fs_atomic::chown_blocking(&env_path, 0, state.config.apps_gid);
     }
+    drop(guard);
     let unit = format!("{VPS_APP_PREFIX}{name}.service");
     let has_unit = PathBuf::from(format!("/etc/systemd/system/{unit}")).is_file();
     let restarted = if has_unit && ensure_has_slot(&state, &name).await.is_ok() {
@@ -2253,12 +2357,21 @@ pub struct EnvResp {
 
 pub async fn get_env(Path(name): Path<String>) -> AgentResult<Json<EnvResp>> {
     validate_name(&name)?;
-    let body = tokio::fs::read_to_string(format!("/etc/vps-panel/apps/{name}.env"))
-        .await
-        .unwrap_or_default();
+    let body = read_app_env(&PathBuf::from(format!("/etc/vps-panel/apps/{name}.env"))).await?;
     Ok(Json(EnvResp {
         env: parse_app_env(&body, docker_apps::is_docker_app(&name)),
     }))
+}
+
+async fn read_app_env(path: &std::path::Path) -> AgentResult<String> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(body) => Ok(body),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(AgentError::Io(std::io::Error::new(
+            e.kind(),
+            format!("the saved environment variables could not be read: {e}"),
+        ))),
+    }
 }
 
 pub async fn list_env_files(
@@ -2268,14 +2381,17 @@ pub async fn list_env_files(
     validate_name(&name)?;
     let source_dir = resolve_source_dir(&state, &name).await?;
     let root = PathBuf::from(&source_dir);
+    PinnedDir::open(&root)?;
 
     let mut files: Vec<EnvFileEntry> = Vec::new();
     let mut truncated = false;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
     'outer: while let Some((dir, depth)) = stack.pop() {
-        let mut rd = match tokio::fs::read_dir(&dir).await {
-            Ok(rd) => rd,
-            Err(_) => continue,
+        let Ok(pinned) = PinnedDir::open(&dir) else {
+            continue;
+        };
+        let Ok(mut rd) = tokio::fs::read_dir(pinned.join(".")).await else {
+            continue;
         };
         while let Ok(Some(entry)) = rd.next_entry().await {
             let Ok(ft) = entry.file_type().await else {
@@ -2289,21 +2405,19 @@ pub async fn list_env_files(
                 {
                     continue;
                 }
-                stack.push((entry.path(), depth + 1));
+                stack.push((dir.join(entry.file_name()), depth + 1));
             } else if ft.is_file() && fname.starts_with(".env") {
                 if files.len() >= ENV_SCAN_MAX_RESULTS {
                     truncated = true;
                     break 'outer;
                 }
-                let abs = entry.path();
+                let abs = dir.join(entry.file_name());
                 let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
                 let (content, too_large) = if size > ENV_FILE_MAX_INLINE {
                     (String::new(), true)
                 } else {
-                    match tokio::fs::read(&abs).await {
-                        Ok(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), false),
-                        Err(_) => (String::new(), false),
-                    }
+                    let bytes = read_plain_file(&abs, ENV_FILE_MAX_INLINE).unwrap_or_default();
+                    (String::from_utf8_lossy(&bytes).into_owned(), false)
                 };
                 let rel = abs
                     .strip_prefix(&root)
@@ -2371,15 +2485,7 @@ pub async fn delete_env_file(
     let source_dir = resolve_source_dir(&state, &name).await?;
     let rel = validate_env_rel_path(&req.path)?;
     let target = PathBuf::from(&source_dir).join(&rel);
-    match tokio::fs::metadata(&target).await {
-        Ok(m) if m.is_file() => tokio::fs::remove_file(&target).await?,
-        Ok(_) => {
-            return Err(AgentError::Invalid(
-                "target is not a regular file".into(),
-            ))
-        }
-        Err(_) => return Err(AgentError::NotFound),
-    }
+    remove_env_file(&target).await?;
     let restarted = if req.restart {
         restart_unit_for(&state, &name).await
     } else {
@@ -2389,6 +2495,22 @@ pub async fn delete_env_file(
         ok: true,
         restarted,
     }))
+}
+
+async fn remove_env_file(target: &std::path::Path) -> AgentResult<()> {
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name().and_then(|n| n.to_str())) else {
+        return Err(AgentError::NotFound);
+    };
+    if !parent.is_dir() {
+        return Err(AgentError::NotFound);
+    }
+    let file = PinnedDir::open(parent)?;
+    let file = (file.join(name), file);
+    match tokio::fs::symlink_metadata(&file.0).await {
+        Ok(m) if m.is_file() => tokio::fs::remove_file(&file.0).await.map_err(AgentError::Io),
+        Ok(_) => Err(AgentError::Invalid("target is not a regular file".into())),
+        Err(_) => Err(AgentError::NotFound),
+    }
 }
 
 pub async fn set_entrypoint(
@@ -2403,6 +2525,7 @@ pub async fn set_entrypoint(
         ));
     }
     let exec = clean_exec_start(&req.exec_start)?;
+    refuse_if_app_task_running(&state, &name)?;
 
     let unit = format!("{VPS_APP_PREFIX}{name}.service");
     let unit_path = PathBuf::from(format!("/etc/systemd/system/{unit}"));
@@ -2464,7 +2587,9 @@ pub async fn set_routing(
     let unit_body = tokio::fs::read_to_string(&unit_path)
         .await
         .map_err(|_| AgentError::NotFound)?;
-    let (old_subdomain, old_port, _) = lookup_app(&state, &name).await.unwrap_or_default();
+    refuse_if_app_task_running(&state, &name)?;
+    let (old_subdomain, recorded_port, _) = lookup_app(&state, &name).await.unwrap_or_default();
+    let old_port = unit_port(&unit_body).unwrap_or(recorded_port);
 
     let target = match (req.subdomain.as_deref(), req.port) {
         (None, None) => None,
@@ -2473,15 +2598,14 @@ pub async fn set_routing(
             if !is_safe_subdomain(&sub) {
                 return Err(AgentError::Invalid("invalid subdomain".into()));
             }
-            if !(1024..65535).contains(&port) {
-                return Err(AgentError::Invalid("port must be in 1024..65535".into()));
-            }
+            check_port(port)?;
             let site_vhost = format!("/etc/nginx/sites-available/site-{sub}");
             if !PathBuf::from(&site_vhost).exists() {
                 return Err(AgentError::Invalid(format!(
                     "no port-mode site for {sub} - create it on /domains first"
                 )));
             }
+            names::refuse_taken_name(&state.config.panel_host, &name, &sub).await?;
             Some((sub, port))
         }
         _ => {
@@ -2491,11 +2615,12 @@ pub async fn set_routing(
         }
     };
 
+    let was_up = is_up(&unit).await;
     let _ = exec::run("systemctl", ["stop", &unit]).await;
 
     if let Some((_, port)) = &target {
-        if *port != old_port && port_in_use(*port).await {
-            if old_port != 0 {
+        if !port_gets_free(*port).await {
+            if was_up {
                 let _ = app_systemctl(&["start"], &unit).await;
             }
             return Err(AgentError::Conflict(format!(
@@ -2725,9 +2850,10 @@ async fn restart_unit_for(state: &AppState, name: &str) -> Option<String> {
 #[cfg(unix)]
 async fn existing_file_mode(path: &std::path::Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    tokio::fs::metadata(path)
+    tokio::fs::symlink_metadata(path)
         .await
         .ok()
+        .filter(|m| m.is_file())
         .map(|m| m.permissions().mode() & 0o777)
 }
 
@@ -3029,6 +3155,16 @@ pub(crate) fn unit_port(unit_body: &str) -> Option<u16> {
     None
 }
 
+async fn port_gets_free(port: u16) -> bool {
+    for _ in 0..10 {
+        if !port_in_use(port).await {
+            return true;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
 async fn port_in_use(port: u16) -> bool {
     use tokio::net::TcpListener;
     TcpListener::bind(("127.0.0.1", port)).await.is_err()
@@ -3089,7 +3225,7 @@ pub(crate) async fn normalize_checkout_owner(cfg: &crate::config::Config, dir: &
         if top_owned && app_git::owned_by(&format!("{dir}/.git"), cfg.apps_uid).await {
             return;
         }
-        let _ = exec::run("chown", ["-R", "apps:apps", dir]).await;
+        let _ = give_to_apps(cfg, dir).await;
     }
     #[cfg(not(unix))]
     {
@@ -3518,6 +3654,139 @@ ExecStart=/usr/bin/npm start
         for bad in ["srv/apps/shop", "/srv/apps/shop\nUser=root", "/srv/apps/../../etc", "/srv/apps/x\r"] {
             assert!(validate_source_dir(bad).is_err(), "{bad:?} should be refused");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_saved_build_only_goes_back_into_the_folder_it_came_from() {
+        let (_db, tasks) = tracker();
+        let task = tasks.create("apps.update:web");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("web");
+        let snaps = dir.path().join("snapshots/web");
+        built_app(&src, "good");
+        let snap = ArtifactSnapshot::take_in(snaps.clone(), src.to_str().unwrap(), &task).await;
+
+        std::fs::rename(&src, dir.path().join("away")).unwrap();
+        built_app(&src, "someone else's");
+        assert!(!snap.restore(&task).await.complete());
+        assert_eq!(std::fs::read_to_string(src.join("node_modules/pkg/index.js")).unwrap(), "someone else's");
+        assert!(snaps.join("node_modules").is_dir(), "the saved build is kept");
+        task.finish(true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checkout_that_stays_on_the_new_commit_remembers_the_running_one() {
+        let (_db, tasks) = tracker();
+        let task = tasks.create("apps.update:web");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("web");
+        let snaps = dir.path().join("snapshots/web");
+        let source_dir = src.to_str().unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("old.txt"), "only in one").unwrap();
+        let first = commit_app(&src, "one");
+        built_app(&src, "good");
+        let mut snap = ArtifactSnapshot::take_in(snaps, source_dir, &task).await;
+        snap.hold_commit(app_git::head_commit(source_dir).await).await;
+        std::fs::remove_file(src.join("old.txt")).unwrap();
+        commit_app(&src, "two");
+        std::fs::write(src.join("old.txt"), "written by hand").unwrap();
+
+        assert_eq!(snap.restore(&task).await.checkout, app_git::Rollback::Stuck);
+        let marker = dir.path().join("snapshots").join(RUNNING_COMMITS).join("web");
+        assert_eq!(held_running_commit(&marker).await.as_deref(), Some(first.as_str()));
+        task.finish(true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_lockfile_the_repository_holds_is_installed_from() {
+        let (_db, tasks) = tracker();
+        let task = tasks.create("apps.update:web");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("web");
+        let source_dir = src.to_str().unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(LOCKFILE), "{}").unwrap();
+        assert!(has_lockfile(source_dir).await, "a folder that is not a checkout keeps its lockfile");
+        drop_own_lockfile(source_dir, &task).await;
+        assert!(src.join(LOCKFILE).exists());
+
+        std::fs::remove_file(src.join(LOCKFILE)).unwrap();
+        commit_app(&src, "one");
+        std::fs::write(src.join(LOCKFILE), "{}").unwrap();
+        assert!(!has_lockfile(source_dir).await);
+        drop_own_lockfile(source_dir, &task).await;
+        assert!(!src.join(LOCKFILE).exists());
+
+        std::fs::write(src.join(LOCKFILE), "{}").unwrap();
+        commit_app(&src, "two");
+        assert!(has_lockfile(source_dir).await);
+        drop_own_lockfile(source_dir, &task).await;
+        assert!(src.join(LOCKFILE).exists());
+        task.finish(true);
+    }
+
+    #[test]
+    fn an_app_may_use_every_port_up_to_the_last_one() {
+        assert!(check_port(1024).is_ok());
+        assert!(check_port(65535).is_ok());
+        assert!(check_port(1023).is_err());
+        assert!(check_port(10000).is_err());
+    }
+
+    #[tokio::test]
+    async fn deleting_an_app_takes_only_its_own_saved_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["shop.env.20261223T100000Z", "shop.env.abc", "shop-test.env.abc", "shop.env.a.b", "other.env.abc"];
+        for file in files {
+            std::fs::write(dir.path().join(file), "A=1\n").unwrap();
+        }
+        remove_env_backups(dir.path(), "shop").await;
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["other.env.abc", "shop-test.env.abc", "shop.env.a.b"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_the_panel_does_not_remove_is_named() {
+        let kept = wipe_app_dir("/home/someone/app").await.unwrap_err().to_string();
+        assert!(kept.contains("/home/someone/app"), "{kept}");
+    }
+
+    #[tokio::test]
+    async fn variables_that_cannot_be_read_are_never_shown_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_app_env(&dir.path().join("new.env")).await.unwrap(), "");
+        assert!(read_app_env(dir.path()).await.is_err());
+        std::fs::write(dir.path().join("bytes.env"), [b'A', b'=', 0xff]).unwrap();
+        assert!(read_app_env(&dir.path().join("bytes.env")).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_plain_env_file_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real"), "A=1\n").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join(".env.link")).unwrap();
+        std::fs::write(dir.path().join(".env"), "A=1\n").unwrap();
+        assert!(remove_env_file(&dir.path().join(".env.link")).await.is_err());
+        assert!(matches!(remove_env_file(&dir.path().join(".env.none")).await, Err(AgentError::NotFound)));
+        assert!(matches!(remove_env_file(&dir.path().join("sub/.env")).await, Err(AgentError::NotFound)));
+        remove_env_file(&dir.path().join(".env")).await.unwrap();
+        assert!(!dir.path().join(".env").exists());
+        assert!(dir.path().join("real").exists());
+    }
+
+    #[test]
+    fn a_refused_repository_url_is_shown_without_its_login() {
+        let e = check_repo_url("https://me:hunter2@host/a b.git").unwrap_err().to_string();
+        assert!(!e.contains("hunter2"), "{e}");
     }
 
     #[test]

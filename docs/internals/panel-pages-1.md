@@ -156,6 +156,22 @@ Collapsible section for one bucket of apps (a named folder, or the virtual "Ungr
 
 - The `Table` rows are keyed by app name, not position: moving or deleting an app shifts the rows below, and index keys handed one app's checked update status (or an open comment editor) to the next app.
 
+## `src/app/(panel)/apps/appName.ts`
+
+`APP_NAME_PATTERN` and `isAppName`: the agent's rule for an app name, one place for the forms, the actions and the MCP tools. `isPanelAppFolder`: a folder inside `/srv/apps`, the only ones the panel deletes with an app.
+
+## `src/app/(panel)/apps/envText.ts`
+
+An app's env as text and back: `envText`, `readEnvText` (a line that is not `NAME=value` stops the save and is named by its number; the value is kept exactly) and `sameEnvText`.
+
+## `src/app/(panel)/apps/repoUrl.ts`
+
+`withoutLogin`: a repository URL without the user name and token in it, for everyone who is not an admin.
+
+## `src/app/(panel)/apps/apps.test.ts`
+
+`node:test` over the three files above.
+
 ## `src/app/(panel)/apps/AutoUpdateCheckToggle.tsx`
 
 ### `AutoUpdateCheckToggle`
@@ -259,7 +275,7 @@ The Updates cell of a Docker app on `/apps`: whether the registry has a newer bu
 Compact per-row "move to folder" picker. Renders as a tiny folder-icon button; clicking opens a popover with a radio-style list of every folder (plus a "No folder" item). Picking an item calls the bound server action and refreshes the route so the row jumps into its new bucket. It is intentionally small so it fits alongside the existing Open link in the actions cell without bloating the row height.
 
 - `moveAction` (prop): bound action that takes `folderId | null` and updates `apps.folder_id`.
-- `pos`: the popover is portaled and `position: fixed`, for the same reason as in `GitStatusBadge`: `Table.wrap`'s `backdrop-filter` creates a containing block that traps even fixed-positioned descendants, and clipping via `overflow: auto` hides the popover when scrolling inside the card. It is placed 6 px under the trigger, `right` at least 8 px.
+- `pos`: the popover is portaled and `position: fixed`, for the same reason as in `GitStatusBadge`: `Table.wrap`'s `backdrop-filter` creates a containing block that traps even fixed-positioned descendants, and clipping via `overflow: auto` hides the popover when scrolling inside the card. It is placed 6 px under the trigger, `right` at least 8 px; above the trigger when there is more room there, never higher than that room, and it scrolls inside itself.
 - The popover closes on an outside click (on neither the trigger nor the portaled body) and on any scroll.
 - `pick`: when `moveAction` refuses, the popover stays open with the reason, so the operator can try a different bucket. On success the route is refreshed.
 
@@ -370,7 +386,7 @@ Next signals `redirect()` from a server action by rejecting the client promise w
 
 ### `DeleteAppButton`
 
-Styled replacement for the old `window.confirm()` delete prompt. It adds a "wipe source directory" checkbox so the operator can pick whether `/srv/apps/<name>` stays on disk (the default, useful for re-deploys that keep `node_modules` / `.git`) or gets `rm -rf`'d. For a Docker app the same checkbox deletes its data volumes instead.
+Styled replacement for the old `window.confirm()` delete prompt. It adds a "wipe source directory" checkbox so the operator can pick whether `/srv/apps/<name>` stays on disk (the default, useful for re-deploys that keep `node_modules` / `.git`) or gets `rm -rf`'d. For a Docker app the same checkbox deletes its data volumes instead. A folder outside `/srv/apps` (`isPanelAppFolder`) is never deleted by the panel: the dialog says that it stays and offers no checkbox for it.
 
 - `docker` (prop): set for a Docker app: its image and data volume names, and the Git `checkout` it is built from (`null` for an image from a registry).
 - `onConfirm`: `deleteAppAction` redirects to `/apps` once the app is gone; what comes back to the dialog is the agent's refusal, shown as the error. `redirect()` throws a special `NEXT_REDIRECT` error to navigate; that is expected on success and is not treated as a UI error.
@@ -408,7 +424,7 @@ Domain (routing slot) picker on `/apps/[name]`. Picking another slot moves the a
 
 ### `BeforeRestartForm`
 
-Admin only, on a Node app's page. A select of Off and the approved commands (MCP page, Commands tab); the chosen one runs in Update and Update all after the build and before the restart. A deploy from the wizard or a single Install, Build or Rebuild stage does not run it. The text says that a failure keeps the previous version and that database changes are not undone.
+Uses `useFormActionState`, so the select keeps its value after a save. Admin only, on a Node app's page. A select of Off and the approved commands (MCP page, Commands tab); the chosen one runs in Update and Update all after the build and before the restart. A deploy from the wizard or a single Install, Build or Rebuild stage does not run it. The text says that a failure keeps the previous version and that database changes are not undone.
 
 ## `src/app/(panel)/apps/[name]/EntrypointForm.tsx`
 
@@ -430,6 +446,7 @@ Inline editor for an app's systemd `ExecStart` (stored as `apps.entrypoint`). Sa
 
 - `initialData`: the server-fetched file list (detail page), so there is no load flash. When omitted (deploy form), the component fetches on mount.
 - `preDeploy`: deploy-form context. There may be no systemd unit to restart yet, and Deploy restarts the app anyway, so only plain Save / Create show (no "and restart" variants).
+- When the panel does not answer, every action says so (`NO_ANSWER`) and what was typed stays.
 
 ### `FileCard`
 
@@ -474,6 +491,7 @@ The app detail page (`AppDetailPage`) for panel-managed, external and Docker app
 
 ### `AppDetailPage`
 
+- Only a 404 or 400 of the agent is "not found"; any other failed read shows that the app could not be read right now.
 - `await requireSession()` is checked here, not only in the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - `isAdmin` / `initialRepoUrl`: secrets are for admins only (who are also the only ones the forms let save): the project env files, and a token in the repository URL (`https://user:token@host/...`), which is left out of the URL for everyone else.
 - Routing slots (`allSlots`, `freeSlots`, `unavailableSlots`) feed the Domain picker (panel apps) and the recovery form (external apps). Slots bound to another app or sitting on a quick-install service port are left out of the picker entirely, not shown greyed; `unavailableSlots` carries their reasons for the hint line.
@@ -509,7 +527,7 @@ The GitHub-pull / manual deploy form used by `/apps/new` and by the external-app
 - `sourceChecking`: `true` while the source-state probe is in flight. It hides the disabled-tooltip flicker when the operator quickly types a valid name.
 - `lastStepRef`: which submit button was last clicked, so `TaskProgress`'s `onComplete` knows whether to bounce the operator back to `/apps` (only on Deploy / All) or leave them on the form to continue staging (Pull / Install / Build).
 - `pickedSlotKey`: the picked slot is tracked via a stable string `"domain|port"` key (`slotKey`) instead of an object reference, for two reasons: (a) it survives reference changes if the server re-renders `portSites`; (b) it makes the select element's `value` prop a primitive string, so React's reconciler can detect changes reliably even after the form is reset.
-- `execStart` (default `"/usr/bin/npm start"`): it must survive the post-action `form.reset()` (React 19) like the other operator-typed fields, or a multi-step deploy silently reverts it to the default and starts the wrong entrypoint.
+- `execStart` (empty by default: a new app gets `/usr/bin/npm start`, one that was deployed before keeps its own command): it must survive the post-action `form.reset()` (React 19) like the other operator-typed fields, or a multi-step deploy silently empties it.
 
 ### Form reset workaround (`formRef`, `selectRef`, `nameRef`, `repoUrlRef`)
 
@@ -549,7 +567,7 @@ The form's fields as strings, as the inputs hold them.
 
 ### `DockerForm`
 
-Deploys a Docker app (mode `"new"`, on `/apps/new?method=docker`), or changes a Docker app's settings and redeploys it (mode `"edit"`, on its page). Submits to `deployAppAction` with `runtime=docker`.
+`savedEnv` is the saved env as text, `null` when it could not be read: then the box is not shown and the env stays as it is. An edited env is sent with what the form had seen before (`env_before`), so a save does not undo a change made meanwhile (`envChangedMeanwhile`); an untouched one is not sent at all. Deploys a Docker app (mode `"new"`, on `/apps/new?method=docker`), or changes a Docker app's settings and redeploys it (mode `"edit"`, on its page). Submits to `deployAppAction` with `runtime=docker`.
 
 - From a registry: Pull fetches the image and reads what it declares (port, folders) into the empty fields; Deploy starts it.
 - From Git: Pull clones the repository into `/srv/apps/<name>`, Build runs its Dockerfile (and reads what the result declares), Deploy starts it. Saving changed build settings in edit mode pulls and builds again.
@@ -578,7 +596,7 @@ Shown instead of the form until Docker is on the server.
 
 ## `src/app/(panel)/apps/page.tsx`
 
-The `/apps` list page (`AppsPage`).
+The `/apps` list page (`AppsPage`). `?folder_left=<app>`: the app was deleted but its folder could not be removed; the page says so with a link to Files.
 
 ### `buildAppRow`
 
@@ -608,10 +626,6 @@ Builds the row data for one app. Extracted so every bucket (named folders, ungro
 - `.msg`: a message can be a whole command line or a git error. It is clamped to three lines, then an ellipsis (`-webkit-line-clamp: 3`); the cell's `title` has the rest. Without this, one entry pushed the row (and the page) far past the card.
 
 ## `src/app/(panel)/audit/page.tsx`
-
-### `formatLongDate`
-
-`day` is `"YYYY-MM-DD"` in the configured timezone. It is rendered at noon UTC of the same calendar day (`${day}T12:00:00Z`) to dodge DST edge cases when extracting the weekday.
 
 ### `AuditPage`
 
@@ -662,7 +676,7 @@ Backups: restic copies of this server's files and databases, kept on this server
 ### `CronPage`
 
 - Admins only: a job's command line often carries a token or a password (a curl with an API key, a database dump), so it is restricted like the audit log.
-- `/system/users` is cheap and stable, so fetching it on every page load is fine. The empty-array fallback keeps the dropdown from going blank if the agent socket is down; `CronForm` handles that case by falling back to root.
+- `/system/users` is cheap and stable, so fetching it on every page load is fine. When it fails the page says so and only root can be picked. A list that cannot be read is `ReadFailed`, never "No cron jobs yet".
 
 ## `src/app/(panel)/dashboard/FolderBreakdown.tsx`
 
@@ -701,13 +715,15 @@ Folder sizes on `/` for the dashboard. A forced re-measure (`refresh = true`) re
 - `servingCerts`: orphan certs (site removed, cert kept) are not "expiring" in any sense the operator can act on; the agent flags them `serving === false`, and they are excluded. Expired = `days_remaining < 0`; expiring = `0 <= days_remaining < 30`.
 - The "Memory used" `HealthChart` is a percentage: the chart's top is 100, not the highest sample so far, which drew a flat line along the top edge.
 
+- A reading the agent did not give (`fetchLoadOne`, `fetchMemUsedPct` in `samples.ts`) is `null`, which the chart shows as "No reading", never as 0.
+
 ## `src/app/(panel)/databases/ChangePasswordButton.tsx`
 
 ### `ChangePasswordButton`
 
 Resets the password of a MariaDB user or a Postgres role from a popup. Engine-agnostic: the page binds the target identity into `action`, so this component only deals with the password string. Leave the field blank to let the server generate one; on success the new password is shown once (the panel never stores it), with a reminder to update the app's DB config.
 
-- `onConfirm`: a second click once the new password is shown just closes the dialog.
+- Once the new password is shown, the dialog has Copy instead of Cancel and does not close on Escape or a click beside it (`lockDismiss`); `onConfirm` then just closes it.
 
 ## `src/app/(panel)/databases/CreatePgDbForm.tsx`
 
@@ -819,7 +835,7 @@ Per-database pgvector control shown in the Postgres databases table. Three state
 
 - `await requireSession()` is checked here, not only in the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - `dbRecipes`: pgvector is a Postgres add-on, so its card is surfaced only once Postgres itself is installed; before that the install would just fail.
-- `pgRoles`, `pgDbs`, `pgvector`: Postgres state is fetched only when the engine is actually installed. Otherwise the agent's psql shell-out would 500 on every page render and pollute the audit log with spurious errors. The endpoints fall back to `[]` on failure, so a transient psql hiccup degrades gracefully instead of breaking the whole page.
+- `pgRoles`, `pgDbs`, `pgvector`: Postgres state is fetched only when the engine is actually installed. Otherwise the agent's psql shell-out would 500 on every page render and pollute the audit log with spurious errors. A list that cannot be read is `ReadFailed` in its place, not an empty table.
 - MariaDB engine group: every action in it (create database, create user, grant) runs against the MariaDB socket via `agent.databases.*`; the agent's error mapper parses MariaDB error codes (1007/1008/1396). The visible engine header (`EngineHeader`) is what prevents the "is this MariaDB or Postgres?" confusion the page previously had, when sections read just "Create database" with no engine cue beyond the page title.
 - Create database and Import SQL dump sit side by side: `gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))"` drops to one column when the content area is too narrow for two roughly 360px cards (phones, split view).
 - SQL dump import (`ImportSqlForm`): the whole restore path in one form. The dump streams into Drive's `sql-dumps/` via the existing `/api/files/upload` route (reusing the one nginx location with the multi-GB body carve-out), then the agent pipes it through the mariadb CLI as a background task; see `agent/src/handlers/databases.rs`, `import_sql`.

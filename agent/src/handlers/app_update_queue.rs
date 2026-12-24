@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use axum::{
     extract::{Path, State},
@@ -15,6 +16,7 @@ use crate::validate::validate_name;
 use super::{apps, docker_apps};
 
 pub const QUEUE_TASK_KIND: &str = "apps.update-all";
+const CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
@@ -211,12 +213,12 @@ fn next(q: &mut Queue) -> Option<Entry> {
 async fn work(state: AppState, task: TaskHandle) {
     task.start();
     task.log("Update all: checking the apps one at a time and updating each one that has something new");
-    let (summary, all_ok) = loop {
+    let ((summary, all_ok), alert) = loop {
         let entry = {
             let mut q = queue();
             match next(&mut q) {
                 Some(e) => e,
-                None => break summarize(&q.done),
+                None => break (summarize(&q.done), unreported(&q.done)),
             }
         };
         task.log(format!("{}: checking", entry.name));
@@ -230,6 +232,24 @@ async fn work(state: AppState, task: TaskHandle) {
     };
     task.log(summary);
     task.finish(all_ok);
+    if let Some(message) = alert {
+        crate::notify::notify(&state.panel_db, message);
+    }
+}
+
+fn unreported(done: &[Outcome]) -> Option<crate::notify::Message> {
+    let failed: Vec<&Outcome> = done.iter().filter(|o| o.result == "failed" && o.task_id.is_none()).collect();
+    let names: Vec<&str> = failed.iter().map(|o| o.name.as_str()).collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let why: Vec<String> = failed.iter().map(|o| format!("{}: {}", o.name, o.detail)).collect();
+    let message = crate::notify::Message::new(
+        "deploy.fail",
+        format!("Update all could not update {}", names.join(", ")),
+        "These apps keep running as they were. The others in the queue were handled.",
+    );
+    Some(message.look("Apps", "/apps").detail("What went wrong", why.join("\n")))
 }
 
 enum Check {
@@ -265,7 +285,7 @@ async fn run_one(state: &AppState, entry: &Entry, queue_task: &TaskHandle) -> Ou
             Check::Failed(e) => return outcome("failed", format!("could not check for updates: {e}"), None),
         }
     };
-    let job = match apps::prepare_update(state, &name).await {
+    let job = match apps::prepare_update(state, &name, entry.force).await {
         Ok(job) => job,
         Err(e) => return outcome("failed", e.to_string(), None),
     };
@@ -307,9 +327,9 @@ async fn check(state: &AppState, name: &str) -> Check {
             };
         }
     }
-    match apps::git_status(State(state.clone()), Path(name.to_string())).await {
+    match apps::check_git(state, name, CHECK_LIMIT, true).await {
         Err(e) => Check::Failed(e.to_string()),
-        Ok(Json(s)) => git_check(s.has_repo, s.behind, s.ahead, s.error),
+        Ok(s) => git_check(s.has_repo, s.behind, s.ahead, s.error),
     }
 }
 
@@ -407,6 +427,18 @@ mod tests {
         assert!(matches!(git_check(true, 3, 0, None), Check::Behind(ref s) if s == "3 new commit(s)"));
         assert!(matches!(git_check(true, 3, 1, None), Check::Failed(_)));
         assert!(matches!(git_check(true, 3, 0, Some("git fetch timed out".into())), Check::Failed(ref e) if e == "git fetch timed out"));
+    }
+
+    #[test]
+    fn a_failure_without_a_task_of_its_own_is_reported() {
+        let o = |name: &str, result: &'static str, task_id: Option<&str>| Outcome {
+            name: name.into(),
+            result,
+            detail: "could not check for updates".into(),
+            task_id: task_id.map(str::to_string),
+        };
+        assert!(unreported(&[o("api", "updated", Some("1")), o("web", "failed", Some("2"))]).is_none());
+        assert!(unreported(&[o("web", "failed", Some("2")), o("blog", "failed", None)]).is_some());
     }
 
     #[test]

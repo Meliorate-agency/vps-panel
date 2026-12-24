@@ -1,5 +1,5 @@
 import "server-only";
-import { agent } from "@/lib/agent";
+import { agent, AgentError } from "@/lib/agent";
 import {
   optionalBoolean,
   optionalNumber,
@@ -51,7 +51,7 @@ export const TOOLS: Tool[] = [
     page: "Mailboxes",
     name: "mail.create_domain",
     description:
-      "Register a mail domain. Generates a DKIM keypair, publishes MX/SPF/DMARC + A for mail.<domain> (and AAAA when IPv6 is on for the domain's zone, see domains.ipv6), writes an ACME helper vhost, and orders a cert covering mail.<domain> (ssl_task_id in the response) so IMAP/SMTP clients connecting to mail.<domain> get a matching certificate.",
+      "Register a mail domain. Generates a DKIM keypair, publishes MX/SPF/DMARC + A for mail.<domain> (and AAAA when IPv6 is on for the domain's zone, see domains.ipv6), writes an ACME helper vhost, and orders a cert covering mail.<domain> (ssl_task_id in the response) so IMAP/SMTP clients connecting to mail.<domain> get a matching certificate. MX, SPF, DMARC and mail.<domain> records the domain already has are kept: this server is added to an existing SPF record, and note in the response says what was left as it is and what to change by hand.",
     inputSchema: {
       type: "object",
       properties: { name: { type: "string", description: "Apex domain to enable mail for (e.g. example.com)." } },
@@ -77,7 +77,7 @@ export const TOOLS: Tool[] = [
     page: "Mailboxes",
     name: "mail.create_mailbox",
     description:
-      "Create a mailbox. If the domain isn't already a mail domain it's auto-registered first. Fails with a conflict if the address already exists (use mail.update_mailbox to change an existing mailbox's password or quota). Password is generated when omitted and returned in initial_password — copy it immediately, it's not stored in plaintext anywhere afterwards.",
+      "Create a mailbox. The domain must already be a mail domain (mail.list_domains); if it is not, run mail.create_domain first. Fails with a conflict if the address already exists (use mail.update_mailbox to change an existing mailbox's password or quota). Password is generated when omitted and returned in initial_password - copy it immediately, it's not stored in plaintext anywhere afterwards.",
     inputSchema: {
       type: "object",
       properties: {
@@ -97,12 +97,22 @@ export const TOOLS: Tool[] = [
       required: ["email"],
       additionalProperties: false,
     },
-    call: async (args) =>
-      agent.mail.createMailbox({
-        email: requireString(args, "email"),
-        password: optionalString(args, "password"),
-        quota_mb: optionalNumber(args, "quota_mb"),
-      }),
+    call: async (args) => {
+      const email = requireString(args, "email");
+      try {
+        return await agent.mail.createMailbox({
+          email,
+          password: optionalString(args, "password"),
+          quota_mb: optionalNumber(args, "quota_mb"),
+        });
+      } catch (e: unknown) {
+        if (e instanceof AgentError && e.status === 404) {
+          const domain = email.slice(email.lastIndexOf("@") + 1).trim().toLowerCase();
+          throw new Error(`${domain} is not a mail domain yet. Run mail.create_domain for it first.`);
+        }
+        throw e;
+      }
+    },
   },
   {
     page: "Mailboxes",

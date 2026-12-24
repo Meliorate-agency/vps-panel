@@ -42,6 +42,9 @@ pub fn refuse_overlap(state: &AppState) -> AgentResult<()> {
     if state.tasks.any_live_with_prefix("backups.") {
         return Err(AgentError::Conflict("a backup or restore is running; wait for it to finish".into()));
     }
+    if state.tasks.any_live_with_prefix(crate::handlers::server_reset::TASK_KIND) {
+        return Err(AgentError::Conflict("a server reset is running; wait for it to finish".into()));
+    }
     Ok(())
 }
 
@@ -49,7 +52,7 @@ pub async fn start(state: AppState, req: ExportReq) -> AgentResult<String> {
     format::check_passphrase(&req.passphrase).map_err(AgentError::Invalid)?;
     refuse_overlap(&state)?;
     ensure_private_dir(Path::new(format::SNAPSHOT_DIR)).await?;
-    let task = state.tasks.create_alone("snapshots.export", &["backups.", "snapshots."])?;
+    let task = state.tasks.create_alone("snapshots.export", &["backups.", "snapshots.", crate::handlers::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -432,6 +435,8 @@ impl Drop for Pauser {
 }
 
 pub async fn startup_cleanup() {
+    tokio::spawn(crate::handlers::privacy_subject::leftover_copies_loop());
+    crate::transfer::source::startup_cleanup().await;
     let dir = Path::new(format::SNAPSHOT_DIR);
     if let Ok(text) = tokio::fs::read(paused_marker()).await {
         let names: Vec<String> = serde_json::from_slice(&text).unwrap_or_default();

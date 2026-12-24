@@ -4,8 +4,8 @@ import { useEffect, useState } from "react";
 import ConfirmDialog from "@/components/ConfirmDialog/ConfirmDialog";
 import styles from "@/components/page.module.css";
 
-type FetchResult = { ok: true; content: string } | { ok: false; error: string };
-type SaveResult = { ok: true } | { ok: false; error: string };
+type FetchResult = { ok: true; content: string; seen?: string } | { ok: false; error: string };
+type SaveResult = { ok: true } | { ok: false; error: string; needsForce?: boolean };
 
 export default function SshFileButton({
   user,
@@ -18,13 +18,20 @@ export default function SshFileButton({
   filePath: string;
   label: string;
   fetchAction: (user: string) => Promise<FetchResult>;
-  saveAction: (user: string, content: string) => Promise<SaveResult>;
+  saveAction: (
+    user: string,
+    content: string,
+    seen?: string,
+    force?: boolean,
+  ) => Promise<SaveResult>;
 }) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [initial, setInitial] = useState("");
   const [value, setValue] = useState("");
+  const [seen, setSeen] = useState<string | undefined>(undefined);
+  const [saveAnyway, setSaveAnyway] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
@@ -35,11 +42,13 @@ export default function SshFileButton({
     setLoadError(null);
     setSaveError(null);
     setSavedAt(null);
+    setSaveAnyway(false);
     fetchAction(user).then((r) => {
       setLoading(false);
       if (r.ok) {
         setInitial(r.content);
         setValue(r.content);
+        setSeen(r.seen);
       } else {
         setLoadError(r.error);
       }
@@ -54,10 +63,13 @@ export default function SshFileButton({
     setSaving(true);
     setSaveError(null);
     setSavedAt(null);
-    const r = await saveAction(user, value);
+    const r = await saveAction(user, value, seen, saveAnyway);
+    const now = r.ok ? await fetchAction(user).catch(() => null) : null;
     setSaving(false);
+    setSaveAnyway(!r.ok && r.needsForce === true);
     if (r.ok) {
       setInitial(value);
+      setSeen(now?.ok ? now.seen : undefined);
       setSavedAt(Date.now());
       setTimeout(() => setSavedAt(null), 3000);
     } else {
@@ -105,7 +117,10 @@ export default function SshFileButton({
             <>
               <textarea
                 value={value}
-                onChange={(e) => setValue(e.target.value)}
+                onChange={(e) => {
+                  setValue(e.target.value);
+                  setSaveAnyway(false);
+                }}
                 spellCheck={false}
                 rows={16}
                 style={{
@@ -183,7 +198,7 @@ export default function SshFileButton({
               }
               title={!dirty ? "No changes to save" : "Save file"}
             >
-              {saving ? "Saving…" : "Save"}
+              {saving ? "Saving…" : saveAnyway ? "Save anyway" : "Save"}
             </button>
             <button
               type="button"

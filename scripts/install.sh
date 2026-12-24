@@ -6,6 +6,8 @@ set -euo pipefail
 PANEL_HOST=""
 ADMIN_EMAIL=""
 ASSUME_YES=0
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$REPO_DIR/scripts/common.sh"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -26,24 +28,48 @@ if ! grep -q "Ubuntu 24" /etc/os-release; then
   exit 1
 fi
 
+if runs_inside_agent; then
+  echo "The installer restarts the panel, which would end it halfway when it runs in the panel's terminal. Log in to this server over SSH and run it there. Nothing was changed." >&2
+  exit 1
+fi
+
+exec 9>"$UPDATE_LOCK"
+if ! flock -n 9; then
+  echo "a panel update or another install.sh is running; try again when it is done" >&2
+  exit 1
+fi
+
+HAD_ENV=0
+if [[ -f /etc/vps-panel/.env ]]; then HAD_ENV=1; fi
+PANEL_INSTALLED=0
+if [[ $HAD_ENV -eq 1 && -f "$UNIT_DIR/vps-panel.service" ]]; then PANEL_INSTALLED=1; fi
+FIREWALL_SET=/etc/vps-panel/firewall-set
+FIREWALL_WAS_SET=0
+if [[ $PANEL_INSTALLED -eq 1 || -f "$FIREWALL_SET" ]]; then FIREWALL_WAS_SET=1; fi
+
 # A re-run keeps the hostname the panel is already set to (Settings > Panel
 # hostname). Without this it fell back to the system hostname and reset
 # Postfix's myhostname and Dovecot's postmaster address.
-if [[ -z "$PANEL_HOST" && -f /etc/vps-panel/.env ]]; then
+if [[ $HAD_ENV -eq 1 ]]; then
   # `|| true`: with pipefail, a .env without a PANEL_HOST line ended the
   # installer right here, without a word.
   PREV_HOST="$(grep -E '^PANEL_HOST=' /etc/vps-panel/.env | head -1 | cut -d= -f2- || true)"
-  if [[ -n "$PREV_HOST" && ! "$PREV_HOST" =~ ^[0-9.]+$ && "$PREV_HOST" == *.* ]]; then
+  if [[ $PANEL_INSTALLED -eq 1 && -n "$PANEL_HOST" && "${PANEL_HOST,,}" != "${PREV_HOST,,}" ]]; then
+    echo "The panel is already installed on this server and is set to ${PREV_HOST:-no hostname}." >&2
+    echo "Change its hostname in the panel (Settings > Panel hostname), then run this again without --domain." >&2
+    exit 1
+  fi
+  if [[ -z "$PANEL_HOST" && -n "$PREV_HOST" && ! "$PREV_HOST" =~ ^[0-9.]+$ && "$PREV_HOST" == *.* ]]; then
     PANEL_HOST="$PREV_HOST"
   fi
 fi
 
-if [[ -z "$PANEL_HOST" ]] && [[ -t 0 ]] && [[ $ASSUME_YES -eq 0 ]]; then
+if [[ -z "$PANEL_HOST" ]] && [[ -t 0 ]] && [[ $ASSUME_YES -eq 0 ]] && [[ $PANEL_INSTALLED -eq 0 ]]; then
   echo "No --domain supplied. Leave blank to install in IP-only mode (you can"
   echo "set a real hostname later from the panel UI)."
   read -r -p "Panel hostname (e.g. panel.example.com, or blank): " PANEL_HOST
 fi
-if [[ -z "$ADMIN_EMAIL" ]] && [[ -t 0 ]] && [[ $ASSUME_YES -eq 0 ]]; then
+if [[ -z "$ADMIN_EMAIL" ]] && [[ -t 0 ]] && [[ $ASSUME_YES -eq 0 ]] && [[ $HAD_ENV -eq 0 ]]; then
   echo "No --email supplied. Leave blank for the default admin@<hostname>."
   read -r -p "Admin email (or blank): " ADMIN_EMAIL
 fi
@@ -69,9 +95,6 @@ if [[ -n "$PANEL_HOST" ]]; then
   fi
 fi
 
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-INSTALL_DIR="/opt/vps-panel"
-APP_DIR="$INSTALL_DIR/app"
 ETC_DIR="/etc/vps-panel"
 VAR_DIR="/var/lib/vps-panel"
 LOG_DIR="/var/log/vps-panel"
@@ -79,21 +102,21 @@ RUN_DIR="/run/vps-panel"
 # Outside $VAR_DIR: nginx (www-data) must never need the vps-panel group.
 ACME_WEBROOT="/var/www/vps-panel-acme"
 
+if [[ -z "$PANEL_HOST" && ! -f /etc/nginx/sites-available/vps-panel.conf ]] \
+   && OTHER_DEFAULT="$(other_default_vhost)"; then
+  echo "FATAL: $OTHER_DEFAULT already answers requests by IP address (default_server on port 80)," >&2
+  echo "       so the panel could not be reached without a hostname. Remove default_server there," >&2
+  echo "       or run the installer with --domain panel.example.com." >&2
+  exit 1
+fi
+
 log()  { printf "\033[1;36m==>\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m  !\033[0m %s\n" "$*" >&2; }
 
 # Public IPv4 detection — used in IP-only mode for the .env PANEL_HOST display
 # value, by Postfix and for the final URL. Detected once here so they all see
-# the same value. The filter strips RFC1918/100.64/127/169.254
-# ranges and falls back to the first global v4 if no public one is found.
-# `|| true`: with pipefail, grep matching nothing (a NAT'd VPS with only a
-# private address) used to abort the installer right here.
-PUBLIC_IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 \
-            | grep -vE '^(10|127|172\.(1[6-9]|2[0-9]|3[01])|192\.168|169\.254|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\.' \
-            | head -1 || true)
-if [[ -z "$PUBLIC_IP" ]]; then
-  PUBLIC_IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)
-fi
+# the same value.
+PUBLIC_IP="$(main_ipv4 || true)"
 
 # Effective hostnames for downstream service configs and the .env file.
 # - MAIL_HOST: used by Postfix `myhostname` and Dovecot `postmaster_address`.
@@ -143,6 +166,15 @@ fi
 # options keep the file that is installed, without asking.
 APT_KEEP_CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 
+RSPAMD_KEY=/etc/apt/keyrings/rspamd.gpg
+rspamd_key_works() {
+  [[ -s "$RSPAMD_KEY" ]] \
+    && gpg --batch --no-default-keyring --show-keys --with-colons "$RSPAMD_KEY" 2>/dev/null 9>&- | grep '^pub:' >/dev/null
+}
+if command -v gpg >/dev/null 2>&1 && [[ -e "$RSPAMD_KEY" ]] && ! rspamd_key_works; then
+  rm -f "$RSPAMD_KEY" /etc/apt/sources.list.d/rspamd.list
+fi
+
 log "updating apt"
 DEBIAN_FRONTEND=noninteractive apt-get update -qq
 # bind9-dnsutils is dig: the agent looks records up with it before it orders
@@ -176,8 +208,21 @@ fi
 
 log "adding upstream Rspamd repo"
 mkdir -p /etc/apt/keyrings
-if [[ ! -f /etc/apt/keyrings/rspamd.gpg ]]; then
-  curl -fsSL https://rspamd.com/apt-stable/gpg.key | gpg --dearmor -o /etc/apt/keyrings/rspamd.gpg
+if ! rspamd_key_works; then
+  RSPAMD_KEY_NEW="$(mktemp -d)"
+  if ! curl -fsSL -o "$RSPAMD_KEY_NEW/key" https://rspamd.com/apt-stable/gpg.key \
+     || ! gpg --batch --dearmor -o "$RSPAMD_KEY_NEW/key.gpg" "$RSPAMD_KEY_NEW/key" 9>&-; then
+    rm -rf "$RSPAMD_KEY_NEW"
+    echo "FATAL: the Rspamd package key could not be downloaded. Run the installer again." >&2
+    exit 1
+  fi
+  install -m 0644 "$RSPAMD_KEY_NEW/key.gpg" "$RSPAMD_KEY"
+  rm -rf "$RSPAMD_KEY_NEW"
+  if ! rspamd_key_works; then
+    rm -f "$RSPAMD_KEY"
+    echo "FATAL: the downloaded Rspamd package key is not usable. Run the installer again." >&2
+    exit 1
+  fi
 fi
 echo "deb [signed-by=/etc/apt/keyrings/rspamd.gpg] http://rspamd.com/apt-stable/ $(lsb_release -cs) main" \
   > /etc/apt/sources.list.d/rspamd.list
@@ -209,7 +254,7 @@ getent group apps >/dev/null 2>&1 || groupadd --system apps
 id -u apps >/dev/null 2>&1 || useradd --system --gid apps \
   --home-dir /srv/apps --shell /bin/bash apps
 mkdir -p /srv/apps
-chown apps:apps /srv/apps
+chown root:apps /srv/apps
 chmod 750 /srv/apps
 
 # Operator storage behind the panel's Drive page. Sibling of /srv/apps rather
@@ -306,6 +351,20 @@ EOF
     echo "$RESTIC_PASSWORD" > "$ETC_DIR/backup.key"
     chmod 0400 "$ETC_DIR/backup.key"
   fi
+fi
+
+set_env_value() {
+  local new
+  new="$(mktemp "$ETC_DIR/.env.XXXXXX")"
+  grep -v "^$1=" "$ENV_FILE" > "$new" || true
+  echo "$1=$2" >> "$new"
+  chown --reference="$ENV_FILE" "$new"
+  chmod --reference="$ENV_FILE" "$new"
+  mv "$new" "$ENV_FILE"
+}
+if [[ $HAD_ENV -eq 1 && $PANEL_INSTALLED -eq 0 && -n "$PANEL_HOST" ]] \
+   && ! grep -qxF "PANEL_HOST=$PANEL_HOST" "$ENV_FILE"; then
+  set_env_value PANEL_HOST "$PANEL_HOST"
 fi
 
 #-------------------------------------------------- MariaDB schemas
@@ -415,7 +474,7 @@ log "configuring PowerDNS"
 # the panel hostname resolves to as their ns1/ns2, and on a server with
 # several addresses that is not always the first; a name server that does not
 # answer on its published address makes every zone using it fail to resolve.
-ALL_IPV4=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | paste -sd, - || true)
+ALL_IPV4=$(global_ipv4s | paste -sd, - || true)
 if [[ -z "$ALL_IPV4" ]]; then
   warn "no IPv4 address found for pdns local-address; falling back to 127.0.0.1 only (pdns will only answer locally)"
   PDNS_LOCAL_ADDRESS="127.0.0.1"
@@ -441,6 +500,7 @@ gmysql-dbname=pdns
 gmysql-user=pdns
 gmysql-password=$PDNS_PASS
 local-address=$PDNS_LOCAL_ADDRESS
+local-address-nonexist-fail=no
 local-port=53
 setuid=pdns
 setgid=pdns
@@ -818,18 +878,17 @@ log "configuring UFW"
 # A re-run keeps the operator's rules. The reset here used to wipe every
 # port opened since (apps, a public database) and the rule for an SSH port
 # moved in Settings, locking SSH out.
-# The service ports (web, mail, DNS) are opened once: when ufw was not active
-# before this run, or was but the panel has never been installed here (its
-# unit is written near the end of a first run). A re-run used to open them
-# all again, also the ones the operator had closed since.
+# The service ports (web, mail, DNS) are opened once.
 UFW_OPEN_SERVICES=0
-if ! ufw status 2>/dev/null | grep -q "Status: active"; then
+UFW_ACTIVE=0
+if ufw status 2>/dev/null | grep "Status: active" >/dev/null; then UFW_ACTIVE=1; fi
+if [[ $FIREWALL_WAS_SET -eq 0 ]]; then
   UFW_OPEN_SERVICES=1
-  ufw --force reset >/dev/null
-  ufw default deny incoming
-  ufw default allow outgoing
-elif [[ ! -f /etc/systemd/system/vps-panel.service ]]; then
-  UFW_OPEN_SERVICES=1
+  if [[ $UFW_ACTIVE -eq 0 ]]; then
+    [[ $HAD_ENV -eq 1 ]] || ufw --force reset >/dev/null
+    ufw default deny incoming
+    ufw default allow outgoing
+  fi
 fi
 # The port(s) SSH really listens on: sshd's own (sshd -T needs /run/sshd), a
 # port set on ssh.socket (a drop-in there wins over what sshd -T reports) and
@@ -868,7 +927,12 @@ fi
 # a public port, and webmail's filters need it: added on every run, as
 # update.sh adds it back when it is missing.
 ufw allow from 172.16.0.0/12 to any port 4190 proto tcp comment 'managesieve (webmail)'
-ufw --force enable
+if [[ $FIREWALL_WAS_SET -eq 1 && $UFW_ACTIVE -eq 0 ]]; then
+  warn "the firewall is off and was left off; its rules were kept. Turn it on in the panel under Firewall."
+else
+  ufw --force enable
+fi
+(umask 022; touch "$FIREWALL_SET")
 
 log "configuring fail2ban"
 cat > /etc/fail2ban/jail.d/zz-vps-panel.conf <<'EOF'
@@ -991,48 +1055,44 @@ fi
 #-------------------------------------------------- build agent + panel
 log "building Rust agent (release)"
 cd "$REPO_DIR"
+note_build_commit
 cargo build --release --locked --manifest-path agent/Cargo.toml
+
+log "building the panel in $APP_DIR"
+recover_stopped_update
+HAD_PANEL=0
+if [[ -d "$APP_DIR/.next" ]]; then HAD_PANEL=1; fi
+INSTALL_STAGE=build
+undo_install() {
+  local rc=$?
+  set +e
+  trap - EXIT
+  trap '' INT TERM HUP PIPE
+  if [[ $rc -ne 0 && $HAD_PANEL -eq 1 && "$INSTALL_STAGE" != done ]]; then
+    echo "the installer stopped - putting the panel that was installed back" >&2
+    if [[ "$INSTALL_STAGE" == restart ]]; then
+      roll_back
+    else
+      restore_agent
+      restore_panel
+    fi
+  fi
+  exit "$rc"
+}
+if [[ $HAD_PANEL -eq 1 ]]; then
+  set_panel_aside
+fi
+trap undo_install EXIT
+trap 'exit 130' INT TERM HUP
+build_panel
+rm -f "$BUILDING"
 install -m 0755 -o root -g root \
   "$REPO_DIR/target/release/vps-panel-agent" \
-  /usr/local/bin/vps-panel-agent
-
-log "installing panel files into $APP_DIR"
-rsync -a --delete \
-  --exclude=node_modules --exclude=.next --exclude=target --exclude=.git \
-  --exclude=.env.local \
-  "$REPO_DIR/" "$APP_DIR/"
-
-# rsync runs as root and preserves source ownership, so the tree lands as
-# root-owned. Flip it to vps-panel BEFORE npm so `sudo -u vps-panel npm ci`
-# can create node_modules/ and .next/. Doing this after npm is too late --
-# the npm step fails with EACCES on mkdir node_modules, the `|| npm ci`
-# fallback we used to have masked it by re-running as root, and you ended
-# up with a half-root, half-vps-panel tree that update.sh later trips on.
-chown -R vps-panel:vps-panel "$APP_DIR"
-
-cd "$APP_DIR"
-
-log "installing Node deps and building Next.js"
-sudo -u vps-panel HOME="$VAR_DIR" npm ci --no-audit --no-fund
-# NEXT_TELEMETRY_DISABLED: the Next.js build tool otherwise reports each build
-# (versions, machine size, page counts) to telemetry.nextjs.org.
-sudo -u vps-panel HOME="$VAR_DIR" NEXT_TELEMETRY_DISABLED=1 npm run build
-
-# standalone output: copy the static and public assets into .next/standalone
-# alongside server.js. Run as vps-panel so the copied files inherit the same
-# ownership as the rest of .next/ (which npm just built as that user).
-if [[ -d .next/standalone ]]; then
-  sudo -u vps-panel cp -r public .next/standalone/public 2>/dev/null || true
-  sudo -u vps-panel cp -r .next/static .next/standalone/.next/static
-fi
+  "$AGENT_BIN"
 
 #-------------------------------------------------- systemd units
 log "installing systemd units"
-install -m 0644 "$REPO_DIR/scripts/systemd/vps-panel-agent.service" \
-  /etc/systemd/system/vps-panel-agent.service
-install -m 0644 "$REPO_DIR/scripts/systemd/vps-panel.service" \
-  /etc/systemd/system/vps-panel.service
-systemctl daemon-reload
+install_units
 
 #-------------------------------------------------- nginx vhost for the panel
 log "installing nginx vhost (server_name=$NGINX_SERVER_NAME)"
@@ -1047,45 +1107,90 @@ fi
 # this file later when the operator sets a real FQDN.
 # default_server with a domain too: the panel must answer by IP until the
 # domain's DNS points here, or a --domain install is unreachable.
-LISTEN_DIRECTIVE="listen 80 default_server;\n    listen [::]:80 default_server;"
+PANEL_VHOST=/etc/nginx/sites-available/vps-panel.conf
+SAVED_VHOST="$ETC_DIR/panel-vhost.saved"
+saved_vhost_usable() {
+  local cert="$ETC_DIR/certs/$PANEL_HOST/fullchain.pem"
+  [[ -n "$PANEL_HOST" && -f "$SAVED_VHOST" && -f "$cert" ]] \
+    && grep -qx "# vps-panel-host:$PANEL_HOST" "$SAVED_VHOST" \
+    && grep -q "ssl_certificate .*$cert;" "$SAVED_VHOST" \
+    && openssl x509 -checkend 86400 -noout -in "$cert" >/dev/null 2>&1
+}
+NGINX_DEFAULT=" default_server"
+if other_default_vhost >/dev/null; then
+  NGINX_DEFAULT=""
+fi
+LISTEN_DIRECTIVE="listen 80$NGINX_DEFAULT;\n    listen [::]:80$NGINX_DEFAULT;"
 # Written only on the first install. After that the agent owns the file
 # (hostname changes and SSL issuance re-render it): a re-run used to put the
 # HTTP-only template back over the HTTPS vhost while .env still said
 # COOKIE_SECURE=1, so nobody could log in.
-if [[ -f /etc/nginx/sites-available/vps-panel.conf ]]; then
-  log "keeping the existing panel vhost"
-else
+write_http_vhost() {
   sed -e "s|__PANEL_HOST__|$NGINX_SERVER_NAME|g" \
       -e "s|__ACME_WEBROOT__|$ACME_WEBROOT|g" \
       -e "s|__LISTEN__|$LISTEN_DIRECTIVE|g" \
     "$REPO_DIR/scripts/nginx/panel.conf.template" \
-    > /etc/nginx/sites-available/vps-panel.conf
-fi
-ln -sf /etc/nginx/sites-available/vps-panel.conf /etc/nginx/sites-enabled/vps-panel.conf
+    > "$PANEL_VHOST"
+  if grep -q '^COOKIE_SECURE=1' "$ENV_FILE"; then
+    set_env_value COOKIE_SECURE 0
+  fi
+}
 rm -f /etc/nginx/sites-enabled/default
-nginx -t
+if [[ -f "$PANEL_VHOST" ]]; then
+  log "keeping the existing panel vhost"
+  ln -sf "$PANEL_VHOST" /etc/nginx/sites-enabled/vps-panel.conf
+  nginx -t
+else
+  if saved_vhost_usable; then
+    log "putting the panel vhost with its certificate back"
+    install -m 0644 "$SAVED_VHOST" "$PANEL_VHOST"
+    ln -sf "$PANEL_VHOST" /etc/nginx/sites-enabled/vps-panel.conf
+    if ! nginx -t; then
+      warn "nginx did not accept the saved panel vhost; using plain HTTP"
+      write_http_vhost
+    elif ! grep -q '^COOKIE_SECURE=1' "$ENV_FILE"; then
+      set_env_value COOKIE_SECURE 1
+    fi
+  else
+    write_http_vhost
+    ln -sf "$PANEL_VHOST" /etc/nginx/sites-enabled/vps-panel.conf
+  fi
+  if ! nginx -t; then
+    rm -f /etc/nginx/sites-enabled/vps-panel.conf "$PANEL_VHOST"
+    echo "FATAL: nginx did not accept the panel's vhost, so it was removed again. Fix what nginx says above and run the installer again." >&2
+    exit 1
+  fi
+fi
+rm -f "$SAVED_VHOST"
 systemctl reload nginx
 
 #-------------------------------------------------- start services
 log "enabling agent and panel"
-# restart, not `enable --now`: on a re-run both are already running, and
-# `--now` left the old agent and the old panel process on the new files.
 systemctl enable vps-panel-agent.service vps-panel.service
-systemctl restart vps-panel-agent.service
-sleep 1
-systemctl restart vps-panel.service
-sleep 3
-# Type=simple: restart succeeds even when the process exits right after.
-for unit in vps-panel-agent.service vps-panel.service; do
-  if ! systemctl is-active --quiet "$unit"; then
-    warn "$unit is not running. Check: journalctl -u $unit -n 50"
-  fi
-done
+if [[ $PANEL_INSTALLED -eq 1 ]]; then
+  wait_for_tasks
+fi
+INSTALL_STAGE=restart
+if restart_and_watch; then
+  INSTALL_STAGE=done
+  record_installed
+  rm -rf "$PREV_DIR"
+elif [[ $HAD_PANEL -eq 1 ]]; then
+  exit 1
+else
+  INSTALL_STAGE=done
+  warn "the panel is not running yet. Fix what the lines above say, then run the installer again."
+fi
+trap - EXIT INT TERM HUP
 
 #-------------------------------------------------- summary
 log "panel ready"
-if [[ -n "$PANEL_HOST" ]]; then
-  PANEL_URL="http://$PANEL_HOST"
+ENV_HOST="$(grep -E '^PANEL_HOST=' "$ENV_FILE" | head -1 | cut -d= -f2- || true)"
+if grep -q '^COOKIE_SECURE=1' "$ENV_FILE"; then
+  PANEL_URL="https://$ENV_HOST"
+  HOSTNAME_NOTE="HTTPS is on."
+elif [[ -n "$PANEL_HOST" ]]; then
+  PANEL_URL="http://$ENV_HOST"
   HOSTNAME_NOTE="HTTPS: issue a cert from Settings -> Issue cert after DNS is live."
 else
   PANEL_URL="http://${PUBLIC_IP:-<server-ip>}"

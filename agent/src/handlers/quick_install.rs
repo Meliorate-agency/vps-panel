@@ -526,6 +526,125 @@ async fn ensure_mariadb_docker_ordering() {
     }
 }
 
+const POSTGRES_UNIT_DROPIN_PATH: &str =
+    "/etc/systemd/system/postgresql@.service.d/10-vps-panel-docker.conf";
+
+const POSTGRES_UNIT_DROPIN: &str = "\
+# Written by vps-panel-agent. Do not edit by hand.
+[Unit]
+After=docker.service
+";
+
+fn postgres_lists_bridge(conf: &str) -> bool {
+    active_listen_addresses(conf)
+        .is_some_and(|v| v.split(',').any(|addr| addr.trim() == "172.17.0.1"))
+}
+
+async fn sync_postgres_docker_ordering() -> Option<&'static str> {
+    let conf = match detect_postgres_version().await {
+        Some(v) => tokio::fs::read_to_string(format!("/etc/postgresql/{v}/main/postgresql.conf"))
+            .await
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let path = std::path::Path::new(POSTGRES_UNIT_DROPIN_PATH);
+    let current = tokio::fs::read_to_string(path).await.ok();
+    let done = if postgres_lists_bridge(&conf) {
+        if current.as_deref() == Some(POSTGRES_UNIT_DROPIN) {
+            return None;
+        }
+        if let Err(e) = crate::fs_atomic::ensure_dir(path.parent().unwrap(), 0o755).await {
+            tracing::warn!(error = %e, "could not create the postgresql@.service.d directory");
+            return None;
+        }
+        if let Err(e) = crate::fs_atomic::write(path, POSTGRES_UNIT_DROPIN.as_bytes(), 0o644).await {
+            tracing::warn!(error = %e, "could not write {POSTGRES_UNIT_DROPIN_PATH}");
+            return None;
+        }
+        "PostgreSQL now starts after Docker"
+    } else {
+        current.as_ref()?;
+        if let Err(e) = crate::fs_atomic::remove_if_exists(path).await {
+            tracing::warn!(error = %e, "could not remove {POSTGRES_UNIT_DROPIN_PATH}");
+            return None;
+        }
+        let _ = tokio::fs::remove_dir(path.parent().unwrap()).await;
+        "PostgreSQL no longer waits for Docker: it does not listen on the docker bridge address"
+    };
+    let _ = exec::run("systemctl", ["daemon-reload"]).await;
+    Some(done)
+}
+
+async fn ensure_postgres_docker_ordering() {
+    if let Some(done) = sync_postgres_docker_ordering().await {
+        tracing::info!("{POSTGRES_UNIT_DROPIN_PATH}: {done}");
+    }
+}
+
+async fn sync_postgres_docker_ordering_logged(task: &crate::ipc::tasks::TaskHandle) {
+    if let Some(done) = sync_postgres_docker_ordering().await {
+        task.log(format!("{POSTGRES_UNIT_DROPIN_PATH}: {done}"));
+    }
+}
+
+async fn restart_logged(task: &crate::ipc::tasks::TaskHandle, unit: &str) -> bool {
+    task.log(format!("$ systemctl restart {unit}"));
+    let res =
+        exec::run_streaming("systemctl", ["restart", unit], |l| task.log(l.to_string())).await;
+    if matches!(res, Ok(0)) {
+        return true;
+    }
+    task.log(format!("systemctl restart {unit} failed: {res:?}"));
+    false
+}
+
+async fn restart_mariadb_with(
+    task: &crate::ipc::tasks::TaskHandle,
+    previous: Option<&str>,
+    want: &str,
+    wanted_bind: &str,
+) -> bool {
+    let path = std::path::Path::new(MARIADB_DOCKER_DROPIN_PATH);
+    if previous != Some(want) {
+        if let Err(e) = crate::fs_atomic::write(path, want.as_bytes(), 0o644).await {
+            task.log(format!("failed to write {MARIADB_DOCKER_DROPIN_PATH}: {e}"));
+            return false;
+        }
+    }
+    sync_mariadb_docker_ordering_logged(task).await;
+    if restart_logged(task, "mariadb").await {
+        let now = current_system_db_bind(3306).await;
+        if now.as_deref() == Some(wanted_bind) {
+            return true;
+        }
+        task.log(listener_mismatch("MariaDB", now.as_deref()));
+    }
+    if previous == Some(want) {
+        return false;
+    }
+    task.log("putting the previous MariaDB address setting back".to_string());
+    let put_back = match previous {
+        Some(old) => crate::fs_atomic::write(path, old.as_bytes(), 0o644).await,
+        None => crate::fs_atomic::remove_if_exists(path).await.map(|_| ()),
+    };
+    if let Err(e) = put_back {
+        task.log(format!("could not put {MARIADB_DOCKER_DROPIN_PATH} back: {e}"));
+    }
+    sync_mariadb_docker_ordering_logged(task).await;
+    if restart_logged(task, "mariadb").await {
+        task.log("MariaDB runs again with its previous address setting".to_string());
+    }
+    false
+}
+
+fn listener_mismatch(engine: &str, now: Option<&str>) -> String {
+    match now {
+        Some("0.0.0.0") => format!("{engine} still listens on every address"),
+        Some(_) => format!("{engine} still listens on this server only"),
+        None => format!("{engine} does not listen on its port"),
+    }
+}
+
 async fn sync_mariadb_docker_ordering_logged(task: &crate::ipc::tasks::TaskHandle) {
     if let Some(done) = sync_mariadb_docker_ordering().await {
         task.log(format!("{MARIADB_UNIT_DROPIN_PATH}: {done}"));
@@ -549,25 +668,10 @@ async fn ensure_mariadb_docker_bridge_bind(task: &crate::ipc::tasks::TaskHandle)
         task.log(format!(
             "writing {MARIADB_DOCKER_DROPIN_PATH} so MariaDB accepts connections from the docker bridge"
         ));
-        if let Err(e) = crate::fs_atomic::write(path, MARIADB_DOCKER_DROPIN.as_bytes(), 0o644).await
-        {
-            task.log(format!(
-                "failed to write {MARIADB_DOCKER_DROPIN_PATH}: {e} — phpMyAdmin will not be able to reach MariaDB"
-            ));
+        if restart_mariadb_with(task, current.as_deref(), MARIADB_DOCKER_DROPIN, "127.0.0.1").await {
+            task.log("mariadb restarted; bridge bind active".to_string());
         } else {
-            sync_mariadb_docker_ordering_logged(task).await;
-            task.log("$ systemctl restart mariadb".to_string());
-            let res = exec::run_streaming("systemctl", ["restart", "mariadb"], |l| {
-                task.log(l.to_string())
-            })
-            .await;
-            match res {
-                Ok(0) => task.log("mariadb restarted; bridge bind active".to_string()),
-                Ok(code) => {
-                    task.log(format!("systemctl restart mariadb exited with code {code}"))
-                }
-                Err(e) => task.log(format!("systemctl restart mariadb error: {e}")),
-            }
+            task.log("phpMyAdmin will not be able to reach MariaDB".to_string());
         }
     }
 
@@ -1232,10 +1336,17 @@ async fn write_roundcube_sieve_conf() -> bool {
 
 pub async fn ensure_roundcube_managesieve() {
     ensure_mariadb_docker_ordering().await;
+    ensure_postgres_docker_ordering().await;
     if write_roundcube_sieve_conf().await {
         let _ = exec::run("docker", ["restart", "roundcube"]).await;
         tracing::info!("roundcube: filters and out of office on");
     }
+}
+
+pub(crate) async fn roundcube_mail_host() -> Option<String> {
+    let host = current_docker_env("roundcube", "ROUNDCUBEMAIL_DEFAULT_HOST").await?;
+    let host = host.rsplit("://").next().unwrap_or_default().trim();
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 #[derive(Serialize)]
@@ -1322,10 +1433,10 @@ pub async fn update_roundcube_settings(
             "mail_host may only contain letters, digits, hyphens and dots".into(),
         ));
     }
-    if !(1..65535).contains(&req.imap_port) {
+    if !(1..=65535).contains(&req.imap_port) {
         return Err(AgentError::Invalid("imap_port out of range".into()));
     }
-    if !(1..65535).contains(&req.smtp_port) {
+    if !(1..=65535).contains(&req.smtp_port) {
         return Err(AgentError::Invalid("smtp_port out of range".into()));
     }
 
@@ -2054,7 +2165,6 @@ async fn set_mariadb_bind(
 
     tokio::spawn(async move {
         task.start();
-        let path = std::path::Path::new(MARIADB_DOCKER_DROPIN_PATH);
         let want = if bind == "0.0.0.0" {
             MARIADB_PUBLIC_DROPIN
         } else if docker_bridge_gateway_present().await {
@@ -2062,31 +2172,21 @@ async fn set_mariadb_bind(
         } else {
             MARIADB_LOCAL_DROPIN
         };
-        let current = tokio::fs::read_to_string(path).await.ok();
-        if current.as_deref() == Some(want) {
+        let current = tokio::fs::read_to_string(MARIADB_DOCKER_DROPIN_PATH).await.ok();
+        let changed = current.as_deref() != Some(want);
+        if !restart_needed(changed, current_system_db_bind(3306).await.as_deref(), &bind) {
             task.log(format!(
-                "{MARIADB_DOCKER_DROPIN_PATH} already up to date for bind={bind} — no mariadb restart needed"
+                "{MARIADB_DOCKER_DROPIN_PATH} already up to date for bind={bind} - no mariadb restart needed"
             ));
             sync_mariadb_docker_ordering_logged(&task).await;
         } else {
-            task.log(format!(
-                "rewriting {MARIADB_DOCKER_DROPIN_PATH} for bind={bind}"
-            ));
-            if let Err(e) =
-                crate::fs_atomic::write(path, want.as_bytes(), 0o644).await
-            {
-                task.log(format!("failed to write {MARIADB_DOCKER_DROPIN_PATH}: {e}"));
-                task.finish(false);
-                return;
-            }
-            sync_mariadb_docker_ordering_logged(&task).await;
-            task.log("$ systemctl restart mariadb".to_string());
-            let res = exec::run_streaming("systemctl", ["restart", "mariadb"], |l| {
-                task.log(l.to_string())
-            })
-            .await;
-            if !matches!(res, Ok(0)) {
-                task.log(format!("systemctl restart mariadb failed: {res:?}"));
+            task.log(if changed {
+                format!("rewriting {MARIADB_DOCKER_DROPIN_PATH} for bind={bind}")
+            } else {
+                "MariaDB does not listen where this setting says; restarting it".to_string()
+            });
+            if !restart_mariadb_with(&task, current.as_deref(), want, &bind).await {
+                task.log("MariaDB's address was not changed. Firewall left unchanged.".to_string());
                 task.finish(false);
                 return;
             }
@@ -2123,6 +2223,10 @@ async fn set_mariadb_bind(
     });
 
     Ok(Json(TaskAccepted { task_id }))
+}
+
+fn restart_needed(changed: bool, listening: Option<&str>, wanted: &str) -> bool {
+    changed || listening != Some(wanted)
 }
 
 const PG_HBA_MARKER: &str = "# vps-panel:public-bind";
@@ -2172,6 +2276,18 @@ fn chown_postgres_config(task: &crate::ipc::tasks::TaskHandle, path: &str) {
         None => task.log(format!(
             "warning: user 'postgres' not found; left {path} root-owned (cluster may fail to start)"
         )),
+    }
+}
+
+async fn restore_postgres_config(
+    task: &crate::ipc::tasks::TaskHandle,
+    path: &str,
+    content: &str,
+    mode: u32,
+) {
+    match crate::fs_atomic::write(std::path::Path::new(path), content.as_bytes(), mode).await {
+        Ok(()) => chown_postgres_config(task, path),
+        Err(e) => task.log(format!("could not put {path} back: {e}")),
     }
 }
 
@@ -2265,7 +2381,7 @@ fn ensure_bridge_hba(content: &str) -> String {
     out
 }
 
-fn ensure_listen_includes_bridge(content: &str) -> String {
+fn active_listen_addresses(content: &str) -> Option<String> {
     let mut active_val: Option<String> = None;
     for line in content.lines() {
         let t = line.trim_start();
@@ -2280,6 +2396,11 @@ fn ensure_listen_includes_bridge(content: &str) -> String {
             }
         }
     }
+    active_val
+}
+
+fn ensure_listen_includes_bridge(content: &str) -> String {
+    let active_val = active_listen_addresses(content);
     if let Some(v) = &active_val {
         if v == "*" || v.split(',').any(|p| p.trim() == "172.17.0.1") {
             return content.to_string();
@@ -2388,6 +2509,7 @@ async fn ensure_postgres_docker_bridge_bind(task: &crate::ipc::tasks::TaskHandle
         Err(e) => task.log(format!("could not read {hba_path}: {e}")),
     }
 
+    sync_postgres_docker_ordering_logged(task).await;
     if restart {
         task.log("$ systemctl restart postgresql".to_string());
         let res = exec::run_streaming("systemctl", ["restart", "postgresql"], |l| {
@@ -2479,7 +2601,17 @@ async fn set_postgres_bind(
             ));
         }
 
-        let hba = tokio::fs::read_to_string(&hba_path).await.unwrap_or_default();
+        let hba = match tokio::fs::read_to_string(&hba_path).await {
+            Ok(s) => s,
+            Err(e) => {
+                task.log(format!("could not read {hba_path}: {e}"));
+                if pg_changed {
+                    restore_postgres_config(&task, &pgconf_path, &pgconf, 0o644).await;
+                }
+                task.finish(false);
+                return;
+            }
+        };
         let new_hba = if bind == "0.0.0.0" {
             ensure_public_hba(&hba)
         } else {
@@ -2499,6 +2631,9 @@ async fn set_postgres_bind(
             .await
             {
                 task.log(format!("failed to write {hba_path}: {e}"));
+                if pg_changed {
+                    restore_postgres_config(&task, &pgconf_path, &pgconf, 0o644).await;
+                }
                 task.finish(false);
                 return;
             }
@@ -2507,27 +2642,43 @@ async fn set_postgres_bind(
             task.log(format!("{hba_path} already up to date for bind={bind}"));
         }
 
-        if pg_changed || hba_changed {
-            task.log("$ systemctl restart postgresql".to_string());
-            let res = exec::run_streaming(
-                "systemctl",
-                ["restart", "postgresql"],
-                |l| task.log(l.to_string()),
-            )
-            .await;
-            if !matches!(res, Ok(0)) {
-                task.log(format!("systemctl restart postgresql failed: {res:?}"));
-                task.finish(false);
-                return;
+        let changed = pg_changed || hba_changed;
+        if restart_needed(changed, current_system_db_bind(5432).await.as_deref(), &bind) {
+            if !changed {
+                task.log("PostgreSQL does not listen where this setting says; restarting it".to_string());
             }
-
-            if !postgres_is_ready().await {
-                task.log(
-                    "postgresql did not come back up after restart - check \
-                     /var/log/postgresql/postgresql-*-main.log. Firewall left unchanged; \
-                     refusing to expose a down database."
-                        .to_string(),
-                );
+            sync_postgres_docker_ordering_logged(&task).await;
+            let mut applied = false;
+            if restart_logged(&task, "postgresql").await {
+                if !postgres_is_ready().await {
+                    task.log(
+                        "PostgreSQL did not come back after the restart. Its log is in \
+                         /var/log/postgresql."
+                            .to_string(),
+                    );
+                } else {
+                    let now = current_system_db_bind(5432).await;
+                    applied = now.as_deref() == Some(bind.as_str());
+                    if !applied {
+                        task.log(listener_mismatch("PostgreSQL", now.as_deref()));
+                    }
+                }
+            }
+            if !applied {
+                if changed {
+                    task.log("putting the previous PostgreSQL address setting back".to_string());
+                    if pg_changed {
+                        restore_postgres_config(&task, &pgconf_path, &pgconf, 0o644).await;
+                    }
+                    if hba_changed {
+                        restore_postgres_config(&task, &hba_path, &hba, 0o640).await;
+                    }
+                    sync_postgres_docker_ordering_logged(&task).await;
+                    if restart_logged(&task, "postgresql").await && postgres_is_ready().await {
+                        task.log("PostgreSQL runs again with its previous address setting".to_string());
+                    }
+                }
+                task.log("PostgreSQL's address was not changed. Firewall left unchanged.".to_string());
                 task.finish(false);
                 return;
             }
@@ -2684,6 +2835,28 @@ mod tests {
     }
 
     #[test]
+    fn postgres_waits_for_docker_only_while_it_lists_the_bridge_address() {
+        assert!(postgres_lists_bridge("listen_addresses = 'localhost,172.17.0.1'\n"));
+        assert!(postgres_lists_bridge("listen_addresses='172.17.0.1 , localhost' # both\n"));
+        assert!(!postgres_lists_bridge("listen_addresses = '*'\n"));
+        assert!(!postgres_lists_bridge("#listen_addresses = 'localhost,172.17.0.1'\n"));
+        assert!(!postgres_lists_bridge("listen_addresses = '172.17.0.10'\n"));
+        assert!(!postgres_lists_bridge(""));
+        assert!(POSTGRES_UNIT_DROPIN.contains("\nAfter=docker.service\n"));
+        assert!(!POSTGRES_UNIT_DROPIN.contains("\nRequires=") && !POSTGRES_UNIT_DROPIN.contains("\nWants="));
+        assert!(!POSTGRES_UNIT_DROPIN.contains("[Service]"));
+    }
+
+    #[test]
+    fn a_database_is_restarted_when_it_does_not_listen_as_set() {
+        assert!(!restart_needed(false, Some("127.0.0.1"), "127.0.0.1"));
+        assert!(!restart_needed(false, Some("0.0.0.0"), "0.0.0.0"));
+        assert!(restart_needed(false, None, "127.0.0.1"));
+        assert!(restart_needed(false, Some("127.0.0.1"), "0.0.0.0"));
+        assert!(restart_needed(true, Some("127.0.0.1"), "127.0.0.1"));
+    }
+
+    #[test]
     fn docker_bind_comes_from_the_binding_with_that_host_port() {
         assert_eq!(parse_docker_bind("ip=127.0.0.1;").as_deref(), Some("127.0.0.1"));
         assert_eq!(parse_docker_bind("ip=;").as_deref(), Some("0.0.0.0"));
@@ -2781,6 +2954,7 @@ pub(crate) async fn uninstall(slug: &str, log: &(dyn Fn(String) + Sync)) -> Resu
             purge_packages(&installed_packages("postgresql*").await, log).await?;
             let _ = tokio::fs::remove_dir_all("/var/lib/postgresql").await;
             let _ = tokio::fs::remove_dir_all("/etc/postgresql").await;
+            ensure_postgres_docker_ordering().await;
             Ok(())
         }
         "docker" => {
@@ -2807,6 +2981,7 @@ pub(crate) async fn uninstall(slug: &str, log: &(dyn Fn(String) + Sync)) -> Resu
             let _ = exec::run("systemctl", ["stop", "tailscaled"]).await;
             purge_packages(&installed_packages("tailscale*").await, log).await?;
             let _ = tokio::fs::remove_dir_all("/var/lib/tailscale").await;
+            let _ = tokio::fs::remove_file("/etc/sysctl.d/99-vps-panel-tailscale.conf").await;
             Ok(())
         }
         other => Err(format!("{other} has no uninstall step")),

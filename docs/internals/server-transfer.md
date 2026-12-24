@@ -81,7 +81,14 @@ The sending side.
   (PostgreSQL: only role lines of the chosen roles; MariaDB: only grants on the chosen databases), saves the zones
   as `dns/<zone>.json`, mail rows as `mail/<domain>.json` (`SavedMail`: the domain's IP preference, mailboxes with
   their password hashes and quotas, forwarders), saves Docker images as `img/<app>.tar.zst`, then packs the owned paths. The apps are started
-  again unless `keep_stopped`, also after a failure.
+  again unless `keep_stopped` (those are disabled too, so a restart of the server does not start them), and always
+  after a failure. An app that was not running before is not started. The apps that must run again are kept in
+  `OUT_DIR/.stopped-<id>.json`; `startup_cleanup` at agent start starts them when packing was cut off, and removes
+  what packing left.
+- `apps-left-stopped.json` in `OUT_DIR`: the running apps a transfer left stopped (`keep_stopped`). `AppItem.stopped`
+  (someone stopped the app, so the other server does not start it either) is false for them, so a second transfer
+  starts them there. Start or Stop of the app here takes it off the list (`switched_by_a_person`). For every app that
+  will stay off on the other server the manifest has a warning.
 - `write_bundle`: logs through the task tracker (`log_live`) because it runs on a blocking thread.
 - `GET /transfers/bundles/{name}/file`: the bundle with Range support, ETag is its sha256 (used by the pull
   link route). `GET`/`DELETE /transfers/bundles/{name}`: its sidecar, or remove it.
@@ -94,26 +101,27 @@ The receiving side.
 
 - `POST /transfers/check` takes a manifest (sent ahead by the source) and answers per item `ok`, `warn` or `block`
   with a reason, and `can_accept`. Blocks: an app, site, zone or database of that name exists here; an app folder
-  exists and is not empty; a different deploy key of that name; a newer bundle format; not enough disk (three times
-  the bundle plus 2 GiB on `/var/lib`). Warnings: a port taken here (with the new port), another CPU architecture
+  exists and is not empty; a different deploy key of that name; a Docker volume of the app is here already; a newer bundle format; not enough disk (three times
+  the bundle plus 2 GiB on `/var/lib`). Warnings: a port taken here (with the new port), a certificate for the name is here already, another CPU architecture
   for Docker images, PostgreSQL, pgvector or Docker to be installed. Ports already handed to an earlier item of the
   same transfer count as taken.
 - `POST /transfers/pull` `{id, url, secret}`: pulls the bundle into `IN_DIR` with the snapshot puller
   (`PULL_DEST`), task `transfers.pull:<id>`.
 - `POST /transfers/import` `{id, passphrase}`: task `transfers.import:<id>`. Runs the checks again (blocked items
-  are skipped and listed), then the steps `unpack`, `packages`, `files`, `panel`, `mariadb`, `postgres`, `dns`, `mail`, `ssh`,
+  are skipped and listed), then the steps `packages`, `unpack`, `files`, `panel`, `mariadb`, `postgres`, `dns`, `mail`, `ssh`,
   `docker`, `start`. Each finished step is recorded in the journal (`STAGE_DIR/<id>.journal.json`, mode `0600`),
   and so is every object the moment it is created (placed paths, panel rows, databases, roles, accounts, zone ids,
-  units, images, volumes, ports), so running the import again continues after the last finished step and Discard
+  units, images, volumes, ports), before it is made, so running the import again continues after the last finished step and Discard
   knows exactly what to remove. On success the staging folder and the incoming bundle are deleted; the journal is
-  kept for the status screen.
+  kept for the status screen. A database that was not loaded to its end is dropped and loaded again (`next_load`,
+  `loaded`); the panel rows of a site or an app go in one transaction (`insert_site`, `insert_app`).
 - `unpack_blocking`: entries go into `STAGE_DIR/<id>/`. Under `fs/` only `entry_allowed` paths, and every ancestor
   of an owned path must be a directory in the archive (no symlink parents); outside `fs/` only `db/`, `dns/` and
   `img/` files. Every file is checked against the index checksums. A bundle with anything else is refused whole.
 - Mail (`mail` step, after `dns`): the check blocks when the mail server is not set up here (no mail database,
   no `/etc/postfix` or no `dovecot`), when the domain or one of its mailboxes exists, when `/var/vmail/<domain>` is
   not empty, or when a different DKIM key of that name is here (an identical one is kept). A mail certificate
-  already here is kept. The rows go in one transaction; mailboxes and forwarders from `mail/<domain>.json` are
+  already here is kept as below. The rows go in one transaction; mailboxes and forwarders from `mail/<domain>.json` are
   checked to belong to the domain. Then the ACME helper vhost (`ensure_mail_http_vhost`), the outgoing-IP rules
   (`mail_ip::domain_added`) and the mail SNI maps are refreshed and Postfix and Dovecot reloaded. DNS records are
   not touched unless the zone came in the same transfer: mail keeps going to the old server until MX points here,
@@ -121,7 +129,12 @@ The receiving side.
 - Login keys (`ssh` step): the user must exist here (else blocked). A key already authorized is left alone. The
   line is checked against its fingerprint again, appended, and the file set `0600` and owned by the user.
 - `place`: moves a staged path into place; an existing path is refused (an empty directory is replaced). Owners
-  are mapped by user and group name; names unknown here go to root and are noted.
+  are mapped by user and group name while the files are still staged; names unknown here go to root and are noted.
+  Docker volumes keep their numbers. When one path of an item cannot be placed, the paths already placed for it are
+  taken back (`take_back`), except one another item of the transfer uses too, such as a folder two apps share
+  (`used_by_others`). Redirects or custom nginx settings left here for the same name block the item in the checks.
+- `place_certificate`: a certificate already here is kept while it is valid and covers every name of the moved one;
+  otherwise it is set aside in the staging and put back by Discard.
 - Deploy keys: placed only when no key of that name is here, the private key is set `0600` and the public one
   `0644`; the `Host` block is appended to `/root/.ssh/config` unless one for that alias exists. A different key of
   the same name skips the apps that need it.
@@ -144,12 +157,14 @@ The receiving side.
   MariaDB: missing accounts are created with their hashes, only grants on the moved databases are applied.
 - DNS: each zone is inserted in one MariaDB transaction (`insert_zone`, refused if the name exists), then records
   pointing at the source's IPv4/IPv6 are moved to this server's addresses.
-- `start`: daemon-reload, enable and start the units, `nginx -t` and reload; results per item are logged.
+- `start`: daemon-reload, enable and start the units, `nginx -t` and reload; results per item are logged. An app that was
+  stopped on the source (`AppItem.stopped`) stays stopped.
 - `POST /transfers/manifest` `{id, passphrase}`: opens a pulled bundle and returns its manifest (checked with
   `check_manifest`), so the panel can compare it with the request that was accepted before it imports.
 - `GET /transfers/{id}/status`: whether the bundle arrived, and the journal.
 - `POST /transfers/discard` `{id}`: refused while the import runs and after it finished (remove items one by one
-  then). Otherwise undoes what the journal records: units, containers and images, volumes, mail domains (with their
+  then). Runs as the task `transfers.discard:<id>`; a request that takes longer than 50 seconds is told that it goes
+  on in the background. Otherwise undoes what the journal records: units, containers and images, volumes, mail domains (with their
   mailboxes and forwarders) and the helper vhosts made for them, added login keys, placed paths, the added
   `Host` blocks, zones, PostgreSQL databases and roles, MariaDB databases and accounts, panel rows; then deletes the
   staging folder and the bundle. What could not be removed stays in the journal and is reported.
@@ -172,7 +187,8 @@ What happens after a transfer: bringing over mail that arrived late, and removin
   each domain must be a mail domain here. Walks `/var/vmail/<domain>` and copies the message files (`cur/` and
   `new/` of every folder, plus `maildirfolder` markers; never `tmp/`, Dovecot index files or dot files) whose
   ctime or mtime is at or after `since` into a bundle `xfer-<id>` under `msync/<domain>/…`. Every file is in the
-  index with its checksum. The panel uses the time of the last finished sync (or of the transfer) minus 10 minutes.
+  index with its checksum. A message that a mail program renames or deletes meanwhile is found under its new name or
+  left out (`copy_message`). The panel uses the time of the last finished sync (or of the transfer) minus 10 minutes.
 - `POST /transfers/mailsync/import` `{id, passphrase}` (target, task `transfers.mailsync-import:<id>`): every
   domain must be a mail domain here. Unpacks only regular files under `msync/` into
   `STAGE_DIR/<id>-msync`, checks every checksum, then places each file under `/var/vmail/<domain>/` unless the

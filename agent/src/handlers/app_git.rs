@@ -3,13 +3,100 @@ use crate::exec;
 use crate::fs_atomic;
 use crate::ipc::tasks::TaskHandle;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 pub const MIRROR_ROOT: &str = "/var/lib/vps-panel-git";
 
+const FIRST_COPY_LIMIT: Duration = Duration::from_secs(30 * 60);
+const SET_ASIDE_DIR: &str = "vps-panel-set-aside";
+
 pub fn mirror_path(app: &str) -> String {
     format!("{MIRROR_ROOT}/{app}.git")
+}
+
+fn url_file(app: &str) -> PathBuf {
+    PathBuf::from(format!("{MIRROR_ROOT}/{app}.url"))
+}
+
+#[derive(Debug, PartialEq)]
+struct Remote {
+    url: String,
+    base: String,
+    user: Option<String>,
+    password: Option<String>,
+}
+
+fn read_remote(url: &str) -> Remote {
+    let plain = || Remote { url: url.to_string(), base: String::new(), user: None, password: None };
+    let Some((scheme, rest)) = url.split_once("://").filter(|(s, _)| matches!(*s, "http" | "https")) else {
+        return plain();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let Some((login, host)) = authority.rsplit_once('@') else {
+        return plain();
+    };
+    let (user, password) = match login.split_once(':') {
+        Some((u, p)) => (u, Some(percent_decoded(p))),
+        None => (login, None),
+    };
+    Remote {
+        url: format!("{scheme}://{host}{path}"),
+        base: format!("{scheme}://{host}"),
+        user: Some(percent_decoded(user)).filter(|u| !u.is_empty()),
+        password: password.filter(|p| !p.is_empty()),
+    }
+}
+
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(bytes[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn shown_url(url: &str) -> String {
+    read_remote(url).url
+}
+
+const LOGIN_HELPER: &str = "!f() { test \"$1\" = get && printf 'username=%s\\npassword=%s\\n' \
+\"$VPS_PANEL_GIT_USER\" \"$VPS_PANEL_GIT_PASSWORD\"; }; f";
+
+impl Remote {
+    fn has_login(&self) -> bool {
+        self.user.is_some() || self.password.is_some()
+    }
+
+    fn login_args(&self) -> Vec<String> {
+        let setting = |name: &str, value: &str| {
+            ["-c".to_string(), format!("credential.{}.{name}={value}", self.base)]
+        };
+        match (&self.user, &self.password) {
+            (_, Some(_)) => [setting("helper", ""), setting("helper", LOGIN_HELPER)].concat(),
+            (Some(user), None) => setting("username", user).to_vec(),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    fn login_env(&self) -> Vec<(&'static str, String)> {
+        match &self.password {
+            Some(p) => vec![
+                ("VPS_PANEL_GIT_USER", self.user.clone().unwrap_or_default()),
+                ("VPS_PANEL_GIT_PASSWORD", p.clone()),
+            ],
+            None => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -46,7 +133,7 @@ pub fn owner_for_uid(uid: u32) -> AgentResult<Option<Owner>> {
             .ok_or_else(|| AgentError::Invalid(format!("no user has uid {uid}")))?;
         Ok(Some(Owner {
             name: user.name,
-            home: user.dir.display().to_string(),
+            home: super::apps::home_for(&user.dir.display().to_string()),
             gid: user.gid.as_raw(),
         }))
     }
@@ -117,6 +204,10 @@ pub async fn owner_git_logged(
 
 async fn logged(cmd: &str, argv: &[String], task: &TaskHandle) -> AgentResult<()> {
     let code = exec::run_streaming(cmd, argv, |l| task.log(l.to_string())).await?;
+    finished(cmd, code)
+}
+
+fn finished(cmd: &str, code: i32) -> AgentResult<()> {
     if code != 0 {
         return Err(AgentError::Subprocess {
             cmd: cmd.to_string(),
@@ -142,6 +233,7 @@ pub async fn update_mirror(
     let lock = mirror_lock(app);
     let _guard = lock.lock().await;
     let mirror = mirror_path(app);
+    let remote = read_remote(url);
     fs_atomic::ensure_dir(Path::new(MIRROR_ROOT), 0o711).await?;
     remove_leftovers(app).await;
 
@@ -149,11 +241,15 @@ pub async fn update_mirror(
         let _ = tokio::fs::remove_dir_all(&mirror).await;
         let tmp = format!("{mirror}.tmp-{}", uuid::Uuid::new_v4().simple());
         if let Some(t) = task {
-            t.log(format!("mirroring {url}"));
+            t.log(format!("mirroring {}", remote.url));
         }
         let made = async {
-            root_git(&["clone", "--bare", "--config", "core.sharedRepository=0640", "--", url, &tmp], task)
-                .await?;
+            root_git(
+                &remote,
+                &["clone", "--bare", "--config", "core.sharedRepository=0640", "--", &remote.url, &tmp],
+                task,
+            )
+            .await?;
             exec::run(
                 "git",
                 ["--git-dir", &tmp, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"],
@@ -170,15 +266,17 @@ pub async fn update_mirror(
             let _ = tokio::fs::remove_dir_all(&tmp).await;
             return Err(access_hint(e));
         }
+        keep_login(app, url, &remote).await?;
     } else {
+        keep_login(app, url, &remote).await?;
         let current = exec::run("git", ["--git-dir", &mirror, "remote", "get-url", "origin"])
             .await
             .map(|o| o.stdout.trim().to_string())
             .ok();
-        if current.as_deref() != Some(url) {
-            exec::run("git", ["--git-dir", &mirror, "remote", "set-url", "origin", url]).await?;
+        if current.as_deref() != Some(remote.url.as_str()) {
+            exec::run("git", ["--git-dir", &mirror, "remote", "set-url", "origin", &remote.url]).await?;
         }
-        root_git(&["--git-dir", &mirror, "fetch", "--prune", "origin"], task)
+        root_git(&remote, &["--git-dir", &mirror, "fetch", "--prune", "origin"], task)
             .await
             .map_err(access_hint)?;
         if let Some(gid) = group {
@@ -191,6 +289,82 @@ pub async fn update_mirror(
         }
     }
     Ok(mirror)
+}
+
+async fn keep_login(app: &str, url: &str, remote: &Remote) -> AgentResult<()> {
+    let file = url_file(app);
+    if remote.has_login() {
+        fs_atomic::write(&file, url.as_bytes(), 0o600).await
+    } else {
+        fs_atomic::remove_if_exists(&file).await
+    }
+}
+
+pub async fn take_logins_out_of_mirrors() {
+    let Ok(mut rd) = tokio::fs::read_dir(MIRROR_ROOT).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(app) = file.strip_suffix(".git") else {
+            continue;
+        };
+        let lock = mirror_lock(app);
+        let _guard = lock.lock().await;
+        let Some(url) = origin_of(&mirror_path(app)).await else {
+            continue;
+        };
+        let remote = read_remote(&url);
+        if !remote.has_login() {
+            continue;
+        }
+        let cleaned = async {
+            keep_login(app, &url, &remote).await?;
+            let mirror = mirror_path(app);
+            exec::run("git", ["--git-dir", &mirror, "remote", "set-url", "origin", &remote.url]).await
+        }
+        .await;
+        if cleaned.is_err() {
+            tracing::warn!(app = %app, "could not move the repository login out of the shared copy");
+        }
+    }
+}
+
+pub async fn update_mirror_within(
+    app: &str,
+    url: &str,
+    group: Option<u32>,
+    limit: Duration,
+    wait_for_first: bool,
+) -> AgentResult<String> {
+    const COPYING: &str =
+        "the repository is being copied to this server for the first check - look again in a few minutes";
+    let copying = || AgentError::Conflict(COPYING.into());
+    if Path::new(&mirror_path(app)).join("HEAD").exists() {
+        return tokio::time::timeout(limit, update_mirror(app, url, group, None)).await.unwrap_or_else(|_| {
+            Err(AgentError::Other(anyhow::anyhow!(
+                "git fetch timed out after {}s",
+                limit.as_secs()
+            )))
+        });
+    }
+    if !wait_for_first && mirror_lock(app).try_lock().is_err() {
+        return Err(copying());
+    }
+    let (app, url) = (app.to_string(), url.to_string());
+    let first = tokio::spawn(async move {
+        let made = tokio::time::timeout(FIRST_COPY_LIMIT, update_mirror(&app, &url, group, None)).await;
+        made.unwrap_or_else(|_| {
+            Err(AgentError::Other(anyhow::anyhow!(
+                "copying the repository took longer than {} minutes",
+                FIRST_COPY_LIMIT.as_secs() / 60
+            )))
+        })
+    });
+    match tokio::time::timeout(limit, first).await {
+        Ok(joined) => joined.unwrap_or_else(|e| Err(AgentError::Other(anyhow::anyhow!("{e}")))),
+        Err(_) => Err(copying()),
+    }
 }
 
 fn access_hint(e: AgentError) -> AgentError {
@@ -280,14 +454,15 @@ async fn remove_leftovers(app: &str) {
     }
 }
 
-async fn root_git(args: &[&str], task: Option<&TaskHandle>) -> AgentResult<()> {
-    match task {
-        Some(t) => {
-            let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            logged("git", &argv, t).await
-        }
-        None => exec::run("git", args).await.map(|_| ()),
-    }
+async fn root_git(remote: &Remote, args: &[&str], task: Option<&TaskHandle>) -> AgentResult<()> {
+    let mut argv = remote.login_args();
+    argv.extend(args.iter().map(|a| a.to_string()));
+    let envs = remote.login_env();
+    let Some(task) = task else {
+        return exec::run_envs("git", &argv, envs).await.map(|_| ());
+    };
+    let code = exec::run_streaming_envs("git", &argv, envs, |l| task.log(l.to_string())).await?;
+    finished("git", code)
 }
 
 pub async fn mirror_url(app: &str) -> Option<String> {
@@ -295,7 +470,14 @@ pub async fn mirror_url(app: &str) -> Option<String> {
     if !Path::new(&mirror).join("HEAD").exists() {
         return None;
     }
-    exec::run("git", ["--git-dir", &mirror, "remote", "get-url", "origin"])
+    if let Ok(url) = tokio::fs::read_to_string(url_file(app)).await {
+        return Some(url.trim().to_string()).filter(|u| !u.is_empty());
+    }
+    origin_of(&mirror).await
+}
+
+async fn origin_of(mirror: &str) -> Option<String> {
+    exec::run("git", ["--git-dir", mirror, "remote", "get-url", "origin"])
         .await
         .ok()
         .map(|o| o.stdout.trim().to_string())
@@ -329,6 +511,28 @@ pub async fn point_origin_at_mirror(owner: Option<&Owner>, dir: &str, mirror: &s
     let verb = if current.is_some() { "set-url" } else { "add" };
     owner_git(owner, Some(dir), None, &["remote", verb, "origin", mirror]).await?;
     Ok(())
+}
+
+pub async fn followed_branch(owner: Option<&Owner>, dir: &str) -> Option<String> {
+    let line = |out: exec::ExecOutput| Some(out.stdout.trim().to_string()).filter(|l| !l.is_empty());
+    let own = line(owner_git(owner, Some(dir), None, &["symbolic-ref", "--short", "HEAD"]).await.ok()?)?;
+    let key = format!("branch.{own}.merge");
+    let followed = line(owner_git(owner, Some(dir), None, &["config", "--get", &key]).await.ok()?)?;
+    Some(followed.strip_prefix("refs/heads/").unwrap_or(&followed).to_string())
+}
+
+pub async fn tracks_file(dir: &str, file: &str) -> Option<bool> {
+    let owner = owner_of(Path::new(dir)).ok()?;
+    match owner_git(owner.as_ref(), Some(dir), None, &["ls-files", "--error-unmatch", "--", file]).await {
+        Ok(_) => Some(true),
+        Err(AgentError::Subprocess { code: 1, .. }) => Some(false),
+        Err(_) => None,
+    }
+}
+
+pub async fn has_commit(owner: Option<&Owner>, dir: &str, commit: &str) -> bool {
+    let commit = format!("{commit}^{{commit}}");
+    owner_git(owner, Some(dir), None, &["cat-file", "-e", &commit]).await.is_ok()
 }
 
 pub async fn head_commit(dir: &str) -> Option<String> {
@@ -369,7 +573,7 @@ pub async fn roll_back(dir: &str, commit: Option<&str>, task: &TaskHandle) -> Ro
     let Some(commit) = commit else {
         return Rollback::Unmoved;
     };
-    match put_back(dir, commit).await {
+    match put_back(dir, commit, task).await {
         Ok(false) => Rollback::Unmoved,
         Ok(true) => {
             task.log(format!("put the checkout back on commit {}", short_commit(commit)));
@@ -385,7 +589,7 @@ pub async fn roll_back(dir: &str, commit: Option<&str>, task: &TaskHandle) -> Ro
     }
 }
 
-async fn put_back(dir: &str, commit: &str) -> AgentResult<bool> {
+async fn put_back(dir: &str, commit: &str, task: &TaskHandle) -> AgentResult<bool> {
     const PATHS_PER_CALL: usize = 200;
     let owner = owner_of(Path::new(dir))?;
     let owner = owner.as_ref();
@@ -406,13 +610,17 @@ async fn put_back(dir: &str, commit: &str) -> AgentResult<bool> {
         )
     };
     let only_before = names(&["--diff-filter=D"], format!("{commit} HEAD")).await?;
-    if let Some(taken) = only_before
-        .iter()
-        .find(|p| std::fs::symlink_metadata(Path::new(dir).join(p)).is_ok())
-    {
-        return Err(AgentError::Conflict(format!(
-            "{taken} is not part of the new commit but is in the folder now, and it is not overwritten"
-        )));
+    let mut taken = Vec::new();
+    for path in &only_before {
+        if std::fs::symlink_metadata(Path::new(dir).join(path)).is_err() {
+            continue;
+        }
+        if owner_git(owner, Some(dir), None, &["check-ignore", "-q", "--", path]).await.is_err() {
+            return Err(AgentError::Conflict(format!(
+                "{path} is not part of the new commit but is in the folder now, and it is not overwritten"
+            )));
+        }
+        taken.push(path.as_str());
     }
     let pulled = names(&[], format!("{commit} HEAD")).await?;
     let edited = names(&[], "HEAD".to_string()).await?;
@@ -422,13 +630,71 @@ async fn put_back(dir: &str, commit: &str) -> AgentResult<bool> {
         args.extend(part);
         owner_git(owner, Some(dir), None, &args).await?;
     }
-    owner_git(owner, Some(dir), None, &["reset", "-q", "--keep", commit]).await?;
+    let moved = set_aside(Path::new(dir), &taken)?;
+    if let Err(e) = owner_git(owner, Some(dir), None, &["reset", "-q", "--keep", commit]).await {
+        moved.iter().for_each(Moved::undo);
+        return Err(e);
+    }
+    if !moved.is_empty() {
+        task.log(format!(
+            "{} made since then: kept in .git/{SET_ASIDE_DIR}, the version of the previous commit is back",
+            taken.join(", ")
+        ));
+    }
     Ok(true)
+}
+
+struct Moved {
+    parent: fs_atomic::Dir,
+    name: std::ffi::OsString,
+    kept: Arc<fs_atomic::Dir>,
+    kept_as: std::ffi::OsString,
+}
+
+impl Moved {
+    fn undo(&self) {
+        let _ = std::fs::rename(self.kept.child(&self.kept_as), self.parent.child(&self.name));
+    }
+}
+
+fn set_aside(dir: &Path, paths: &[&str]) -> AgentResult<Vec<Moved>> {
+    let mut moved = Vec::new();
+    if paths.is_empty() {
+        return Ok(moved);
+    }
+    let folder = std::ffi::OsStr::new(SET_ASIDE_DIR);
+    let git = fs_atomic::Dir::open(&dir.join(".git"))?;
+    let own = git.stat(std::ffi::OsStr::new("."))?;
+    if git.has(folder)? {
+        std::fs::remove_dir_all(git.child(folder)).map_err(AgentError::Io)?;
+    }
+    git.make_dir(folder, 0o700)?;
+    let kept = Arc::new(fs_atomic::Dir::open(&dir.join(".git").join(folder))?);
+    git.chown(folder, own.st_uid, own.st_gid)?;
+    for (i, path) in paths.iter().enumerate() {
+        let from = dir.join(path);
+        let (Some(parent), Some(name)) = (from.parent(), from.file_name()) else {
+            continue;
+        };
+        let one = Moved {
+            parent: fs_atomic::Dir::open(parent)?,
+            name: name.to_os_string(),
+            kept: kept.clone(),
+            kept_as: format!("{i}-{}", name.to_string_lossy()).into(),
+        };
+        if let Err(e) = std::fs::rename(one.parent.child(&one.name), one.kept.child(&one.kept_as)) {
+            moved.iter().for_each(Moved::undo);
+            return Err(AgentError::Io(e));
+        }
+        moved.push(one);
+    }
+    Ok(moved)
 }
 
 pub async fn remove_mirror(app: &str) {
     let lock = mirror_lock(app);
     let _guard = lock.lock().await;
+    let _ = fs_atomic::remove_if_exists(&url_file(app)).await;
     let _ = tokio::fs::remove_dir_all(mirror_path(app)).await;
 }
 
@@ -659,6 +925,98 @@ mod tests {
         git_in(&web, &["pull", "-q", "--ff-only"]);
         assert_eq!(text(&web, "app.js"), "two");
         task.finish(true);
+    }
+
+    #[tokio::test]
+    async fn a_generated_file_that_was_in_git_before_is_moved_aside_owner_2026_12_23() {
+        use super::{roll_back, Rollback, SET_ASIDE_DIR};
+        let tmp = tempfile::tempdir().unwrap();
+        let web = tmp.path().join("web");
+        std::fs::create_dir(&web).unwrap();
+        git_in(&web, &["init", "-q"]);
+        put(&web, "public/sw.js", "in git");
+        git_in(&web, &["add", "-A"]);
+        git_in(&web, &["commit", "-qm", "one"]);
+        let before = git_in(&web, &["rev-parse", "HEAD"]);
+        git_in(&web, &["rm", "-q", "public/sw.js"]);
+        put(&web, ".gitignore", "public/sw.js\n");
+        git_in(&web, &["add", "-A"]);
+        git_in(&web, &["commit", "-qm", "two"]);
+        put(&web, "public/sw.js", "generated");
+        let (_db, task) = log_task();
+
+        assert_eq!(roll_back(web.to_str().unwrap(), Some(&before), &task).await, Rollback::PutBack);
+        assert_eq!(text(&web, "public/sw.js"), "in git");
+        assert_eq!(text(&web, &format!(".git/{SET_ASIDE_DIR}/0-sw.js")), "generated");
+        assert_eq!(git_in(&web, &["status", "--porcelain"]), "");
+        task.finish(true);
+    }
+
+    #[tokio::test]
+    async fn what_a_check_asks_git_about_a_checkout() {
+        use super::{followed_branch, has_commit, tracks_file};
+        let (tmp, web, before) = updated_checkout();
+        let dir = web.to_str().unwrap();
+        assert_eq!(tracks_file(dir, "package-lock.json").await, Some(true));
+        assert_eq!(tracks_file(dir, ".env").await, Some(false));
+        assert_eq!(tracks_file(tmp.path().to_str().unwrap(), "package-lock.json").await, None);
+        assert!(has_commit(None, dir, &before).await);
+        assert!(!has_commit(None, dir, &"0".repeat(40)).await);
+
+        let up = tmp.path().join("up");
+        git_in(&up, &["branch", "-m", "main", "trunk"]);
+        git_in(&web, &["fetch", "-q", "--prune", "origin"]);
+        assert_eq!(followed_branch(None, dir).await.as_deref(), Some("main"));
+        assert!(!std::process::Command::new("git")
+            .args(["-C", dir, "rev-parse", "-q", "--verify", "@{u}"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    #[test]
+    fn a_login_in_a_repository_url_stays_out_of_what_is_stored_and_shown() {
+        use super::{read_remote, shown_url};
+        let with = read_remote("https://me%40x.hr:p%2Fw@git.example.com:8443/o/r.git");
+        assert_eq!(with.url, "https://git.example.com:8443/o/r.git");
+        assert_eq!((with.user.as_deref(), with.password.as_deref()), (Some("me@x.hr"), Some("p/w")));
+        assert!(!with.login_args().join(" ").contains("p/w"));
+        let token = read_remote("https://token@github.com/o/r.git");
+        assert_eq!(token.login_args(), ["-c", "credential.https://github.com.username=token"]);
+        assert!(token.login_env().is_empty());
+        for plain in ["https://github.com/o/r.git", "git@github.com:o/r.git", "ssh://git@host:22/o/r.git"] {
+            assert_eq!(shown_url(plain), plain);
+            assert!(!read_remote(plain).has_login(), "{plain}");
+        }
+        assert_eq!(shown_url("https://github.com/o/r@v1.git"), "https://github.com/o/r@v1.git");
+    }
+
+    #[test]
+    fn git_gets_the_login_of_a_repository_url_and_only_for_its_host() {
+        use super::read_remote;
+        use std::io::Write;
+        let remote = read_remote("https://me:it's%20%24ecret@git.example.com/o/r.git");
+        let ask = |host: &str| {
+            let mut child = std::process::Command::new("git")
+                .args(remote.login_args())
+                .args(["credential", "fill"])
+                .envs(remote.login_env())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "false")
+                .env("HOME", "/nonexistent")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            write!(child.stdin.take().unwrap(), "protocol=https\nhost={host}\n\n").unwrap();
+            String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
+        };
+        let given = ask("git.example.com");
+        assert!(given.contains("username=me\npassword=it's $ecret\n"), "{given}");
+        assert!(!ask("other.example.com").contains("password"));
     }
 
     #[tokio::test]

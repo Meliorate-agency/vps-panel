@@ -1,5 +1,5 @@
 import "server-only";
-import { agent, type CreateApp } from "@/lib/agent";
+import { agent, AgentError, type CreateApp, type DockerSpec } from "@/lib/agent";
 import { applyAppRouting } from "@/lib/appRouting";
 import { recordAppDeploy, recordedApp, slotConflict } from "@/lib/appRows";
 import { writeAudit } from "@/lib/audit";
@@ -13,8 +13,18 @@ import {
   requireString,
   type Tool,
 } from "../types";
+import { dockerSpecFrom, givesBuild } from "./appsDocker";
 
 const APPS_BASE_DIR = "/srv/apps";
+
+async function savedDockerSpec(name: string): Promise<DockerSpec | null> {
+  try {
+    return (await agent.apps.dockerInfo(name)).spec;
+  } catch (e) {
+    if (e instanceof AgentError && e.status === 404) return null;
+    throw e;
+  }
+}
 
 export const TOOLS: Tool[] = [
   {
@@ -96,16 +106,16 @@ export const TOOLS: Tool[] = [
         image: {
           type: "string",
           description:
-            "Docker apps: image reference, e.g. louislam/uptime-kuma:1 or ghcr.io/owner/app:1.4. Public registries only. Omit on a re-run to keep the saved Docker settings.",
+            "Docker apps: image reference, e.g. louislam/uptime-kuma:1 or ghcr.io/owner/app:1.4. Public registries only. On a re-run every Docker setting left out (image, container_port, volumes, memory_mb, cpus, build settings) keeps its saved value.",
         },
         build_context: {
           type: "string",
           description:
-            "Docker apps built from Git: the repository folder sent to docker build, relative to its root. Default '.'. Giving it (or dockerfile / build_args) with repo_url and no image means a build.",
+            "Docker apps built from Git: the repository folder sent to docker build, relative to its root. A new app gets '.'. Giving it (or dockerfile / build_args) with repo_url and no image means a build.",
         },
         dockerfile: {
           type: "string",
-          description: "Docker apps built from Git: the Dockerfile, relative to build_context (as in Docker Compose). Default 'Dockerfile'.",
+          description: "Docker apps built from Git: the Dockerfile, relative to build_context (as in Docker Compose). A new app gets 'Dockerfile'.",
         },
         build_args: {
           type: "array",
@@ -126,17 +136,17 @@ export const TOOLS: Tool[] = [
         volumes: {
           type: "array",
           description:
-            "Docker apps: folders inside the container to keep across restarts and updates (named volumes, included in backups), e.g. ['/app/data'].",
+            "Docker apps: folders inside the container to keep across restarts and updates (named volumes, included in backups), e.g. ['/app/data']. For an existing app the list replaces the saved one: give every folder to keep, [] for none, or leave it out to change nothing.",
           items: { type: "string" },
         },
         memory_mb: {
           type: "integer",
-          description: "Docker apps: memory limit in MB, 0 = none. Default 1024.",
+          description: "Docker apps: memory limit in MB, 0 = none. A new app gets 1024.",
           minimum: 0,
         },
         cpus: {
           type: "number",
-          description: "Docker apps: CPU limit in cores (e.g. 0.5), 0 = none. Default 1.",
+          description: "Docker apps: CPU limit in cores (e.g. 0.5), 0 = none. A new app gets 1.",
           minimum: 0,
         },
         exec_start: {
@@ -189,47 +199,21 @@ export const TOOLS: Tool[] = [
           );
         }
       }
-      const repoUrl = optionalString(args, "repo_url");
-      const buildArgs = Array.isArray(args.build_args)
-        ? (args.build_args as { key: string; value: string }[]).filter(
-            (e) => typeof e?.key === "string" && typeof e?.value === "string",
-          )
-        : undefined;
-      const buildGiven =
-        optionalString(args, "build_context") !== undefined ||
-        optionalString(args, "dockerfile") !== undefined ||
-        buildArgs !== undefined;
       const runtime =
         optionalString(args, "runtime") ??
-        (image || buildGiven ? "docker" : (recorded?.runtime ?? "node"));
-      const build =
-        runtime === "docker" && !image && (buildGiven || (repoUrl && recorded?.runtime !== "docker"))
-          ? {
-              context: optionalString(args, "build_context") ?? ".",
-              dockerfile: optionalString(args, "dockerfile") ?? "Dockerfile",
-              args: buildArgs ?? [],
-            }
-          : null;
-      const docker = runtime === "docker" && (image || build)
-        ? {
-            image: image ?? "",
-            build,
-            container_port: optionalNumber(args, "container_port") ?? 0,
-            volumes: Array.isArray(args.volumes)
-              ? (args.volumes as unknown[]).filter((v): v is string => typeof v === "string")
-              : [],
-            memory_mb: optionalNumber(args, "memory_mb") ?? 1024,
-            cpus: optionalNumber(args, "cpus") ?? 1,
-          }
-        : undefined;
+        (image || givesBuild(args) ? "docker" : (recorded?.runtime ?? "node"));
+      const docker =
+        runtime === "docker" ? dockerSpecFrom(args, await savedDockerSpec(name)) : undefined;
       const body: CreateApp = {
         name,
         source_dir:
-          runtime !== "docker" || build
+          runtime !== "docker"
             ? `${APPS_BASE_DIR}/${name}`
-            : image
-              ? ""
-              : (recorded?.source_dir ?? ""),
+            : !docker
+              ? (recorded?.source_dir ?? "")
+              : docker.build
+                ? recorded?.source_dir || `${APPS_BASE_DIR}/${name}`
+                : "",
         subdomain: requireString(args, "subdomain"),
         port: requireNumber(args, "port"),
         runtime,
@@ -320,7 +304,7 @@ export const TOOLS: Tool[] = [
     page: "Apps",
     name: "apps.update",
     description:
-      "Node apps: pull latest code, reinstall deps (npm ci or install), run build (if defined in package.json), run the command an admin set for this app to run before a restart (if any, usually database migrations), then restart. If a step fails or the new version does not stay up, the previous build and the previous commit are put back, so the update is still offered; a failed command leaves the running app untouched, and database changes are not undone. Docker apps: pull the image tag again and, if it changed, restart on it (rolled back to the previous image if it does not come up). Returns a task_id; stream the log via tasks.get. While Update all (the /apps queue) runs, the app joins that queue instead of building next to it, and the task_id is the queue's: its log names the app's own update task when its turn comes.",
+      "Node apps: pull latest code, reinstall deps (npm ci or install), run build (if defined in package.json), run the command an admin set for this app to run before a restart (if any, usually database migrations), then restart. If a step fails or the new version does not stay up, the previous build and the previous commit are put back, so the update is still offered; after a failed command the app is started again on the previous build, and database changes are not undone. Docker apps: pull the image tag again and, if it changed, restart on it (rolled back to the previous image if it does not come up). Returns a task_id; stream the log via tasks.get. While Update all (the /apps queue) runs, the app joins that queue instead of building next to it, and the task_id is the queue's: its log names the app's own update task when its turn comes.",
     inputSchema: {
       type: "object",
       properties: { name: { type: "string", description: "App name." } },
@@ -333,7 +317,7 @@ export const TOOLS: Tool[] = [
     page: "Apps",
     name: "apps.update_queue",
     description:
-      "Queue apps for update in the exact order given, one at a time, never two builds at once (the same queue as Update all / Update selected on /apps). For each app the panel first checks for something new (new commits, or a newer image on its registry) and updates only the apps that have it; an app whose new version fails to build or does not come up is put back on its previous build and commit and the queue goes on with the next. Omit names (or pass []) to queue every app the panel manages. If a queue is already running the apps join its end; an app already waiting or in progress is not queued twice. Returns { task_id, added } where task_id is the queue's task (follow it with apps.update_queue_status or tasks.get) and added lists the apps queued, in order.",
+      "Queue apps for update in the exact order given, one at a time, never two builds at once (the same queue as Update all / Update selected on /apps). For each app the panel first checks for something new (new commits, or a newer image on its registry) and updates only the apps that have it; an app whose new version fails to build or does not come up is put back on its previous build and commit and the queue goes on with the next. An app that was stopped gets the new version but stays stopped. Omit names (or pass []) to queue every app the panel manages. If a queue is already running the apps join its end; an app already waiting or in progress is not queued twice. Returns { task_id, added } where task_id is the queue's task (follow it with apps.update_queue_status or tasks.get) and added lists the apps queued, in order.",
     inputSchema: {
       type: "object",
       properties: {

@@ -57,7 +57,7 @@ impl Ipv4Facts {
             .map(|(dev, _)| dev.as_str())
     }
 
-    fn own_public(&self) -> Option<&str> {
+    pub fn own_public(&self) -> Option<&str> {
         self.default_source
             .as_deref()
             .filter(|s| is_public_v4(s) && self.on_interface(s))
@@ -70,14 +70,21 @@ impl Ipv4Facts {
     }
 
     pub fn address(&self) -> Option<String> {
-        if let Some(mine) = self.named.iter().find(|a| self.on_interface(a)) {
+        if let Some(mine) = self
+            .named
+            .iter()
+            .find(|a| is_public_v4(a) && self.on_interface(a))
+        {
             return Some(mine.clone());
         }
         match (self.own_public(), self.named.first()) {
             (Some(own), _) => Some(own.to_string()),
-            (None, Some(named)) => Some(named.clone()),
-            (None, None) => self.interfaces.first().map(|(_, a)| a.clone()),
+            (None, named) => named.filter(|a| is_public_v4(a)).cloned(),
         }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.own_public().is_some() || self.default_source.is_some()
     }
 
     pub fn foreign(&self) -> Option<&str> {
@@ -108,15 +115,7 @@ pub async fn ipv4_facts(config_host: &str) -> Ipv4Facts {
     let host = panel_host_now(config_host).await;
     let named = match parse_ipv4(&host) {
         Some(ip) => vec![ip],
-        None => tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            lookup_host(format!("{host}:0")),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|addrs| public_ipv4s(addrs.map(|a| a.ip())))
-        .unwrap_or_default(),
+        None => named_ipv4s(&host).await,
     };
     Ipv4Facts {
         host,
@@ -124,6 +123,36 @@ pub async fn ipv4_facts(config_host: &str) -> Ipv4Facts {
         interfaces: ipv4_devices().await,
         default_source: default_source_ipv4().await,
     }
+}
+
+async fn named_ipv4s(host: &str) -> Vec<String> {
+    let limit = std::time::Duration::from_secs(5);
+    let named = tokio::time::timeout(limit, lookup_host(format!("{host}:0")))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|addrs| public_ipv4s(addrs.map(|a| a.ip())))
+        .unwrap_or_default();
+    if !named.is_empty() || !host.contains('.') {
+        return named;
+    }
+    tokio::time::timeout(limit, public_dns_ipv4s(host))
+        .await
+        .unwrap_or_default()
+}
+
+async fn public_dns_ipv4s(host: &str) -> Vec<String> {
+    for resolver in ["@1.1.1.1", "@8.8.8.8", "@9.9.9.9"] {
+        let args = ["+short", "+time=1", "+tries=1", resolver, host, "A"];
+        if let Ok(out) = crate::exec::run("dig", args).await {
+            return parse_dig_ipv4s(&out.stdout);
+        }
+    }
+    Vec::new()
+}
+
+fn parse_dig_ipv4s(output: &str) -> Vec<String> {
+    public_ipv4s(output.lines().filter_map(|l| l.trim().parse::<IpAddr>().ok()))
 }
 
 pub async fn resolve_ipv6(caller_supplied: Option<&str>, panel_host: &str) -> Option<String> {
@@ -272,6 +301,18 @@ pub async fn server_ipv6(panel_db: &crate::db::PanelDb, config_host: &str) -> Op
     ipv6_facts(panel_db, config_host).await.address()
 }
 
+pub async fn read_ipv6s_on_interfaces() -> Option<Vec<String>> {
+    let out = crate::exec::run("ip", ["-6", "-o", "addr", "show", "scope", "global"])
+        .await
+        .ok()?;
+    Some(
+        parse_interface_ipv6_devices(&out.stdout)
+            .into_iter()
+            .map(|(_, ip)| ip)
+            .collect(),
+    )
+}
+
 pub async fn ipv6s_on_interfaces() -> Vec<String> {
     ipv6_devices().await.into_iter().map(|(_, ip)| ip).collect()
 }
@@ -318,18 +359,29 @@ fn parse_interface_ipv6_devices(ip_output: &str) -> Vec<(String, String)> {
     out
 }
 
-async fn ipv4_devices() -> Vec<(String, String)> {
+pub(crate) async fn ipv4_devices() -> Vec<(String, String)> {
     match crate::exec::run("ip", ["-4", "-o", "addr", "show", "scope", "global"]).await {
         Ok(out) => parse_interface_ipv4s(&out.stdout),
         Err(_) => Vec::new(),
     }
 }
 
+fn is_docker_device(dev: &str) -> bool {
+    let dev = dev.split('@').next().unwrap_or(dev);
+    let docker_network = dev
+        .strip_prefix("br-")
+        .is_some_and(|id| id.len() == 12 && id.chars().all(|c| c.is_ascii_hexdigit()));
+    matches!(dev, "docker0" | "docker_gwbridge") || dev.starts_with("veth") || docker_network
+}
+
 fn parse_interface_ipv4s(ip_output: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in ip_output.lines() {
         let mut it = line.split_whitespace();
-        let Some(dev) = it.nth(1).filter(|dev| *dev != "lo") else {
+        let Some(dev) = it
+            .nth(1)
+            .filter(|dev| *dev != "lo" && !is_docker_device(dev))
+        else {
             continue;
         };
         if let Some(ip) = it
@@ -357,6 +409,17 @@ pub async fn default_source_ipv4() -> Option<String> {
         .await
         .ok()?;
     route_field(&out.stdout, "src").and_then(|s| parse_ipv4(&s))
+}
+
+pub async fn has_no_ipv4_route() -> bool {
+    match crate::exec::run("ip", ["-4", "route", "get", "1.1.1.1"]).await {
+        Ok(_) => false,
+        Err(e) => says_no_route(&e.to_string()),
+    }
+}
+
+fn says_no_route(error: &str) -> bool {
+    error.contains("unreachable")
 }
 
 pub async fn route_dev_from(addr: &str) -> Option<String> {
@@ -397,34 +460,20 @@ pub async fn ipv4_on_interfaces() -> Option<String> {
 }
 
 fn pick_interface_ipv4(ip_output: &str) -> Option<String> {
-    let mut fallback: Option<Ipv4Addr> = None;
-    for line in ip_output.lines() {
-        let mut it = line.split_whitespace();
-        if it.nth(1) == Some("lo") {
-            continue;
-        }
-        let Some(ip) = it
-            .skip_while(|t| *t != "inet")
-            .nth(1)
-            .and_then(|cidr| cidr.split('/').next())
-            .and_then(|s| s.parse::<Ipv4Addr>().ok())
-        else {
-            continue;
-        };
-        if !is_private_v4(&ip) {
-            return Some(ip.to_string());
-        }
-        fallback.get_or_insert(ip);
-    }
-    fallback.map(|ip| ip.to_string())
+    let addrs = parse_interface_ipv4s(ip_output);
+    addrs
+        .iter()
+        .find(|(_, ip)| is_public_v4(ip))
+        .or(addrs.first())
+        .map(|(_, ip)| ip.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_ula, parse_interface_ipv4s, parse_interface_ipv6_devices, parse_interface_ipv6s,
-        pick_interface_ipv4, public_ipv4s, resolve_ipv4, resolve_ipv6, route_field, Ipv4Facts,
-        Ipv6Facts,
+        is_docker_device, is_ula, parse_dig_ipv4s, parse_interface_ipv4s,
+        parse_interface_ipv6_devices, parse_interface_ipv6s, pick_interface_ipv4, public_ipv4s,
+        resolve_ipv4, resolve_ipv6, route_field, says_no_route, Ipv4Facts, Ipv6Facts,
     };
     use std::net::IpAddr;
 
@@ -441,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hostnames_address_is_this_servers_when_it_is_on_an_interface() {
+    fn the_hostnames_address_is_this_servers_when_it_is_public_and_on_an_interface_owner_2026_12_23() {
         let f = v4(&["198.51.100.127"], &[("eth0", "198.51.100.127")]);
         assert_eq!(f.address().as_deref(), Some("198.51.100.127"));
         assert_eq!(f.foreign(), None);
@@ -455,7 +504,8 @@ mod tests {
         assert_eq!(f.address().as_deref(), Some("198.51.100.127"));
         assert_eq!(f.foreign(), None);
         let f = v4(&["192.168.1.10"], &[("eth0", "192.168.1.10")]);
-        assert_eq!(f.address().as_deref(), Some("192.168.1.10"));
+        assert_eq!(f.address(), None);
+        assert_eq!(f.reaching(), vec!["192.168.1.10"]);
     }
 
     #[test]
@@ -488,13 +538,49 @@ mod tests {
     }
 
     #[test]
-    fn without_a_resolving_hostname_the_interfaces_decide() {
+    fn without_a_resolving_hostname_only_a_public_interface_address_counts_owner_2026_12_23() {
         let f = v4(&[], &[("eth0", "10.0.0.5"), ("eth0", "198.51.100.127")]);
         assert_eq!(f.address().as_deref(), Some("198.51.100.127"));
-        let f = v4(&[], &[("eth0", "10.0.0.5"), ("docker0", "172.17.0.1")]);
-        assert_eq!(f.address().as_deref(), Some("10.0.0.5"));
+        let f = v4(&[], &[("eth0", "10.0.0.5")]);
+        assert_eq!(f.address(), None);
+        assert_eq!(f.reaching(), vec!["10.0.0.5"]);
         assert_eq!(f.foreign(), None);
         assert_eq!(v4(&[], &[]).address(), None);
+    }
+
+    #[test]
+    fn a_server_has_ipv4_with_a_public_address_or_a_route_out() {
+        assert!(v4(&[], &[("ens5", "172.31.20.4")]).connected());
+        let mut f = v4(&[], &[("eth0", "198.51.100.127")]);
+        f.default_source = None;
+        assert!(f.connected());
+        let mut f = v4(&[], &[("tailscale0", "100.101.102.103")]);
+        f.default_source = None;
+        assert!(!f.connected());
+        assert!(!Ipv4Facts::default().connected());
+        assert!(says_no_route("RTNETLINK answers: Network is unreachable"));
+        assert!(!says_no_route("Cannot allocate memory"));
+    }
+
+    #[test]
+    fn docker_devices_are_not_this_servers_addresses() {
+        for dev in ["docker0", "docker_gwbridge", "br-0a1b2c3d4e5f", "veth1a2b3c@if7"] {
+            assert!(is_docker_device(dev), "{dev}");
+        }
+        for dev in ["eth0", "ens3", "br-lan", "br0", "tailscale0", "bond0"] {
+            assert!(!is_docker_device(dev), "{dev}");
+        }
+        let out = "3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n\
+                   4: br-0a1b2c3d4e5f    inet 172.18.0.1/16 brd 172.18.255.255 scope global br-0a1b2c3d4e5f\n";
+        assert!(parse_interface_ipv4s(out).is_empty());
+        assert_eq!(pick_interface_ipv4(out), None);
+    }
+
+    #[test]
+    fn a_public_dns_answer_keeps_only_public_addresses() {
+        let out = "alias.example.net.\n198.51.100.127\n10.0.0.5\n198.51.100.127\n";
+        assert_eq!(parse_dig_ipv4s(out), vec!["198.51.100.127"]);
+        assert!(parse_dig_ipv4s("").is_empty());
     }
 
     #[test]

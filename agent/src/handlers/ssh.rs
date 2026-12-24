@@ -1,12 +1,15 @@
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
+use crate::handlers::firewall::SshPortRules;
 use crate::ipc::OkResponse;
 use axum::{
     extract::{Path, Query},
     Json,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::fs;
 
@@ -15,6 +18,14 @@ const PANEL_DROPIN_PATH: &str = "/etc/ssh/sshd_config.d/00-vps-panel.conf";
 const DROPIN_HEADER: &str = "# Managed by vps-panel (Settings > SSH server). Sorts first in\n\
                              # sshd_config.d, so these values win over the other files.\n";
 const SSHD_JAIL_PORT_PATH: &str = "/etc/fail2ban/jail.d/zzz-vps-panel-sshd-port.conf";
+const NO_SHELL: &str = "The panel terminal would still work.";
+
+static KEY_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn lock_key_files() -> tokio::sync::MutexGuard<'static, ()> {
+    KEY_FILES.lock().await
+}
+
 const ROOT_LOGIN_MODES: [&str; 4] = ["yes", "prohibit-password", "forced-commands-only", "no"];
 
 #[derive(Serialize)]
@@ -40,8 +51,23 @@ struct Effective {
     idle_timeout_minutes: u32,
     password_auth: bool,
     kbd_interactive: bool,
+    keys_on: bool,
     permit_root_login: String,
     authorized_keys_files: Vec<String>,
+    allow_users: Vec<String>,
+    deny_users: Vec<String>,
+    allow_groups: Vec<String>,
+    deny_groups: Vec<String>,
+}
+
+impl Effective {
+    fn login_policy(&self) -> LoginPolicy {
+        LoginPolicy {
+            passwords: self.password_auth || self.kbd_interactive,
+            keys: self.keys_on,
+            root_login: self.permit_root_login.clone(),
+        }
+    }
 }
 
 pub async fn config_get() -> AgentResult<Json<SshServerConfig>> {
@@ -49,7 +75,7 @@ pub async fn config_get() -> AgentResult<Json<SshServerConfig>> {
     Ok(Json(SshServerConfig {
         port: e.ports.first().copied().unwrap_or(22),
         idle_timeout_minutes: e.idle_timeout_minutes,
-        password_auth: e.password_auth,
+        password_auth: e.password_auth || e.kbd_interactive,
         permit_root_login: e.permit_root_login,
     }))
 }
@@ -116,6 +142,13 @@ fn parse_effective(dump: &str) -> Effective {
             .first()
             .map(|v| v.to_ascii_lowercase())
     };
+    let words = |key: &str| -> Vec<String> {
+        dump_values(dump, key)
+            .iter()
+            .flat_map(|v| v.split_whitespace())
+            .map(str::to_string)
+            .collect()
+    };
     let permit_root_login = match first("permitrootlogin").as_deref() {
         None | Some("without-password") => "prohibit-password".to_string(),
         Some(v) => v.to_string(),
@@ -128,37 +161,59 @@ fn parse_effective(dump: &str) -> Effective {
         idle_timeout_minutes: session_timeout_minutes(&dump_values(dump, "channeltimeout")),
         password_auth: first("passwordauthentication").as_deref() != Some("no"),
         kbd_interactive: first("kbdinteractiveauthentication").as_deref() != Some("no"),
+        keys_on: first("pubkeyauthentication").as_deref() != Some("no"),
         permit_root_login,
-        authorized_keys_files: dump_values(dump, "authorizedkeysfile")
-            .iter()
-            .flat_map(|v| v.split_whitespace())
-            .map(str::to_string)
-            .collect(),
+        authorized_keys_files: words("authorizedkeysfile"),
+        allow_users: words("allowusers"),
+        deny_users: words("denyusers"),
+        allow_groups: words("allowgroups"),
+        deny_groups: words("denygroups"),
     }
 }
 
 #[derive(Clone, PartialEq)]
 struct LoginPolicy {
     passwords: bool,
+    keys: bool,
     root_login: String,
 }
 
-struct LoginAccount {
-    uid: u32,
-    has_password: bool,
-    has_key: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Way {
+    No,
+    Maybe,
+    Yes,
 }
 
-fn can_log_in(a: &LoginAccount, policy: &LoginPolicy) -> bool {
-    let by_password = policy.passwords && a.has_password;
-    if a.uid != 0 {
-        return a.has_key || by_password;
-    }
-    match policy.root_login.as_str() {
-        "yes" => a.has_key || by_password,
-        "prohibit-password" => a.has_key,
-        _ => false,
-    }
+#[derive(Clone)]
+struct LoginAccount {
+    name: String,
+    uid: u32,
+    has_password: bool,
+    key: Way,
+    allowed: Way,
+}
+
+fn can_log_in(a: &LoginAccount, policy: &LoginPolicy) -> Way {
+    let by_key = if policy.keys { a.key } else { Way::No };
+    let by_password = if policy.passwords && a.has_password { Way::Yes } else { Way::No };
+    let way = match (a.uid, policy.root_login.as_str()) {
+        (1.., _) | (0, "yes") => by_key.max(by_password),
+        (0, "prohibit-password") => by_key,
+        _ => Way::No,
+    };
+    way.min(a.allowed)
+}
+
+fn best_way(accounts: &[LoginAccount], policy: &LoginPolicy) -> Way {
+    accounts.iter().map(|a| can_log_in(a, policy)).max().unwrap_or(Way::No)
+}
+
+fn unsure_way(advice: &str) -> String {
+    format!(
+        "you may not be able to log in over SSH after this change: the only keys left are limited to \
+         some addresses or are kept on this server itself. {advice} {NO_SHELL}"
+    )
 }
 
 fn lockout_reason(
@@ -166,11 +221,12 @@ fn lockout_reason(
     after: &LoginPolicy,
     accounts: &[LoginAccount],
 ) -> Option<String> {
-    if before == after
-        || !accounts.iter().any(|a| can_log_in(a, before))
-        || accounts.iter().any(|a| can_log_in(a, after))
-    {
+    let left = best_way(accounts, after);
+    if before == after || left >= best_way(accounts, before) {
         return None;
+    }
+    if left == Way::Maybe {
+        return Some(unsure_way("Add the SSH key of your own computer first."));
     }
     let why = if !after.passwords {
         "password login would be off and no account that may log in has a key in authorized_keys"
@@ -181,51 +237,102 @@ fn lockout_reason(
         "root could no longer log in, and no other account has a password or a key"
     };
     Some(format!(
-        "nobody could log in over SSH after this change: {why}. Add an SSH key first. \
-         The panel terminal would still work."
+        "nobody could log in over SSH after this change: {why}. Add an SSH key first. {NO_SHELL}"
     ))
 }
 
 async fn key_lockout_reason(user: &str, path: &std::path::Path, new_keys: &str) -> Option<String> {
     let cfg = effective_config().await.ok()?;
-    let policy = LoginPolicy {
-        passwords: cfg.password_auth || cfg.kbd_interactive,
-        root_login: cfg.permit_root_login.clone(),
-    };
-    let passwd = fs::read_to_string("/etc/passwd").await.unwrap_or_default();
-    let shadow = fs::read_to_string("/etc/shadow").await.unwrap_or_default();
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    for (name, uid, home, has_password) in parse_login_accounts(&passwd, &shadow) {
-        let files = authorized_keys_files(&cfg.authorized_keys_files, &name, &home);
-        let has_key = has_login_key(&files).await;
-        let has_key_after = if name == user {
-            let others: Vec<PathBuf> = files.iter().filter(|f| f.as_path() != path).cloned().collect();
-            text_has_login_key(new_keys).await || has_login_key(&others).await
-        } else {
-            has_key
-        };
-        before.push(LoginAccount { uid, has_password, has_key });
-        after.push(LoginAccount { uid, has_password, has_key: has_key_after });
+    let policy = cfg.login_policy();
+    let before = login_accounts(&cfg).await;
+    let mut after = before.clone();
+    for (name, _, home, _) in read_login_accounts().await.into_iter().filter(|(name, ..)| name == user) {
+        let mut files = authorized_keys_files(&cfg.authorized_keys_files, &name, &home);
+        let in_use = files.iter().any(|f| f == path);
+        files.retain(|f| f != path);
+        let here = scan_pub_files(&home.join(".ssh")).await;
+        let written = if in_use { key_way(new_keys, &here).await } else { Way::No };
+        let key = written.max(login_key(&files, &here).await);
+        after.iter_mut().filter(|a| a.name == name).for_each(|a| a.key = key);
     }
-    if !before.iter().any(|a| can_log_in(a, &policy)) || after.iter().any(|a| can_log_in(a, &policy)) {
+    let left = best_way(&after, &policy);
+    if left >= best_way(&before, &policy) {
         return None;
+    }
+    let advice = format!(
+        "Add another SSH key first{}.",
+        if policy.passwords { "" } else { ", or turn password login on" }
+    );
+    if left == Way::Maybe {
+        return Some(unsure_way(&advice));
     }
     Some(format!(
         "nobody could log in over SSH after this change: it takes away the last key that opens a shell for {user}, \
-         and no other account has a key{}. Add another SSH key first{}. The panel terminal would still work.",
+         and no other account has a key{}. {advice} {NO_SHELL}",
         if policy.passwords { " or a password" } else { ", and password login is off" },
-        if policy.passwords { "" } else { ", or turn password login on" },
     ))
 }
 
-async fn text_has_login_key(text: &str) -> bool {
-    for line in text.lines() {
-        if line_opens_a_shell(line) && fingerprint(line.trim()).await.is_ok() {
-            return true;
-        }
+pub(crate) async fn user_removal_lockout_reason(user: &str) -> Option<String> {
+    let cfg = effective_config().await.ok()?;
+    let policy = cfg.login_policy();
+    let before = login_accounts(&cfg).await;
+    let after: Vec<LoginAccount> = before.iter().filter(|a| a.name != user).cloned().collect();
+    let left = best_way(&after, &policy);
+    if left >= best_way(&before, &policy) {
+        return None;
     }
-    false
+    if left == Way::Maybe {
+        return Some(unsure_way("Give another account an SSH key first."));
+    }
+    Some(format!(
+        "nobody could log in over SSH after this change: {user} is the last account that can. \
+         Give root or another account an SSH key first. {NO_SHELL}"
+    ))
+}
+
+async fn read_login_accounts() -> Vec<(String, u32, PathBuf, bool)> {
+    let passwd = fs::read_to_string("/etc/passwd").await.unwrap_or_default();
+    let shadow = fs::read_to_string("/etc/shadow").await.unwrap_or_default();
+    parse_login_accounts(&passwd, &shadow)
+}
+
+fn matches_pattern(pattern: &str, text: &str) -> bool {
+    let (mut p, mut t) = (pattern.chars(), text.chars());
+    match p.next() {
+        None => text.is_empty(),
+        Some('*') => {
+            let rest = p.as_str();
+            text.char_indices().any(|(i, _)| matches_pattern(rest, &text[i..])) || matches_pattern(rest, "")
+        }
+        Some(c) => t.next().is_some_and(|x| c == '?' || c == x) && matches_pattern(p.as_str(), t.as_str()),
+    }
+}
+
+fn allowed_by_rules(cfg: &Effective, name: &str, groups: &[String]) -> Way {
+    let by_user = |rules: &[String]| {
+        let one = |rule: &String| match rule.rsplit_once('@') {
+            Some((user, host)) if matches_pattern(user, name) => {
+                if host == "*" { Way::Yes } else { Way::Maybe }
+            }
+            None if matches_pattern(rule, name) => Way::Yes,
+            _ => Way::No,
+        };
+        rules.iter().map(one).max().unwrap_or(Way::No)
+    };
+    let by_group = |rules: &[String]| rules.iter().any(|r| groups.iter().any(|g| matches_pattern(r, g)));
+    let mut way = match by_user(&cfg.deny_users) {
+        Way::Yes => Way::No,
+        Way::Maybe => Way::Maybe,
+        Way::No => Way::Yes,
+    };
+    if !cfg.allow_users.is_empty() {
+        way = way.min(by_user(&cfg.allow_users));
+    }
+    if by_group(&cfg.deny_groups) || (!cfg.allow_groups.is_empty() && !by_group(&cfg.allow_groups)) {
+        way = Way::No;
+    }
+    way
 }
 
 fn parse_login_accounts(passwd: &str, shadow: &str) -> Vec<(String, u32, PathBuf, bool)> {
@@ -276,15 +383,13 @@ fn authorized_keys_files(patterns: &[String], user: &str, home: &std::path::Path
         .collect()
 }
 
-fn line_opens_a_shell(line: &str) -> bool {
+fn split_key_line(line: &str) -> (Vec<&str>, &str) {
     let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return false;
+    if ["ssh-", "ecdsa-", "sk-"].iter().any(|t| line.starts_with(t)) {
+        return (Vec::new(), line);
     }
-    let first = line.split_whitespace().next().unwrap_or("");
-    if ["ssh-", "ecdsa-", "sk-"].iter().any(|t| first.starts_with(t)) {
-        return true;
-    }
+    let mut options = Vec::new();
+    let mut from = 0;
     let mut quoted = false;
     let mut escaped = false;
     let mut end = line.len();
@@ -295,6 +400,10 @@ fn line_opens_a_shell(line: &str) -> bool {
                 continue;
             }
             '"' if !escaped => quoted = !quoted,
+            ',' if !quoted => {
+                options.push(&line[from..i]);
+                from = i + 1;
+            }
             ' ' | '\t' if !quoted => {
                 end = i;
                 break;
@@ -303,35 +412,92 @@ fn line_opens_a_shell(line: &str) -> bool {
         }
         escaped = false;
     }
-    !line[..end]
-        .split(',')
-        .any(|o| o.trim_start().to_ascii_lowercase().starts_with("command="))
+    options.push(&line[from..end]);
+    (options, line[end..].trim_start())
 }
 
-async fn has_login_key(files: &[PathBuf]) -> bool {
-    for file in files {
-        let Ok(bytes) = fs::read(file).await else {
+fn key_option<'a>(options: &[&'a str], name: &str) -> Option<&'a str> {
+    options.iter().find_map(|o| {
+        let (key, value) = o.split_once('=').unwrap_or((o, ""));
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim_matches('"'))
+    })
+}
+
+pub(crate) fn key_type_and_comment(line: &str) -> (String, String) {
+    let (_, key) = split_key_line(line);
+    let (key_type, rest) = key.split_once([' ', '\t']).unwrap_or((key, ""));
+    let comment = rest.trim_start().split_once([' ', '\t']).map_or("", |(_, c)| c.trim());
+    (key_type.to_string(), comment.to_string())
+}
+
+fn line_opens_a_shell(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return false;
+    }
+    let (options, _) = split_key_line(line);
+    key_option(&options, "command").is_none()
+        && key_option(&options, "cert-authority").is_none()
+        && key_option(&options, "expiry-time").is_none_or(still_valid)
+}
+
+fn still_valid(expiry: &str) -> bool {
+    let (digits, utc) = expiry.strip_suffix(['Z', 'z']).map_or((expiry, false), |d| (d, true));
+    if !matches!(digits.len(), 8 | 12 | 14) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    const FORM: &str = "%Y%m%d%H%M%S";
+    let now = if utc { chrono::Utc::now().format(FORM) } else { chrono::Local::now().format(FORM) };
+    format!("{digits:0<14}") > now.to_string()
+}
+
+async fn key_way(text: &str, kept_here: &HashMap<String, String>) -> Way {
+    let mut best = Way::No;
+    for line in text.lines().filter(|l| line_opens_a_shell(l)) {
+        let Ok(fp) = fingerprint(line.trim()).await else {
             continue;
         };
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            if line_opens_a_shell(line) && fingerprint(line.trim()).await.is_ok() {
-                return true;
-            }
+        if !kept_here.contains_key(&fp) && key_option(&split_key_line(line).0, "from").is_none() {
+            return Way::Yes;
         }
+        best = Way::Maybe;
     }
-    false
+    best
 }
 
-async fn login_accounts(key_patterns: &[String]) -> Vec<LoginAccount> {
-    let passwd = fs::read_to_string("/etc/passwd").await.unwrap_or_default();
-    let shadow = fs::read_to_string("/etc/shadow").await.unwrap_or_default();
+async fn login_key(files: &[PathBuf], kept_here: &HashMap<String, String>) -> Way {
+    let mut best = Way::No;
+    for file in files {
+        best = best.max(match read_key_text(file).await {
+            Ok(text) => key_way(&text, kept_here).await,
+            Err(_) => Way::Maybe,
+        });
+        if best == Way::Yes {
+            break;
+        }
+    }
+    best
+}
+
+async fn login_accounts(cfg: &Effective) -> Vec<LoginAccount> {
+    let by_group = !cfg.allow_groups.is_empty() || !cfg.deny_groups.is_empty();
     let mut out = Vec::new();
-    for (name, uid, home, has_password) in parse_login_accounts(&passwd, &shadow) {
-        let files = authorized_keys_files(key_patterns, &name, &home);
+    for (name, uid, home, has_password) in read_login_accounts().await {
+        let files = authorized_keys_files(&cfg.authorized_keys_files, &name, &home);
+        let kept_here = scan_pub_files(&home.join(".ssh")).await;
+        let groups: Vec<String> = match by_group {
+            true => exec::run("id", ["-Gn", name.as_str()])
+                .await
+                .map(|o| o.stdout.split_whitespace().map(str::to_string).collect())
+                .unwrap_or_default(),
+            false => Vec::new(),
+        };
         out.push(LoginAccount {
             uid,
             has_password,
-            has_key: has_login_key(&files).await,
+            key: login_key(&files, &kept_here).await,
+            allowed: allowed_by_rules(cfg, &name, &groups),
+            name,
         });
     }
     out
@@ -430,16 +596,35 @@ async fn restore_sshd_files(snap: &SshdSnapshot) {
     }
 }
 
-async fn port_in_use(port: u16) -> bool {
+async fn listeners_on(port: u16) -> Vec<String> {
     let filter = format!("sport = :{port}");
     exec::run("ss", ["-Hltn", filter.as_str()])
         .await
-        .is_ok_and(|o| !o.stdout.trim().is_empty())
+        .map(|o| o.stdout.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
-async fn wait_for_listen(port: u16) -> bool {
+fn port_is_taken(port: u16) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+    let in_use = |bound: std::io::Result<TcpListener>| {
+        bound.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    };
+    in_use(TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)))
+        || in_use(TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)))
+}
+
+fn families(sockets: &[String]) -> (bool, bool) {
+    let local = |l: &String| l.split_whitespace().nth(3).unwrap_or("").to_string();
+    let (v6, v4): (Vec<_>, Vec<_>) = sockets.iter().map(local).partition(|a| a.starts_with(['[', '*']));
+    let both = v6.iter().any(|a| a.starts_with('*'));
+    (both || !v4.is_empty(), !v6.is_empty())
+}
+
+async fn wait_for_listen(port: u16, wanted: (bool, bool)) -> bool {
     for _ in 0..20 {
-        if port_in_use(port).await {
+        let sockets = listeners_on(port).await;
+        let (v4, v6) = families(&sockets);
+        if !sockets.is_empty() && (v4 || !wanted.0) && (v6 || !wanted.1) {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -457,6 +642,20 @@ async fn apply_sshd(port_changed: bool, socket_activated: bool) -> AgentResult<(
         exec::run("systemctl", ["try-reload-or-restart", "sshd"]).await?;
     }
     Ok(())
+}
+
+async fn start_sshd_again(socket_activated: bool) {
+    if socket_activated {
+        let _ = exec::run("systemctl", ["reset-failed", "ssh.socket"]).await;
+        let _ = apply_sshd(true, true).await;
+        return;
+    }
+    for unit in ["ssh", "sshd"] {
+        let _ = exec::run("systemctl", ["reset-failed", unit]).await;
+        if exec::run("systemctl", ["restart", unit]).await.is_ok() {
+            return;
+        }
+    }
 }
 
 async fn set_jail_port(port: u16) {
@@ -505,19 +704,17 @@ pub async fn config_set(
 
     let before = effective_config().await?;
     if !req.force {
-        let login_before = LoginPolicy {
-            passwords: before.password_auth || before.kbd_interactive,
-            root_login: before.permit_root_login.clone(),
-        };
+        let login_before = before.login_policy();
         let login_after = LoginPolicy {
             passwords: req.password_auth.unwrap_or(login_before.passwords),
+            keys: login_before.keys,
             root_login: req
                 .permit_root_login
                 .clone()
                 .unwrap_or_else(|| login_before.root_login.clone()),
         };
         if login_after != login_before {
-            let accounts = login_accounts(&before.authorized_keys_files).await;
+            let accounts = login_accounts(&before).await;
             if let Some(why) = lockout_reason(&login_before, &login_after, &accounts) {
                 return Err(AgentError::Conflict(why));
             }
@@ -526,7 +723,7 @@ pub async fn config_set(
     let old_port = before.ports.first().copied().unwrap_or(22);
     let new_port = req.port.filter(|p| *p != old_port);
     if let Some(p) = new_port {
-        if port_in_use(p).await {
+        if port_is_taken(p) {
             return Err(AgentError::Conflict(format!(
                 "port {p} is already in use by another service"
             )));
@@ -636,22 +833,33 @@ pub async fn config_set(
         return Ok(Json(OkResponse::default()));
     };
 
-    let _ = exec::run("ufw", ["allow", &format!("{p}/tcp")]).await;
+    let listened = families(&listeners_on(old_port).await);
+    let firewall = match SshPortRules::open_new(old_port, p).await {
+        Ok(rules) => rules,
+        Err(e) => {
+            restore_sshd_files(&snap).await;
+            return Err(e);
+        }
+    };
     let applied = apply_sshd(true, socket_activated).await;
-    if applied.is_err() || !wait_for_listen(p).await {
+    if applied.is_err() || !wait_for_listen(p, listened).await {
         restore_sshd_files(&snap).await;
-        let _ = apply_sshd(true, socket_activated).await;
-        let _ = exec::run("ufw", ["delete", "allow", &format!("{p}/tcp")]).await;
+        start_sshd_again(socket_activated).await;
+        firewall.close_new().await;
+        let now = if wait_for_listen(old_port, (false, false)).await {
+            format!("the previous settings were restored and port {old_port} stays open")
+        } else {
+            format!(
+                "the previous settings were restored, but SSH does not answer on port {old_port} either. \
+                 Start it from the panel terminal with: systemctl restart ssh"
+            )
+        };
         return Err(AgentError::Invalid(format!(
-            "sshd did not start listening on port {p}{}; the previous settings were restored and \
-             port {old_port} stays open",
+            "sshd did not start listening on port {p}{}; {now}",
             applied.err().map(|e| format!(" ({e})")).unwrap_or_default()
         )));
     }
-    let _ = exec::run("ufw", ["delete", "allow", &format!("{old_port}/tcp")]).await;
-    if old_port == 22 {
-        let _ = exec::run("ufw", ["delete", "allow", "OpenSSH"]).await;
-    }
+    firewall.close_old().await;
     set_jail_port(p).await;
 
     Ok(Json(OkResponse::default()))
@@ -676,19 +884,20 @@ pub struct KeyRow {
     pub comment: String,
     pub keypair_name: Option<String>,
     pub authorized: bool,
+    pub opens_shell: bool,
 }
 
 pub async fn list(Query(q): Query<UserQuery>) -> AgentResult<Json<Vec<KeyRow>>> {
     let path = authorized_keys_path(&q.user)?;
     let ssh_dir = ssh_home_dir_lookup(&q.user)?;
-    Ok(Json(list_rows(&path, &ssh_dir).await))
+    Ok(Json(list_rows(&path, &ssh_dir).await?))
 }
 
 async fn list_rows(
     authorized_keys: &std::path::Path,
     ssh_dir: &std::path::Path,
-) -> Vec<KeyRow> {
-    let body = fs::read_to_string(authorized_keys).await.unwrap_or_default();
+) -> AgentResult<Vec<KeyRow>> {
+    let body = read_key_text(authorized_keys).await?;
     let pub_index = scan_pub_files(ssh_dir).await;
     let mut rows = Vec::new();
     for (i, line) in body.lines().enumerate() {
@@ -696,10 +905,7 @@ async fn list_rows(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.splitn(3, ' ');
-        let key_type = parts.next().unwrap_or("").to_string();
-        let _key_data = parts.next();
-        let comment = parts.next().unwrap_or("").to_string();
+        let (key_type, comment) = key_type_and_comment(trimmed);
         match fingerprint(trimmed).await {
             Ok(fp) => {
                 let keypair_name = pub_index.get(&fp).cloned();
@@ -709,14 +915,16 @@ async fn list_rows(
                     comment,
                     keypair_name,
                     authorized: true,
+                    opens_shell: line_opens_a_shell(trimmed),
                 })
             }
             Err(_) => rows.push(KeyRow {
                 fingerprint: format!("line-{}", i + 1),
-                key_type,
-                comment,
+                key_type: "unknown".into(),
+                comment: format!("line {} is not a key", i + 1),
                 keypair_name: None,
                 authorized: true,
+                opens_shell: false,
             }),
         }
     }
@@ -729,27 +937,24 @@ async fn list_rows(
         .collect();
     not_login.sort_by(|a, b| a.1.cmp(b.1));
     for (fp, name) in not_login {
-        let content = fs::read_to_string(ssh_dir.join(format!("{name}.pub")))
-            .await
-            .unwrap_or_default();
-        let mut parts = content.trim().splitn(3, ' ');
-        let key_type = parts.next().unwrap_or("").to_string();
-        let _key_data = parts.next();
+        let content = read_key_text(&ssh_dir.join(format!("{name}.pub"))).await.unwrap_or_default();
+        let (key_type, comment) = key_type_and_comment(&content);
         rows.push(KeyRow {
             fingerprint: fp.clone(),
             key_type,
-            comment: parts.next().unwrap_or("").to_string(),
+            comment,
             keypair_name: Some(name.clone()),
             authorized: false,
+            opens_shell: false,
         });
     }
-    rows
+    Ok(rows)
 }
 
 async fn scan_pub_files(
     ssh_dir: &std::path::Path,
-) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
     let Ok(mut rd) = fs::read_dir(ssh_dir).await else {
         return out;
     };
@@ -759,10 +964,10 @@ async fn scan_pub_files(
         let Some(base) = s.strip_suffix(".pub") else {
             continue;
         };
-        if !ssh_dir.join(base).exists() {
+        if fs::symlink_metadata(ssh_dir.join(base)).await.is_err() {
             continue;
         }
-        let Ok(content) = fs::read_to_string(entry.path()).await else {
+        let Ok(content) = read_user_file(&entry.path()).await else {
             continue;
         };
         let trimmed = content.trim();
@@ -779,6 +984,34 @@ async fn scan_pub_files(
 #[derive(Serialize)]
 pub struct KeyContent {
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
+}
+
+impl KeyContent {
+    fn text(content: String) -> Json<KeyContent> {
+        Json(KeyContent { content, seen: None })
+    }
+
+    fn file(content: String) -> Json<KeyContent> {
+        Json(KeyContent { seen: Some(mark_of(&content)), content })
+    }
+}
+
+fn mark_of(content: &str) -> String {
+    Sha256::digest(content.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn refuse_changed_file(body: &UpdateKeyBody, path: &std::path::Path) -> AgentResult<()> {
+    let Some(seen) = body.seen.as_ref() else {
+        return Ok(());
+    };
+    if *seen == mark_of(&read_user_file(path).await?) {
+        return Ok(());
+    }
+    Err(AgentError::Conflict(
+        "this file was changed after you opened it. Close it, open it again and repeat your change.".into(),
+    ))
 }
 
 pub async fn get_public_key(
@@ -788,8 +1021,8 @@ pub async fn get_public_key(
     let path = authorized_keys_path(&q.user)?;
     let ssh_dir = ssh_home_dir_lookup(&q.user)?;
     public_key_line(&path, &ssh_dir, &fp)
-        .await
-        .map(|content| Json(KeyContent { content }))
+        .await?
+        .map(KeyContent::text)
         .ok_or(AgentError::NotFound)
 }
 
@@ -797,8 +1030,8 @@ async fn public_key_line(
     authorized_keys: &std::path::Path,
     ssh_dir: &std::path::Path,
     fp: &str,
-) -> Option<String> {
-    let body = fs::read_to_string(authorized_keys).await.unwrap_or_default();
+) -> AgentResult<Option<String>> {
+    let body = read_key_text(authorized_keys).await?;
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -806,13 +1039,15 @@ async fn public_key_line(
         }
         if let Ok(line_fp) = fingerprint(trimmed).await {
             if line_fp == fp {
-                return Some(trimmed.to_string());
+                return Ok(Some(trimmed.to_string()));
             }
         }
     }
-    let name = scan_pub_files(ssh_dir).await.remove(fp)?;
-    let content = fs::read_to_string(ssh_dir.join(format!("{name}.pub"))).await.ok()?;
-    Some(content.trim().to_string())
+    let Some(name) = scan_pub_files(ssh_dir).await.remove(fp) else {
+        return Ok(None);
+    };
+    let content = read_user_file(&ssh_dir.join(format!("{name}.pub"))).await?;
+    Ok(Some(content.trim().to_string()))
 }
 
 #[derive(Deserialize)]
@@ -828,19 +1063,15 @@ pub async fn get_private_key(
         return Err(AgentError::Invalid("invalid keypair name".into()));
     }
     let ssh_dir = ssh_home_dir_lookup(&q.user)?;
-    let priv_path = ssh_dir.join(&q.name);
-    if !priv_path.exists() {
-        return Err(AgentError::NotFound);
-    }
-    let content = fs::read_to_string(&priv_path)
-        .await
-        .map_err(AgentError::Io)?;
-    Ok(Json(KeyContent { content }))
+    let content = read_text(&ssh_dir.join(&q.name)).await?.ok_or(AgentError::NotFound)?;
+    Ok(KeyContent::text(content))
 }
 
 #[derive(Deserialize)]
 pub struct UpdateKeyBody {
     pub content: String,
+    #[serde(default)]
+    pub seen: Option<String>,
     #[serde(default)]
     pub force: bool,
 }
@@ -870,6 +1101,8 @@ pub async fn update_public_key(
         .map_err(|_| AgentError::Invalid("not a valid SSH public key".into()))?;
     let ssh_dir = ssh_home_dir_lookup(&q.user)?;
     let path = authorized_keys_path(&q.user)?;
+    refuse_unread_key_file(&q.user, &path).await?;
+    let _guard = lock_key_files().await;
     let existing = read_user_file(&path).await?;
     if new_fp != fp && has_key_with_fingerprint(&existing, &new_fp).await {
         return Err(AgentError::Conflict(format!(
@@ -913,12 +1146,9 @@ pub async fn update_public_key(
     chown_for_user(&q.user, &path)?;
 
     let pub_index = scan_pub_files(&ssh_dir).await;
-    if let Some(name) = pub_index.get(&fp) {
+    if let Some(name) = pub_index.get(&fp).filter(|_| new_fp == fp) {
         let pub_path = ssh_dir.join(format!("{name}.pub"));
-        let mut content = new_line.clone();
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
+        let content = format!("{}\n", split_key_line(&new_line).1);
         if let Err(e) = fs_atomic::write(&pub_path, content.as_bytes(), 0o644).await {
             tracing::warn!(
                 target: "ssh.update_public_key",
@@ -951,7 +1181,7 @@ pub async fn get_authorized_keys_file(
 ) -> AgentResult<Json<KeyContent>> {
     let path = authorized_keys_path(&q.user)?;
     let content = read_user_file(&path).await?;
-    Ok(Json(KeyContent { content }))
+    Ok(KeyContent::file(content))
 }
 
 pub async fn put_authorized_keys_file(
@@ -959,6 +1189,8 @@ pub async fn put_authorized_keys_file(
     Json(body): Json<UpdateKeyBody>,
 ) -> AgentResult<Json<UpdateKeyResp>> {
     let path = authorized_keys_path(&q.user)?;
+    let _guard = lock_key_files().await;
+    refuse_changed_file(&body, &path).await?;
     let mut content = body.content;
     if !content.ends_with('\n') {
         content.push('\n');
@@ -979,7 +1211,7 @@ pub async fn get_ssh_config_file(
 ) -> AgentResult<Json<KeyContent>> {
     let path = ssh_config_path(&q.user)?;
     let content = read_user_file(&path).await?;
-    Ok(Json(KeyContent { content }))
+    Ok(KeyContent::file(content))
 }
 
 pub async fn put_ssh_config_file(
@@ -987,6 +1219,8 @@ pub async fn put_ssh_config_file(
     Json(body): Json<UpdateKeyBody>,
 ) -> AgentResult<Json<UpdateKeyResp>> {
     let path = ssh_config_path(&q.user)?;
+    let _guard = lock_key_files().await;
+    refuse_changed_file(&body, &path).await?;
     let mut content = body.content;
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
@@ -1017,12 +1251,34 @@ pub async fn update_private_key(
     if !to_write.ends_with('\n') {
         to_write.push('\n');
     }
+    let _guard = lock_key_files().await;
     fs_atomic::write(&priv_path, to_write.as_bytes(), 0o600).await?;
     chown_for_user(&q.user, &priv_path)?;
+    let pub_path = ssh_dir.join(format!("{}.pub", q.name));
+    let old_pub = read_user_file(&pub_path).await.unwrap_or_default();
+    if let Some(line) = matching_public_key(&to_write, &old_pub).await {
+        fs_atomic::write(&pub_path, format!("{line}\n").as_bytes(), 0o644).await?;
+        chown_for_user(&q.user, &pub_path)?;
+    }
     Ok(Json(UpdateKeyResp {
         ok: true,
         fingerprint: None,
     }))
+}
+
+async fn matching_public_key(private_key: &str, old_public: &str) -> Option<String> {
+    let dir = tempfile::tempdir().ok()?;
+    let file = dir.path().join("key");
+    fs_atomic::write(&file, private_key.as_bytes(), 0o600).await.ok()?;
+    let out = exec::run("ssh-keygen", ["-y", "-P", "", "-f", file.to_str()?]).await.ok()?;
+    let line = out.stdout.trim().to_string();
+    let new_fp = fingerprint(&line).await.ok()?;
+    if fingerprint(old_public.trim()).await.is_ok_and(|fp| fp == new_fp) {
+        return None;
+    }
+    let (_, old_comment) = key_type_and_comment(old_public);
+    let (_, comment) = key_type_and_comment(&line);
+    Some(if comment.is_empty() { format!("{line} {old_comment}").trim().to_string() } else { line })
 }
 
 fn authorized_line(key: &str, label: &str) -> AgentResult<String> {
@@ -1050,6 +1306,8 @@ pub async fn add(Json(req): Json<AddKey>) -> AgentResult<Json<OkResponse>> {
     let fp = fingerprint(&line)
         .await
         .map_err(|_| AgentError::Invalid("not a valid SSH public key".into()))?;
+    refuse_unread_key_file(&req.user, &path).await?;
+    let _guard = lock_key_files().await;
     let mut content = read_user_file(&path).await?;
     if has_key_with_fingerprint(&content, &fp).await {
         return Err(AgentError::Conflict(format!(
@@ -1066,6 +1324,29 @@ pub async fn add(Json(req): Json<AddKey>) -> AgentResult<Json<OkResponse>> {
     fs_atomic::write(&path, content.as_bytes(), 0o600).await?;
     chown_for_user(&req.user, &path)?;
     Ok(Json(OkResponse::default()))
+}
+
+async fn refuse_unread_key_file(user: &str, path: &std::path::Path) -> AgentResult<()> {
+    let (Ok(cfg), Some(home)) = (effective_config().await, path.parent().and_then(|d| d.parent())) else {
+        return Ok(());
+    };
+    let files = authorized_keys_files(&cfg.authorized_keys_files, user, home);
+    if files.iter().any(|f| f == path) {
+        return Ok(());
+    }
+    let files: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+    Err(AgentError::Invalid(if files.is_empty() {
+        "the SSH server on this machine does not use key files (AuthorizedKeysFile none), so a key saved \
+         here would not log in. Nothing was changed."
+            .into()
+    } else {
+        format!(
+            "the SSH server on this machine reads the keys of {user} from {}, not from {}, so a key saved \
+             here would not log in. Nothing was changed. Add the key to that file instead.",
+            files.join(" and "),
+            path.display()
+        )
+    }))
 }
 
 pub(crate) async fn has_key_with_fingerprint(body: &str, fp: &str) -> bool {
@@ -1123,6 +1404,7 @@ pub async fn generate_keypair(
     let authorized_keys = ssh_dir.join("authorized_keys");
     let config_path = ssh_dir.join("config");
 
+    let _guard = lock_key_files().await;
     if fs::symlink_metadata(&priv_path).await.is_ok() || fs::symlink_metadata(&pub_path).await.is_ok() {
         return Err(AgentError::Conflict(format!(
             "keypair {} already exists at {}",
@@ -1135,13 +1417,15 @@ pub async fn generate_keypair(
     chown_for_user_dir(&req.user, &ssh_dir)?;
 
     let key_comment = format!("{}@{}", req.name, req.user);
+    let made = tempfile::tempdir().map_err(AgentError::Io)?;
+    let made_key = made.path().join("key");
     exec::run(
         "ssh-keygen",
         [
             "-t",
             "ed25519",
             "-f",
-            priv_path.to_str().unwrap(),
+            made_key.to_str().unwrap(),
             "-N",
             "",
             "-C",
@@ -1150,13 +1434,13 @@ pub async fn generate_keypair(
         ],
     )
     .await?;
+    let priv_content = fs::read(&made_key).await.map_err(AgentError::Io)?;
+    let pub_content = fs::read_to_string(made.path().join("key.pub")).await.map_err(AgentError::Io)?;
 
-    fs_atomic::chmod(&priv_path, 0o600).await?;
-    fs_atomic::chmod(&pub_path, 0o644).await?;
+    fs_atomic::write(&priv_path, &priv_content, 0o600).await?;
+    fs_atomic::write(&pub_path, pub_content.as_bytes(), 0o644).await?;
     chown_for_user(&req.user, &priv_path)?;
     chown_for_user(&req.user, &pub_path)?;
-
-    let pub_content = fs::read_to_string(&pub_path).await.map_err(AgentError::Io)?;
 
     append_unique_line(&authorized_keys, pub_content.trim()).await?;
     fs_atomic::chmod(&authorized_keys, 0o600).await?;
@@ -1282,10 +1566,7 @@ pub async fn remove(
             }
             let ssh_dir = ssh_home_dir_lookup(&q.user)?;
             let pub_path = ssh_dir.join(format!("{name}.pub"));
-            if pub_path.exists() {
-                let content = fs::read_to_string(&pub_path)
-                    .await
-                    .map_err(AgentError::Io)?;
+            if let Some(content) = read_text(&pub_path).await? {
                 let on_disk_fp = fingerprint(content.trim()).await.map_err(|_| {
                     AgentError::Invalid(format!("{name}.pub is not a valid public key"))
                 })?;
@@ -1300,13 +1581,15 @@ pub async fn remove(
     };
 
     let path = authorized_keys_path(&q.user)?;
+    let _guard = lock_key_files().await;
     let (new_body, removed) = without_line(&read_user_file(&path).await?, &fp).await;
     if removed && !q.force {
         if let Some(why) = key_lockout_reason(&q.user, &path, &new_body).await {
             return Err(AgentError::Conflict(why));
         }
     }
-    if drop_authorized_line(&path, &fp).await? {
+    if removed {
+        fs_atomic::write(&path, new_body.as_bytes(), 0o600).await?;
         chown_for_user(&q.user, &path)?;
     }
 
@@ -1326,6 +1609,7 @@ pub async fn remove(
 }
 
 pub(crate) async fn drop_authorized_line(path: &std::path::Path, fp: &str) -> AgentResult<bool> {
+    let _guard = lock_key_files().await;
     let body = read_user_file(path).await?;
     let (new_body, removed) = without_line(&body, fp).await;
     if removed {
@@ -1387,14 +1671,25 @@ fn ssh_home_dir_lookup(user: &str) -> AgentResult<PathBuf> {
 }
 
 pub(crate) async fn read_user_file(path: &std::path::Path) -> AgentResult<String> {
-    fs_atomic::reject_untrusted_symlinks(path).await?;
-    match fs::read_to_string(path).await {
-        Ok(body) => Ok(body),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(AgentError::Invalid(format!(
-            "could not read {}: {e}",
-            path.display()
-        ))),
+    Ok(read_text(path).await?.unwrap_or_default())
+}
+
+async fn read_text(path: &std::path::Path) -> AgentResult<Option<String>> {
+    let body = fs_atomic::read_user_file(path).await.map_err(|e| unreadable(path, e))?;
+    body.map(String::from_utf8)
+        .transpose()
+        .map_err(|_| AgentError::Invalid(format!("could not read {}: it is not plain text", path.display())))
+}
+
+async fn read_key_text(path: &std::path::Path) -> AgentResult<String> {
+    let body = fs_atomic::read_user_file(path).await.map_err(|e| unreadable(path, e))?;
+    Ok(String::from_utf8_lossy(&body.unwrap_or_default()).into_owned())
+}
+
+fn unreadable(path: &std::path::Path, e: AgentError) -> AgentError {
+    match e {
+        AgentError::Io(e) => AgentError::Invalid(format!("could not read {}: {e}", path.display())),
+        other => other,
     }
 }
 
@@ -1407,7 +1702,7 @@ fn is_keypair_name(name: &str) -> bool {
 }
 
 fn is_safe_user(user: &str) -> bool {
-    let re = regex::Regex::new(r"^[a-z_][a-z0-9_-]{0,30}$").unwrap();
+    let re = regex::Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").unwrap();
     re.is_match(user)
 }
 
@@ -1469,14 +1764,20 @@ mod tests {
         assert!(super::parse_socket_ports("Listen=\n").is_empty());
     }
 
-    use super::lockout_reason;
+    use super::{lockout_reason, Way};
 
     fn policy(passwords: bool, root_login: &str) -> super::LoginPolicy {
-        super::LoginPolicy { passwords, root_login: root_login.to_string() }
+        super::LoginPolicy { passwords, keys: true, root_login: root_login.to_string() }
     }
 
     fn account(uid: u32, has_password: bool, has_key: bool) -> super::LoginAccount {
-        super::LoginAccount { uid, has_password, has_key }
+        super::LoginAccount {
+            name: format!("user{uid}"),
+            uid,
+            has_password,
+            key: if has_key { Way::Yes } else { Way::No },
+            allowed: Way::Yes,
+        }
     }
 
     #[test]
@@ -1716,6 +2017,32 @@ mod tests {
             .to_string()
     }
 
+    #[tokio::test]
+    async fn the_key_list_says_which_lines_open_a_shell() {
+        let dir = scratch_ssh_dir();
+        let (own, forced) = (keygen(&dir, "own", "laptop"), keygen(&dir, "forced", "cloud"));
+        for name in ["own", "own.pub", "forced", "forced.pub"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let file = dir.join("authorized_keys");
+        std::fs::write(&file, format!("{own}\ncommand=\"echo no\" {forced}\nnot a key\n")).unwrap();
+        let rows = super::list_rows(&file, &dir).await.unwrap();
+        let seen: Vec<(bool, bool)> = rows.iter().map(|r| (r.authorized, r.opens_shell)).collect();
+        assert_eq!(seen, [(true, true), (true, false), (true, false)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_port_with_only_an_open_session_can_be_listened_on_again() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(super::port_is_taken(port));
+        let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_session, _) = listener.accept().unwrap();
+        drop(listener);
+        assert!(!super::port_is_taken(port));
+    }
+
     #[test]
     fn an_added_key_is_exactly_one_line() {
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGh laptop";
@@ -1782,7 +2109,7 @@ mod tests {
         let ak = dir.join("authorized_keys");
         std::fs::write(&ak, format!("{login}\n# a comment\n{pasted}\n")).unwrap();
 
-        let rows = super::list_rows(&ak, &dir).await;
+        let rows = super::list_rows(&ak, &dir).await.unwrap();
         let summary: Vec<(&str, Option<&str>, bool)> = rows
             .iter()
             .map(|r| (r.comment.as_str(), r.keypair_name.as_deref(), r.authorized))
@@ -1799,7 +2126,7 @@ mod tests {
 
         let line = |fp: String| {
             let (ak, dir) = (ak.clone(), dir.clone());
-            async move { super::public_key_line(&ak, &dir, &fp).await }
+            async move { super::public_key_line(&ak, &dir, &fp).await.unwrap() }
         };
         assert_eq!(line(rows[1].fingerprint.clone()).await, Some(pasted));
         assert_eq!(line(rows[2].fingerprint.clone()).await, Some(deploy));
@@ -1828,12 +2155,13 @@ mod tests {
         let key = keygen(&dir, "a", "laptop");
         let ak = dir.join("authorized_keys");
         let files = [dir.join("missing"), ak.clone()];
+        let elsewhere = std::collections::HashMap::new();
         std::fs::write(&ak, format!("# {key}\nnot a key\ncommand=\"echo no\" {key}\n")).unwrap();
-        assert!(!super::has_login_key(&files).await);
+        assert_eq!(super::login_key(&files, &elsewhere).await, Way::No);
         let mut body = b"ssh-ed25519 AAAA jos\xe9@laptop\n".to_vec();
         body.extend_from_slice(format!("no-pty {key}\n").as_bytes());
         std::fs::write(&ak, body).unwrap();
-        assert!(super::has_login_key(&files).await);
+        assert_eq!(super::login_key(&files, &elsewhere).await, Way::Yes);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1844,7 +2172,7 @@ mod tests {
         let b = keygen(&dir, "b", "b");
         let ak = dir.join("authorized_keys");
         std::fs::write(&ak, format!("{a}\n{b}\n")).unwrap();
-        let rows = super::list_rows(&ak, &dir).await;
+        let rows = super::list_rows(&ak, &dir).await.unwrap();
 
         assert!(super::drop_authorized_line(&ak, &rows[0].fingerprint).await.unwrap());
         assert_eq!(std::fs::read_to_string(&ak).unwrap(), format!("{b}\n"));
@@ -1854,6 +2182,146 @@ mod tests {
         let none = dir.join("none");
         assert!(!super::drop_authorized_line(&none, &rows[1].fingerprint).await.unwrap());
         assert!(!none.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_doubtful_way_in_is_not_as_good_as_a_sure_one() {
+        let doubtful = |uid| super::LoginAccount { key: Way::Maybe, ..account(uid, true, false) };
+        let open = policy(true, "yes");
+        let why = lockout_reason(&open, &policy(false, "yes"), &[doubtful(0)]).unwrap();
+        assert!(why.contains("may not be able to log in"), "{why}");
+        assert!(lockout_reason(&open, &policy(false, "yes"), &[doubtful(0), account(1000, false, true)]).is_none());
+        assert!(lockout_reason(&policy(false, "yes"), &policy(false, "prohibit-password"), &[doubtful(0)]).is_none());
+
+        let barred = super::LoginAccount { allowed: Way::No, ..account(1000, true, true) };
+        assert!(lockout_reason(&open, &policy(true, "no"), &[account(0, true, true), barred]).is_some());
+        let keys_off = super::LoginPolicy { keys: false, ..policy(false, "yes") };
+        assert!(lockout_reason(&open, &keys_off, &[account(0, true, true)]).is_some());
+    }
+
+    #[test]
+    fn allow_and_deny_rules_of_sshd_are_followed() {
+        let allowed = |dump: &str, name: &str, groups: &[&str]| {
+            let groups: Vec<String> = groups.iter().map(|g| g.to_string()).collect();
+            super::allowed_by_rules(&parse_effective(dump), name, &groups)
+        };
+        assert_eq!(allowed("", "ana", &[]), Way::Yes);
+        assert_eq!(allowed("allowusers root\nallowusers an?\n", "ana", &[]), Way::Yes);
+        assert_eq!(allowed("allowusers root\n", "ana", &[]), Way::No);
+        assert_eq!(allowed("allowusers ana@203.0.113.*\n", "ana", &[]), Way::Maybe);
+        assert_eq!(allowed("allowusers *@*\n", "ana", &[]), Way::Yes);
+        assert_eq!(allowed("denyusers a*\n", "ana", &[]), Way::No);
+        assert_eq!(allowed("denyusers ana@198.51.100.4\n", "ana", &[]), Way::Maybe);
+        assert_eq!(allowed("allowgroups ssh-*\n", "ana", &["users", "ssh-login"]), Way::Yes);
+        assert_eq!(allowed("allowgroups ssh-*\n", "ana", &["users"]), Way::No);
+        assert_eq!(allowed("denygroups users\n", "ana", &["users"]), Way::No);
+        assert!(!parse_effective("pubkeyauthentication no\n").keys_on);
+        assert!(parse_effective("").keys_on);
+    }
+
+    #[test]
+    fn expired_and_certificate_lines_do_not_open_a_shell() {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGh laptop";
+        for (options, opens) in [
+            ("expiry-time=\"19990101\"", false),
+            ("no-pty,expiry-time=\"199901010000Z\"", false),
+            ("expiry-time=\"soon\"", false),
+            ("expiry-time=\"29990101\"", true),
+            ("expiry-time=\"29990101120000Z\",no-pty", true),
+            ("cert-authority,principals=\"a,b\"", false),
+            ("environment=\"NOTE=x, command=y\"", true),
+        ] {
+            assert_eq!(super::line_opens_a_shell(&format!("{options} {key}")), opens, "{options}");
+        }
+    }
+
+    #[test]
+    fn type_and_comment_are_read_past_options_and_tabs() {
+        let parts = |line: &str| super::key_type_and_comment(line);
+        let is = |t: &str, c: &str| (t.to_string(), c.to_string());
+        assert_eq!(parts("ssh-ed25519 AAAA my  laptop"), is("ssh-ed25519", "my  laptop"));
+        assert_eq!(parts("ssh-rsa\tAAAA\twork"), is("ssh-rsa", "work"));
+        assert_eq!(parts("ssh-rsa  AAAA"), is("ssh-rsa", ""));
+        assert_eq!(
+            parts("command=\"echo \\\"ssh-x y\\\"\",no-pty ecdsa-sha2-nistp256 AAAA build box"),
+            is("ecdsa-sha2-nistp256", "build box")
+        );
+    }
+
+    #[test]
+    fn address_families_of_listening_sockets() {
+        let of = |lines: &[&str]| super::families(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        assert_eq!(of(&["LISTEN 0 128 0.0.0.0:22 0.0.0.0:*"]), (true, false));
+        assert_eq!(of(&["LISTEN 0 128 0.0.0.0:22 0.0.0.0:*", "LISTEN 0 128 [::]:22 [::]:*"]), (true, true));
+        assert_eq!(of(&["LISTEN 0 4096 *:22 *:*"]), (true, true));
+        assert_eq!(of(&[]), (false, false));
+    }
+
+    #[test]
+    fn user_names_of_32_characters_are_accepted() {
+        assert!(super::is_safe_user(&"a".repeat(32)));
+        assert!(!super::is_safe_user(&"a".repeat(33)));
+        assert!(!super::is_safe_user("../root"));
+    }
+
+    #[tokio::test]
+    async fn a_key_kept_on_the_server_is_only_a_doubtful_way_in() {
+        let dir = scratch_ssh_dir();
+        let deploy = keygen(&dir, "deploy", "deploy");
+        let laptop = keygen(&dir, "laptop", "laptop");
+        std::fs::remove_file(dir.join("laptop")).unwrap();
+        let here = super::scan_pub_files(&dir).await;
+        assert_eq!(super::key_way(&deploy, &here).await, Way::Maybe);
+        assert_eq!(super::key_way(&format!("{deploy}\n{laptop}\n"), &here).await, Way::Yes);
+        assert_eq!(super::key_way(&format!("from=\"203.0.113.7\" {laptop}"), &here).await, Way::Maybe);
+        assert_eq!(super::key_way("", &here).await, Way::No);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_is_an_error_and_odd_lines_are_not_shown() {
+        let dir = scratch_ssh_dir();
+        let ak = dir.join("authorized_keys");
+        std::fs::create_dir(&ak).unwrap();
+        assert!(super::list_rows(&ak, &dir).await.is_err());
+        std::fs::remove_dir(&ak).unwrap();
+        assert!(super::list_rows(&ak, &dir).await.unwrap().is_empty());
+        std::fs::write(&ak, "# keys\nsome other text\n").unwrap();
+        let rows = super::list_rows(&ak, &dir).await.unwrap();
+        assert_eq!((rows[0].fingerprint.as_str(), rows[0].comment.as_str()), ("line-2", "line 2 is not a key"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_since_it_was_opened_is_not_overwritten() {
+        let dir = scratch_ssh_dir();
+        let file = dir.join("config");
+        let body = |seen: Option<&str>, force| super::UpdateKeyBody {
+            content: "new".into(),
+            seen: seen.map(super::mark_of),
+            force,
+        };
+        assert!(super::refuse_changed_file(&body(Some(""), false), &file).await.is_ok());
+        std::fs::write(&file, "now").unwrap();
+        assert!(super::refuse_changed_file(&body(Some("now"), false), &file).await.is_ok());
+        assert!(super::refuse_changed_file(&body(Some("then"), false), &file).await.is_err());
+        assert!(super::refuse_changed_file(&body(Some("then"), true), &file).await.is_err());
+        assert!(super::refuse_changed_file(&body(None, false), &file).await.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replaced_private_key_brings_its_public_half() {
+        let dir = scratch_ssh_dir();
+        let a = keygen(&dir, "a", "deploy@root");
+        let b = keygen(&dir, "b", "");
+        let private = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(super::matching_public_key(&private("a"), &a).await, None);
+        let line = super::matching_public_key(&private("b"), &a).await.unwrap();
+        assert_eq!(super::fingerprint(&line).await.unwrap(), super::fingerprint(&b).await.unwrap());
+        assert!(line.ends_with(" deploy@root"));
+        assert_eq!(super::matching_public_key("-----BEGIN X-----\n", &a).await, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -80,7 +80,7 @@ pub async fn start(state: AppState, req: PullReq) -> AgentResult<String> {
     super::export::refuse_overlap(&state)?;
     super::export::ensure_private_dir(Path::new(format::SNAPSHOT_DIR)).await?;
     super::export::ensure_private_dir(Path::new(format::INCOMING_DIR)).await?;
-    let task = state.tasks.create_alone("snapshots.pull", &["backups.", "snapshots."])?;
+    let task = state.tasks.create_alone("snapshots.pull", &["backups.", "snapshots.", crate::handlers::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -434,7 +434,10 @@ pub async fn knows_commit(commit: &str) -> bool {
         return false;
     }
     let dir = crate::handlers::system::repo_dir();
-    crate::exec::run("git", ["-C", dir.as_str(), "merge-base", "--is-ancestor", commit, "HEAD"])
+    let installed = crate::handlers::system::installed_commit()
+        .await
+        .unwrap_or_else(|| "HEAD".to_string());
+    crate::exec::run("git", ["-C", dir.as_str(), "merge-base", "--is-ancestor", commit, installed.as_str()])
         .await
         .is_ok()
 }

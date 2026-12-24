@@ -6,7 +6,7 @@ When you change a file, update its section in the same change. A new file gets a
 
 ## Docs
 
-- [agent-core-and-apps.md](agent-core-and-apps.md): 10 files, from `agent/src/auth.rs` to `agent/src/handlers/apps.rs`
+- [agent-core-and-apps.md](agent-core-and-apps.md): 14 files, from `agent/src/auth.rs` to `agent/src/handlers/apps/`
 - [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md): 6 files, from `agent/src/handlers/backups.rs` to `agent/src/handlers/dns_check.rs`
 - [agent-docker-files-firewall-network.md](agent-docker-files-firewall-network.md): 6 files, from `agent/src/handlers/docker_apps.rs` to `agent/src/handlers/logs.rs`
 - [agent-mail.md](agent-mail.md): 3 files, from `agent/src/handlers/mail.rs` to `agent/src/handlers/mail_check.rs`
@@ -16,14 +16,14 @@ When you change a file, update its section in the same change. A new file gets a
 - [agent-ssh-ssl-swap-system.md](agent-ssh-ssl-swap-system.md): 4 files, from `agent/src/handlers/ssh.rs` to `agent/src/handlers/system.rs`
 - [agent-services-and-runtime.md](agent-services-and-runtime.md): 9 files, from `agent/src/handlers/systemd.rs` to `agent/src/server_ip.rs`
 - [agent-snapshots.md](agent-snapshots.md): 12 files, from `agent/src/snapshot/archive.rs` to `agent/src/validate.rs`
-- [panel-pages-1.md](panel-pages-1.md): 68 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
-- [panel-pages-2.md](panel-pages-2.md): 87 files, from `src/app/(panel)/domains/[domain]/NginxCustomCard.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
-- [panel-pages-3-and-components.md](panel-pages-3-and-components.md): 60 files, from `src/app/(panel)/tasks/[id]/LiveTaskLog.tsx` to `src/components/StatusBadge/StatusBadge.module.css`
-- [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 42 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
+- [panel-pages-1.md](panel-pages-1.md): 72 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
+- [panel-pages-2.md](panel-pages-2.md): 90 files, from `src/app/(panel)/domains/[domain]/NginxCustomCard.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
+- [panel-pages-3-and-components.md](panel-pages-3-and-components.md): 63 files, from `src/app/(panel)/tasks/[id]/LiveTaskLog.tsx` to `src/components/StatusBadge/StatusBadge.module.css`
+- [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 43 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
 - [panel-lib-2.md](panel-lib-2.md): 37 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
 - [server-reset.md](server-reset.md): 6 files, the server reset feature (agent handler, uninstall and backup helpers, panel lib, action and section)
 - [server-transfer.md](server-transfer.md): 4 files, the server transfer engine in the agent (`agent/src/transfer/`)
-- [panel-transfer.md](panel-transfer.md): 13 files, the server transfer screens, peer routes, background driver and MCP tools
+- [panel-transfer.md](panel-transfer.md): 14 files, the server transfer screens, peer routes, background driver and MCP tools
 - [panel-server-actions.md](panel-server-actions.md): 33 files, from `src/server-actions/apps.ts` to `src/server-actions/users.ts`
 
 ## Source file to doc
@@ -40,6 +40,10 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/handlers/app_git.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/app_update_queue.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/apps.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
+| `agent/src/handlers/apps/after_update.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
+| `agent/src/handlers/apps/folder.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
+| `agent/src/handlers/apps/names.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
+| `agent/src/handlers/apps/previous.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/backups.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
 | `agent/src/handlers/cron.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
 | `agent/src/handlers/databases.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
@@ -127,6 +131,10 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/apps/UpdateQueueContext.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/UpdateQueueStrip.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/UpdateStatusSlot.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/apps/appName.ts` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/apps/apps.test.ts` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/apps/envText.ts` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/apps/repoUrl.ts` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/[name]/AppServiceControls.module.css` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/[name]/AppServiceControls.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/apps/[name]/DeleteAppButton.tsx` | [panel-pages-1.md](panel-pages-1.md) |
@@ -188,6 +196,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/files/trash/TrashTable.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/files/trash/page.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/firewall/Fail2banPolicyForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
+| `src/app/(panel)/firewall/EnableUfwForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/firewall/JailsTable.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/firewall/PortForm.tsx` | [panel-pages-2.md](panel-pages-2.md) |
 | `src/app/(panel)/firewall/page.tsx` | [panel-pages-2.md](panel-pages-2.md) |
@@ -275,6 +284,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/tasks/page.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/(panel)/terminal/FsTree.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/(panel)/terminal/TerminalConsole.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
+| `src/app/(panel)/terminal/cd.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/(panel)/terminal/page.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/(panel)/terminal/terminal.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/app/(panel)/users/AddPanelUserForm.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
@@ -314,6 +324,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/components/ConfirmDialog/ConfirmDialog.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/ConfirmDialog/ConfirmDialog.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/FormDialogButton/FormDialogButton.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
+| `src/components/FormDialogButton/dialogBusy.ts` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/HealthChart/HealthChart.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/HealthChart/HealthChart.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/InfoTooltip/InfoTooltip.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
@@ -328,6 +339,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/components/QuickInstallStrip/TailscaleManager.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/QuickInstallStrip/TailscaleManager.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/RefreshKeepAlive/RefreshKeepAlive.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
+| `src/components/ReadFailed/ReadFailed.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/SectionTitle/SectionTitle.module.css` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/SectionTitle/SectionTitle.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
 | `src/components/ServiceIcon/ServiceIcon.tsx` | [panel-pages-3-and-components.md](panel-pages-3-and-components.md) |
@@ -366,6 +378,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/mailboxDomains.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/registry.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/apps.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
+| `src/lib/mcp/tools/appsDocker.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/backups.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/cron.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/dashboard.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
@@ -412,6 +425,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/theme.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/totp.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/transfers/cutover.ts` | [panel-transfer.md](panel-transfer.md) |
+| `src/lib/transfers/clean.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/transfers/flow.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/transfers/store.ts` | [panel-transfer.md](panel-transfer.md) |
 | `src/lib/transfers/types.ts` | [panel-transfer.md](panel-transfer.md) |

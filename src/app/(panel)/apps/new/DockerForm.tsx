@@ -6,6 +6,8 @@ import { useActionState, useEffect, useRef, useState, useTransition } from "reac
 import TaskProgress from "@/components/TaskProgress/TaskProgress";
 import type { DockerImageInfo, DockerStatus } from "@/lib/agent";
 import styles from "@/components/page.module.css";
+import { APP_NAME_PATTERN } from "../appName";
+import { envText, readEnvText, sameEnvText } from "../envText";
 
 type Result = { ok: true; data?: { taskId: string } } | { ok: false; error: string };
 type InfoResult = { ok: true; data?: DockerImageInfo } | { ok: false; error: string };
@@ -23,7 +25,6 @@ export type DockerFormValues = {
   volumes: string;
   memory_mb: string;
   cpus: string;
-  env: string;
 };
 
 type Props = {
@@ -43,6 +44,7 @@ type Props = {
       name: string;
       slot: { domain: string; port: number } | null;
       initial: DockerFormValues;
+      savedEnv: string | null;
     }
 );
 
@@ -57,7 +59,6 @@ const EMPTY: DockerFormValues = {
   volumes: "",
   memory_mb: "1024",
   cpus: "1",
-  env: "",
 };
 
 export default function DockerForm(props: Props) {
@@ -67,6 +68,10 @@ export default function DockerForm(props: Props) {
   const [state, dispatch, pending] = useActionState<Result | null, FormData>(props.action, null);
   const [, startTransition] = useTransition();
   const [values, setValues] = useState<DockerFormValues>(initial);
+  const savedEnv = props.mode === "edit" ? props.savedEnv : "";
+  const [envDraft, setEnvDraft] = useState<string | null>(null);
+  const envSeen = useRef<string[]>([]);
+  const envSent = useRef<string | null>(null);
   const [name, setName] = useState(editing ? props.name : "");
   const portSites = props.mode === "new" ? props.portSites : [];
   const [slotKey, setSlotKey] = useState(portSites[0] ? `${portSites[0].domain}|${portSites[0].upstream_port}` : "");
@@ -126,6 +131,14 @@ export default function DockerForm(props: Props) {
     if (editing && fromGit && step === "deploy" && buildChanged) step = "all";
     fd.set("step", step);
     lastStep.current = step;
+    envSent.current = envDraft;
+    if (envDraft === null || (envSeen.current.length === 1 && sameEnvText(envDraft, envSeen.current[0]))) {
+      fd.delete("env");
+    } else if (editing) {
+      for (const text of envSeen.current) fd.append("env_before", text);
+      const read = readEnvText(envDraft, "");
+      if (read.ok) envSeen.current = [...new Set([...envSeen.current, envText(read.env)])];
+    }
     startTransition(() => dispatch(fd));
   };
 
@@ -205,7 +218,7 @@ export default function DockerForm(props: Props) {
                 name="name"
                 className={styles.input}
                 required
-                pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]"
+                pattern={APP_NAME_PATTERN}
                 placeholder={fromGit ? "myapp" : "uptime"}
                 value={name}
                 onChange={(e) =>
@@ -469,6 +482,12 @@ export default function DockerForm(props: Props) {
         </span>
       </label>
 
+      {savedEnv === null ? (
+        <div className={styles.error} role="alert" style={{ marginBottom: 12 }}>
+          The environment variables could not be read, so they are not shown. They stay as they are
+          when you save the other settings. Reload the page to try again.
+        </div>
+      ) : (
       <label className={styles.field} style={{ marginBottom: 12 }}>
         Environment variables
         <textarea
@@ -476,8 +495,11 @@ export default function DockerForm(props: Props) {
           className={styles.input}
           rows={4}
           placeholder={"TZ=Europe/Berlin\nDATABASE_URL=postgres://user:pass@host.docker.internal:5432/app"}
-          value={values.env}
-          onChange={set("env")}
+          value={envDraft ?? savedEnv}
+          onChange={(e) => {
+            if (editing && envDraft === null) envSeen.current = [savedEnv];
+            setEnvDraft(e.target.value);
+          }}
           spellCheck={false}
           style={{ fontFamily: "var(--mono)", fontSize: 13 }}
         />
@@ -488,6 +510,7 @@ export default function DockerForm(props: Props) {
           pgAdmin is installed).
         </span>
       </label>
+      )}
 
       {state?.ok === false && <div className={styles.error}>{state.error}</div>}
 
@@ -560,6 +583,7 @@ export default function DockerForm(props: Props) {
             }
             if (step === "pull") return;
             if (editing) {
+              setEnvDraft((draft) => (draft === envSent.current ? null : draft));
               router.refresh();
             } else {
               router.push(`/apps/${encodeURIComponent(name)}`);

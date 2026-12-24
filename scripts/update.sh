@@ -7,8 +7,6 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-INSTALL_DIR="/opt/vps-panel"
-APP_DIR="$INSTALL_DIR/app"
 
 # install.sh adds cargo via rustup into /root/.cargo/bin but doesn't update
 # root's profile, so a non-login `bash scripts/update.sh` won't find it.
@@ -30,6 +28,9 @@ fi
 # 9>&-: git may leave `gc --auto` running in the background, and it must not
 # keep the lock.
 BEFORE_PULL="$(git rev-parse HEAD)"
+if [[ ! -f /etc/vps-panel/installed-commit && -z "${VPS_PANEL_UPDATE_REEXEC:-}${INVOCATION_ID:-}" ]]; then
+  (umask 022; echo "$BEFORE_PULL" > /etc/vps-panel/installed-commit) || true
+fi
 git pull --ff-only 9>&-
 # The pull may have replaced this very file. bash goes on running the old
 # one, so the steps a new version adds (migrations, the build and swap
@@ -38,6 +39,8 @@ if [[ "$(git rev-parse HEAD)" != "$BEFORE_PULL" && -z "${VPS_PANEL_UPDATE_REEXEC
   export VPS_PANEL_UPDATE_REEXEC=1
   exec bash "$REPO_DIR/scripts/update.sh"
 fi
+
+source "$REPO_DIR/scripts/common.sh"
 
 # For every apt-get install below: a package upgraded along the way must not
 # stop to ask about a configuration file that was changed on the server (the
@@ -66,14 +69,17 @@ build_agent() {
 # newer rustc than install.sh had installed, this build failed on every
 # update from then on. Only after a failed build, and only once: update the
 # toolchain and build again.
+note_build_commit
 if ! build_agent; then
   if ! command -v rustup >/dev/null 2>&1; then
+    record_failed build
     echo "agent build failed; nothing was changed" >&2
     exit 1
   fi
   echo "agent build failed - updating Rust (rustup update stable) and building once more" >&2
   rustup update --no-self-update stable || echo "rustup update stable failed" >&2
   if ! build_agent; then
+    record_failed build
     echo "agent build failed again; nothing was changed" >&2
     exit 1
   fi
@@ -84,138 +90,13 @@ fi
 # first and put back if the build fails. The old process keeps running
 # throughout (its restart is the last step below); pages it has not loaded yet
 # may error until then, as they did with the in-place build.
-PREV_DIR="$INSTALL_DIR/app.prev"
-# Exists while $APP_DIR is a build in progress and the working install is in
-# $PREV_DIR.
-BUILDING="$INSTALL_DIR/.update-building"
-# What goes with $PREV_DIR: the agent binary and the unit files that were
-# installed when the panel was moved there, so a new version that does not
-# start can be replaced by the whole previous one. In root-only places, not
-# in $INSTALL_DIR, which the panel's user can write to.
-AGENT_BIN=/usr/local/bin/vps-panel-agent
-AGENT_PREV="$AGENT_BIN.prev"
-UNIT_DIR=/etc/systemd/system
-UNITS_PREV=/var/backups/vps-panel-config/units.prev
-UNITS=(vps-panel-agent.service vps-panel.service)
-
-build_panel() {
-  # Match install.sh: panel files live under /opt/vps-panel/app, not directly
-  # under /opt/vps-panel. systemd's WorkingDirectory points at /opt/vps-panel/app.
-  # A && chain rather than `set -e`, which bash ignores inside `if ! build_panel`.
-  rsync -a --delete \
-    --exclude=node_modules --exclude=.next --exclude=target --exclude=.git \
-    --exclude=.env.local \
-    "$REPO_DIR/" "$APP_DIR/" &&
-  # The live install's untracked .env.local (rsync never touched it before).
-  { [[ ! -f "$PREV_DIR/.env.local" ]] || cp -a "$PREV_DIR/.env.local" "$APP_DIR/.env.local"; } &&
-  # Flip ownership to vps-panel BEFORE npm. rsync ran as root with -a, so the
-  # tree just landed root-owned; without this chown `sudo -u vps-panel npm ci`
-  # fails with EACCES on node_modules.
-  chown -R vps-panel:vps-panel "$APP_DIR" &&
-  (cd "$APP_DIR" && sudo -u vps-panel HOME=/var/lib/vps-panel npm ci --no-audit --no-fund) &&
-  # NEXT_TELEMETRY_DISABLED: no build report to telemetry.nextjs.org.
-  (cd "$APP_DIR" && sudo -u vps-panel HOME=/var/lib/vps-panel NEXT_TELEMETRY_DISABLED=1 npm run build) &&
-  (
-    cd "$APP_DIR" &&
-    if [[ -d .next/standalone ]]; then
-      { sudo -u vps-panel cp -r public .next/standalone/public 2>/dev/null || true; } &&
-      sudo -u vps-panel cp -r .next/static .next/standalone/.next/static
-    fi
-  ) &&
-  # A "successful" build that produced nothing must not replace a working one.
-  [[ -d "$APP_DIR/.next" ]]
-}
-
-# The working install back in place of a build that did not finish.
-restore_panel() {
-  if [[ -d "$PREV_DIR" ]]; then
-    rm -rf "$APP_DIR"
-    mv "$PREV_DIR" "$APP_DIR"
-  fi
-  rm -f "$BUILDING"
-}
-
-# The agent binary and unit files as they are now, kept for restore_agent.
-save_agent() {
-  local u
-  rm -f "$AGENT_PREV"
-  rm -rf "$UNITS_PREV"
-  install -d -m 0700 "$(dirname "$UNITS_PREV")" "$UNITS_PREV"
-  if [[ -f "$AGENT_BIN" ]]; then
-    cp -a "$AGENT_BIN" "$AGENT_PREV"
-  fi
-  for u in "${UNITS[@]}"; do
-    if [[ -f "$UNIT_DIR/$u" ]]; then
-      cp -a "$UNIT_DIR/$u" "$UNITS_PREV/$u"
-    fi
-  done
-}
-
-# The saved agent binary and unit files back in place. `install` puts a new
-# file there; writing into the binary of a running agent is refused (Text
-# file busy). Every step is tried even when one fails.
-restore_agent() {
-  local u
-  if [[ -f "$AGENT_PREV" ]]; then
-    install -m 0755 -o root -g root "$AGENT_PREV" "$AGENT_BIN" \
-      || echo "could not put $AGENT_PREV back as $AGENT_BIN" >&2
-  fi
-  for u in "${UNITS[@]}"; do
-    if [[ -f "$UNITS_PREV/$u" ]]; then
-      install -m 0644 "$UNITS_PREV/$u" "$UNIT_DIR/$u" \
-        || echo "could not put $UNITS_PREV/$u back" >&2
-    fi
-  done
-  systemctl daemon-reload || true
-}
-
-# Is the running panel the install that was moved to $PREV_DIR? A process
-# keeps its working directory through a rename, and /proc shows where that
-# directory is now.
-panel_runs_from_prev() {
-  local pid cwd
-  pid="$(systemctl show -p MainPID --value vps-panel.service 2>/dev/null || true)"
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
-  [[ "$cwd" == "$PREV_DIR" ]]
-}
-
-# An update that died during the panel build (killed, out of memory, a
-# reboot) left the half-built tree in $APP_DIR and the working install in
-# $PREV_DIR. Put it back first: the lines below would delete $PREV_DIR and
-# keep the half-built tree as "previous", so a build that then failed
-# "restored" a panel that cannot start.
-if [[ -e "$BUILDING" && -d "$PREV_DIR" ]]; then
-  echo "the last update stopped during the panel build - putting the previous panel install back first"
-  restore_panel
-elif [[ -d "$PREV_DIR" ]] && panel_runs_from_prev; then
-  # An update that was killed after the build and before it restarted the
-  # services (one that only failed there cleans up itself, further down). The
-  # old panel process is still running, from $PREV_DIR. The `rm -rf` below
-  # used to delete the files under it, and the build that was never started
-  # became "previous". Put the install it runs from back, with its agent
-  # binary and units, so what is on disk is what is running.
-  echo "the last update stopped before it restarted the panel - putting the previous version back first"
-  restore_agent
-  restore_panel
-fi
-rm -f "$BUILDING"
-
-rm -rf "$PREV_DIR"
-# Before the panel moves to $PREV_DIR, so that whenever $PREV_DIR exists the
-# saved binary and units are the ones that belong to it.
-save_agent
-# Ctrl-C, a dropped SSH session or systemd stopping the update's unit: put
-# the working install back before going.
-trap 'echo "interrupted - restoring the previous panel install" >&2; restore_panel; exit 130' INT TERM HUP
-if [[ -d "$APP_DIR" ]]; then
-  touch "$BUILDING"
-  mv "$APP_DIR" "$PREV_DIR"
-fi
+recover_stopped_update
+set_panel_aside
 if ! build_panel; then
   echo "panel build failed - restoring the previous panel install; nothing else was changed" >&2
   rm -rf "$APP_DIR"
   restore_panel
+  record_failed build
   exit 1
 fi
 rm -f "$BUILDING"
@@ -250,41 +131,16 @@ echo "new panel built in $APP_DIR (previous install kept in $PREV_DIR)"
 # processes still run. restart: the services are being restarted. Anything
 # else: nothing.
 STAGE=install
+TASKS_BUSY=0
 
 # The update is running inside the agent's own service (started from the
 # panel's terminal, or by the Update button of a very old agent): restarting
 # the agent ends this script too, so it can neither check the restart nor
 # undo it.
 INSIDE_AGENT=0
-if grep -qs '/vps-panel-agent\.service' /proc/self/cgroup; then
+if runs_inside_agent; then
   INSIDE_AGENT=1
 fi
-
-# The previous version back after a restart that did not work, and both
-# services restarted on it.
-roll_back() {
-  echo "putting the previous agent, unit files and panel install back" >&2
-  # Stopped first: the new panel must not run on while its files go.
-  systemctl stop vps-panel.service || true
-  restore_agent
-  restore_panel
-  systemctl restart vps-panel-agent.service || true
-  sleep 1
-  systemctl restart vps-panel.service || true
-  sleep 3
-  local unit down=0
-  for unit in "${UNITS[@]}"; do
-    if ! systemctl is-active --quiet "$unit"; then
-      echo "$unit is not running on the previous version either. Check: journalctl -u $unit -n 50" >&2
-      down=1
-    fi
-  done
-  if [[ $down -eq 0 ]]; then
-    echo "the update was rolled back: the previous version is running again. The checkout stays at the new commit; a later update tries it again." >&2
-  else
-    echo "the update was rolled back, but not everything came up (see above)." >&2
-  fi
-}
 
 finish() {
   local rc=$?
@@ -298,9 +154,11 @@ finish() {
       echo "the update stopped before the restart - putting the previous agent, unit files and panel install back. The running services were not touched." >&2
       restore_agent
       restore_panel
+      if [[ $rc -ne 130 && $TASKS_BUSY -eq 0 ]]; then record_failed build; fi
       ;;
     restart)
       roll_back
+      if [[ $rc -ne 130 ]]; then record_failed restart; fi
       ;;
     *)
       exit "$rc"
@@ -361,11 +219,7 @@ migrate_acme_webroot || true
 install -d -m 0700 -o root -g root /root/.ssh
 install -d -m 0755 -o root -g root /root/.npm
 
-install -m 0644 "$REPO_DIR/scripts/systemd/vps-panel-agent.service" \
-  "$UNIT_DIR/vps-panel-agent.service"
-install -m 0644 "$REPO_DIR/scripts/systemd/vps-panel.service" \
-  "$UNIT_DIR/vps-panel.service"
-systemctl daemon-reload
+install_units
 
 # Backfill the upload limits into the LIVE panel vhost.
 #
@@ -552,32 +406,30 @@ widen_panel_vhost_peer_api() {
 widen_panel_vhost_peer_api
 
 # Server snapshots: another server pulls a snapshot from
-# /api/snapshot-pull/<id> with a one-time link, from any address, past
+# /api/snapshot-pull/<id>, and an app being moved from /api/transfer-pull/<id>,
+# with a one-time link, from any address, past
 # Settings > Panel access (the panel checks the link's secret). New vhosts
 # carry the location (the agent's templates and
 # scripts/nginx/panel.conf.template); this adds it to an existing one, before
 # every `location /` that proxies to the panel. Idempotent; reverted if
 # nginx -t fails.
-patch_panel_vhost_snapshot_pull() {
-  local vhost
+patch_panel_vhost_pull() {
+  local route="$1" what="$2" vhost
   vhost="$(grep -rls '^# vps-panel-host:' /etc/nginx/sites-available/ 2>/dev/null | head -1)" || true
   [[ -n "$vhost" ]] || return 0
-  grep -q 'location \^~ /api/snapshot-pull/' "$vhost" && return 0
+  grep -q "location ^~ /api/$route/" "$vhost" && return 0
 
   local backup_dir=/var/backups/vps-panel-config
   install -d -m 0700 "$backup_dir"
-  local backup="$backup_dir/$(basename "$vhost").bak-$(date +%Y%m%d%H%M%S)"
-  echo "adding the server snapshot pull location to $vhost"
+  local backup="$backup_dir/$(basename "$vhost").bak-$route-$(date +%Y%m%d%H%M%S)"
+  echo "adding the $what pull location to $vhost"
   cp -a "$vhost" "$backup"
 
-  awk '
+  awk -v route="$route" '
     function pull(ind) {
-      print ind "# Server snapshots: another server pulls a snapshot here with a one-time";
-      print ind "# link, from any address, whatever Settings > Panel access allows. The";
-      print ind "# panel checks the link'"'"'s secret. Only the exact link path passes.";
-      print ind "location ^~ /api/snapshot-pull/ {";
+      print ind "location ^~ /api/" route "/ {";
       print ind "    allow all;";
-      print ind "    if ($request_uri !~ \"^/api/snapshot-pull/[A-Za-z0-9_-]{22}$\") {";
+      print ind "    if ($request_uri !~ \"^/api/" route "/[A-Za-z0-9_-]{22}$\") {";
       print ind "        return 404;";
       print ind "    }";
       print ind "    limit_except GET DELETE {";
@@ -614,21 +466,22 @@ patch_panel_vhost_snapshot_pull() {
     END { if (holding) { print held; printf "%s", buf; } }
   ' "$backup" > "$vhost" || {
     # Never the reason an update stops: the panel works without it.
-    echo "could not add the server snapshot pull location; $vhost left as it was" >&2
+    echo "could not add the $what pull location; $vhost left as it was" >&2
     cp -a "$backup" "$vhost"
     return 0
   }
 
   if nginx -t >/dev/null 2>&1; then
     systemctl reload nginx || true
-    echo "server snapshot pull location added; nginx reloaded"
+    echo "$what pull location added; nginx reloaded"
   else
     echo "nginx -t failed after patching $vhost - reverting" >&2
     cp -a "$backup" "$vhost"
     nginx -t >/dev/null 2>&1 || echo "WARNING: nginx config still invalid" >&2
   fi
 }
-patch_panel_vhost_snapshot_pull
+patch_panel_vhost_pull snapshot-pull "server snapshot"
+patch_panel_vhost_pull transfer-pull "app transfer"
 
 # HSTS for the name itself only, in vhosts written before the agent's
 # templates dropped includeSubDomains. With it, a browser that had visited
@@ -1118,13 +971,10 @@ retire_nginx_jails() {
 }
 retire_nginx_jails || true
 
-# How often systemd has restarted the unit by itself since its last start.
-unit_restarts() {
-  local n
-  n="$(systemctl show -p NRestarts --value "$1" 2>/dev/null || true)"
-  [[ "$n" =~ ^[0-9]+$ ]] || n=0
-  echo "$n"
-}
+if ! wait_for_tasks; then
+  TASKS_BUSY=1
+  exit 1
+fi
 
 if [[ $INSIDE_AGENT -eq 1 ]]; then
   # The script is killed with the agent it restarts; systemd restarts the
@@ -1132,37 +982,23 @@ if [[ $INSIDE_AGENT -eq 1 ]]; then
   # result, and there is no rollback: STAGE says so to `finish`.
   echo "running inside the agent's own service: this script ends when the agent restarts and cannot check the result. Use the Update button or run it over SSH."
   STAGE=handoff
-else
-  STAGE=restart
+  if [[ -n "$BUILD_COMMIT" ]]; then
+    (umask 022; echo "$BUILD_COMMIT" > "$PENDING_COMMIT") || true
+  fi
+  systemctl enable "$PANEL_SOCKET" >/dev/null 2>&1 || true
+  systemctl restart vps-panel-agent.service
+  exit 0
 fi
-systemctl restart vps-panel-agent.service
-AGENT_RESTARTS="$(unit_restarts vps-panel-agent.service)"
-sleep 1
-systemctl restart vps-panel.service
-PANEL_RESTARTS="$(unit_restarts vps-panel.service)"
+
+STAGE=restart
 # Both units are Type=simple: restart succeeds once the process is started,
 # even if it exits right after, and with Restart=on-failure a unit that
 # crashes at every start is "active" again for a moment every two seconds.
 # So: both stay active, and systemd restarts neither by itself, for six
 # seconds. An update that fails this is rolled back (`finish`) and does not
 # end with "updated." and exit 0.
-DOWN=""
-for _ in 1 2 3 4 5 6; do
-  sleep 1
-  if ! systemctl is-active --quiet vps-panel-agent.service \
-     || [[ "$(unit_restarts vps-panel-agent.service)" -gt "$AGENT_RESTARTS" ]]; then
-    DOWN=vps-panel-agent.service
-  elif ! systemctl is-active --quiet vps-panel.service \
-     || [[ "$(unit_restarts vps-panel.service)" -gt "$PANEL_RESTARTS" ]]; then
-    DOWN=vps-panel.service
-  fi
-  [[ -z "$DOWN" ]] || break
-done
-if [[ -n "$DOWN" ]]; then
-  echo "$DOWN did not stay up after the update. Its last log lines:" >&2
-  journalctl -u "$DOWN" -n 30 --no-pager >&2 || true
-  exit 1
-fi
+restart_and_watch || exit 1
 STAGE=done
 trap - EXIT INT TERM HUP
+record_installed
 echo "updated."

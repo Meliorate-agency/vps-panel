@@ -52,7 +52,7 @@ type Props = {
   initialServices: CoreServiceState[];
   managedZones: string[];
   sshConfig: SshServerConfig | null;
-  rootKeyCount: number;
+  rootKeyCount: number | null;
   tailscale: TailscaleCard | null;
   passwordChanged: boolean;
 };
@@ -290,7 +290,9 @@ function ServicesStep({
     setRefreshing(true);
     try {
       const res = await fetch("/api/setup/services", { cache: "no-store" });
-      if (res.ok) setServices(await res.json());
+      setServices(res.ok ? await res.json() : []);
+    } catch {
+      setServices([]);
     } finally {
       setRefreshing(false);
     }
@@ -306,7 +308,7 @@ function ServicesStep({
     return () => clearInterval(t);
   }, [repairRunning]);
 
-  const allOk = services.every((s) => s.installed && s.active);
+  const allOk = services.length > 0 && services.every((s) => s.installed && s.active);
 
   return (
     <section className={styles.card}>
@@ -315,6 +317,12 @@ function ServicesStep({
         The installer should have brought all of these up. Repair anything that&apos;s red
         before continuing.
       </p>
+
+      {services.length === 0 && (
+        <div role="alert" className={shared.error} style={{ marginBottom: 12 }}>
+          The services could not be checked right now. Press Re-check in a moment.
+        </div>
+      )}
 
       <div className={styles.checkRow}>
         {services.map((s) => (
@@ -502,7 +510,7 @@ function SecurityStep({
 }: {
   initial: Policy;
   sshConfig: SshServerConfig | null;
-  rootKeyCount: number;
+  rootKeyCount: number | null;
   onBack: () => void;
   onNext: () => void;
 }) {
@@ -651,7 +659,7 @@ function SshLoginSetup({
   rootKeyCount,
 }: {
   config: SshServerConfig | null;
-  rootKeyCount: number;
+  rootKeyCount: number | null;
 }) {
   const [keyState, keyAction, keyPending, keyFormRef] = useFormActionState(addSshKeyAction, null);
   if (!config) {
@@ -673,7 +681,12 @@ function SshLoginSetup({
         <span className={shared.code}>{config.permit_root_login}</span>. You can change it any
         time in Settings, SSH server.
       </p>
-      {rootKeyCount === 0 ? (
+      {rootKeyCount === null ? (
+        <div className={shared.error} style={{ marginBottom: 10 }}>
+          root&apos;s SSH keys could not be read. Add your public key here before you turn password
+          login off.
+        </div>
+      ) : rootKeyCount === 0 ? (
         <div className={shared.error} style={{ marginBottom: 10 }}>
           root has no SSH key yet. Add your public key here first: with password login off and
           no key, SSH only works through your provider&apos;s web console.

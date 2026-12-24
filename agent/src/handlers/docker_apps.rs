@@ -1,7 +1,7 @@
 use crate::error::{AgentError, AgentResult};
 use crate::exec;
 use crate::fs_atomic;
-use crate::handlers::apps::{self, CreateApp, EnvKv, Readiness, VPS_APP_PREFIX};
+use crate::handlers::apps::{self, AfterUpdate, CreateApp, EnvKv, PreviousVersion, Readiness, VPS_APP_PREFIX};
 use crate::handlers::app_git;
 use crate::handlers::quick_install::{DOCKER_LOG_MAX_FILE, DOCKER_LOG_MAX_SIZE};
 use crate::ipc::tasks::TaskHandle;
@@ -579,7 +579,11 @@ pub async fn run_deploy(
                 app_git::roll_back(&src, before.as_deref(), task).await;
                 return Err(e);
             }
-            Box::pin(deploy(cfg, acme_email, req, &spec, &build_tag(name), task)).await
+            let deployed = Box::pin(deploy(cfg, acme_email, req, &spec, &build_tag(name), task)).await;
+            if deployed.is_err() && image_label(&current_tag(name), COMMIT_LABEL).await == before {
+                app_git::roll_back(&src, before.as_deref(), task).await;
+            }
+            deployed
         }
         (_, other) => Err(AgentError::Invalid(format!(
             "unknown step '{other}' - expected pull / build / deploy / all"
@@ -620,15 +624,87 @@ async fn deploy(
     })?;
 
     let first_deploy = !is_docker_app(name);
+    let mut before = PreviousVersion::read(&unit, &unit_path, &env_path, &[&config_path(name)]).await;
+    let images = (image_id(&current_tag(name)).await, image_id(&previous_tag(name)).await);
+    let mut keep_unit = before.existed;
+    let live: AgentResult<()> = async {
+        prepare_folders_and_env(cfg, req, spec, first_deploy, &env_path, &mut before, task).await?;
+        if images.0.as_ref().is_some_and(|cur| *cur != new_id) {
+            tag(&current_tag(name), &previous_tag(name), task).await?;
+        }
+        tag(source_ref, &current_tag(name), task).await?;
+
+        task.log(format!("writing systemd unit {}", unit_path.display()));
+        write_unit(name, req.port, spec).await?;
+        exec::run("systemctl", ["daemon-reload"]).await?;
+        task.log(format!("systemctl enable + restart {unit}"));
+        let _ = exec::run("systemctl", ["enable", &unit]).await;
+        if let Err(e) = apps::app_systemctl(&["restart"], &unit).await {
+            apps::log_journal_tail(&unit, 40, task).await;
+            return Err(e);
+        }
+        keep_unit = true;
+        task.log(format!(
+            "waiting up to {START_WAIT_SECS}s for the app to answer on 127.0.0.1:{} (container port {}), then 10s to confirm it stays up",
+            req.port, spec.container_port
+        ));
+        if let Err(reason) = verify_up(&unit, req.port).await {
+            task.log(format!("=== {reason} ==="));
+            apps::log_journal_tail(&unit, 80, task).await;
+            return Err(AgentError::Conflict(format!("{reason}. See the container output above")));
+        }
+        keep_unit = before.existed;
+        Box::pin(apps::publish_vhost(cfg, acme_email, req, task)).await
+    }
+    .await;
+    if let Err(e) = live {
+        if !before.goes_back(req.port) {
+            return Err(before.stop_new_version(e, keep_unit).await);
+        }
+        task.log("the deploy failed: putting the previous version back");
+        put_tag_back(&current_tag(name), images.0.as_deref(), task).await;
+        put_tag_back(&previous_tag(name), images.1.as_deref(), task).await;
+        let end = before.put_back(true, task).await;
+        return Err(AgentError::Other(anyhow::anyhow!("{e}; {end}")));
+    }
+    apps::drop_stale_app_vhosts(name, &req.subdomain).await;
+    Ok(())
+}
+
+async fn put_tag_back(reference: &str, image: Option<&str>, task: &TaskHandle) {
+    match image {
+        Some(id) => {
+            if let Err(e) = tag(id, reference, task).await {
+                task.log(format!("could not put {reference} back: {e}"));
+            }
+        }
+        None => {
+            let _ = exec::run("docker", ["rmi", reference]).await;
+        }
+    }
+}
+
+async fn prepare_folders_and_env(
+    cfg: &crate::config::Config,
+    req: &CreateApp,
+    spec: &DockerSpec,
+    first_deploy: bool,
+    env_path: &std::path::Path,
+    before: &mut PreviousVersion,
+    task: &TaskHandle,
+) -> AgentResult<()> {
+    let name = req.name.as_str();
     task.log(format!("writing {}", config_path(name).display()));
     write_config(name, spec).await?;
-    if let Err(e) = apps::write_deploy_env(cfg, req.env.as_deref(), true, first_deploy, &env_path, task).await {
-        if first_deploy {
-            let _ = fs_atomic::remove_if_exists(&config_path(name)).await;
+    match apps::write_deploy_env(cfg, req.env.as_deref(), true, first_deploy, env_path, task).await {
+        Ok(written) => before.wrote_env(written),
+        Err(e) => {
+            if first_deploy {
+                let _ = fs_atomic::remove_if_exists(&config_path(name)).await;
+            }
+            return Err(e);
         }
-        return Err(e);
     }
-
     for folder in &spec.volumes {
         let volume = volume_name(name, folder);
         match volume_owner(&volume).await {
@@ -645,43 +721,6 @@ async fn deploy(
             }
         }
     }
-
-    if let Some(cur) = image_id(&current_tag(name)).await {
-        if cur != new_id {
-            tag(&current_tag(name), &previous_tag(name), task).await?;
-        }
-    }
-    tag(source_ref, &current_tag(name), task).await?;
-
-    let unit_existed = unit_path.exists();
-    task.log(format!("writing systemd unit {}", unit_path.display()));
-    write_unit(name, req.port, spec).await?;
-    exec::run("systemctl", ["daemon-reload"]).await?;
-    task.log(format!("systemctl enable + restart {unit}"));
-    let _ = exec::run("systemctl", ["enable", &unit]).await;
-    if let Err(e) = apps::app_systemctl(&["restart"], &unit).await {
-        apps::log_journal_tail(&unit, 40, task).await;
-        let _ = exec::run("systemctl", ["disable", "--now", &unit]).await;
-        if !unit_existed {
-            apps::rollback_unit(&unit_path).await;
-        }
-        return Err(e);
-    }
-    task.log(format!(
-        "waiting up to {START_WAIT_SECS}s for the app to answer on 127.0.0.1:{} (container port {}), then 10s to confirm it stays up",
-        req.port, spec.container_port
-    ));
-    if let Err(reason) = verify_up(&unit, req.port).await {
-        task.log(format!("=== {reason} ==="));
-        apps::log_journal_tail(&unit, 80, task).await;
-        let _ = exec::run("systemctl", ["disable", "--now", &unit]).await;
-        return Err(AgentError::Conflict(format!(
-            "{reason}. See the container output above. The unit is left installed (stopped and disabled): \
-             fix the settings and Deploy again."
-        )));
-    }
-    Box::pin(apps::publish_vhost(cfg, acme_email, req, &unit, &unit_path, unit_existed, task)).await?;
-    apps::drop_stale_app_vhosts(name, &req.subdomain).await;
     Ok(())
 }
 
@@ -705,6 +744,10 @@ fn resolve_build_paths(src: &str, build: &BuildSpec) -> AgentResult<(PathBuf, Pa
             ))
         })?;
     Ok((context, dockerfile))
+}
+
+pub(crate) async fn built_commit(name: &str) -> Option<String> {
+    image_label(&current_tag(name), COMMIT_LABEL).await
 }
 
 async fn image_label(reference: &str, label: &str) -> Option<String> {
@@ -791,7 +834,7 @@ async fn build_image(name: &str, build: &BuildSpec, task: &TaskHandle) -> AgentR
 pub async fn run_update(
     cfg: &crate::config::Config,
     name: &str,
-    slot_port: Option<u16>,
+    after: &AfterUpdate,
     repo_url: Option<&str>,
     task: &TaskHandle,
 ) -> AgentResult<()> {
@@ -800,12 +843,12 @@ pub async fn run_update(
     let Some(build) = &spec.build else {
         if spec.image.contains('@') {
             task.log("the image is pinned to a digest, so there is nothing newer to pull");
-            return Ok(());
+            return start_if_down(after, task).await;
         }
         if let Err(e) = pull(&spec.image, task).await {
             return Err(AgentError::Other(anyhow::anyhow!("{e}. The app keeps running the current image.")));
         }
-        return Box::pin(swap_in(name, &spec.image, &spec.image, slot_port, task)).await;
+        return Box::pin(swap_in(name, &spec.image, &spec.image, after, task)).await;
     };
     let src = source_dir(name);
     apps::normalize_checkout_owner(cfg, &src).await;
@@ -817,7 +860,7 @@ pub async fn run_update(
             "already running commit {}",
             head.as_deref().map(app_git::short_commit).unwrap_or_default()
         ));
-        return Ok(());
+        return start_if_down(after, task).await;
     }
     if let Err(e) = Box::pin(build_image(name, build, task)).await {
         let checkout = app_git::roll_back(&src, before.as_deref(), task).await;
@@ -827,18 +870,42 @@ pub async fn run_update(
         )));
     }
     let what = format!("commit {}", head.as_deref().map(app_git::short_commit).unwrap_or("(unknown)"));
-    if let Err(e) = Box::pin(swap_in(name, &build_tag(name), &what, slot_port, task)).await {
+    if let Err(e) = Box::pin(swap_in(name, &build_tag(name), &what, after, task)).await {
         let checkout = app_git::roll_back(&src, before.as_deref(), task).await;
         return Err(AgentError::Other(anyhow::anyhow!("{e}{}", checkout.sentence())));
     }
     Ok(())
 }
 
+async fn start_if_down(after: &AfterUpdate, task: &TaskHandle) -> AgentResult<()> {
+    let unit = after.unit();
+    if apps::unit_prop(&unit, "ActiveState").await == "active" {
+        return Ok(());
+    }
+    let Some(port) = after.port_to_start(task).await else {
+        return Ok(());
+    };
+    task.log(format!("{unit} is not running: starting it"));
+    let up = match apps::app_systemctl(&["restart"], &unit).await {
+        Ok(()) => verify_up(&unit, port).await,
+        Err(e) => Err(format!("{unit} could not be started: {e}")),
+    };
+    let Err(reason) = up else {
+        task.log("the app is up");
+        return Ok(());
+    };
+    apps::log_journal_tail(&unit, 60, task).await;
+    if !after.ran_before() {
+        after.stop_again().await;
+    }
+    Err(AgentError::Other(anyhow::anyhow!("there is nothing newer, and the app does not start: {reason}")))
+}
+
 async fn swap_in(
     name: &str,
     source_ref: &str,
     what: &str,
-    slot_port: Option<u16>,
+    after: &AfterUpdate,
     task: &TaskHandle,
 ) -> AgentResult<()> {
     let unit = unit_name(name);
@@ -848,7 +915,7 @@ async fn swap_in(
     let cur_id = image_id(&current_tag(name)).await;
     if cur_id.as_deref() == Some(new_id.as_str()) {
         task.log(format!("already on the newest {what} ({})", short_id(&new_id)));
-        return Ok(());
+        return start_if_down(after, task).await;
     }
     let old_previous = image_id(&previous_tag(name)).await;
     if cur_id.is_some() {
@@ -856,13 +923,15 @@ async fn swap_in(
     }
     tag(source_ref, &current_tag(name), task).await?;
 
-    let Some(port) = slot_port else {
-        task.log("the app has no domain assigned: the new image starts once it has one");
+    let Some(port) = after.port_to_start(task).await else {
         return Ok(());
     };
     task.log(format!("restarting {unit} on {what} ({})", short_id(&new_id)));
-    apps::app_systemctl(&["restart"], &unit).await?;
-    match verify_up(&unit, port).await {
+    let up = match apps::app_systemctl(&["restart"], &unit).await {
+        Ok(()) => verify_up(&unit, port).await,
+        Err(e) => Err(format!("{unit} could not be restarted: {e}")),
+    };
+    match up {
         Ok(()) => {
             if let Some(old) = old_previous {
                 if Some(&old) != cur_id.as_ref() && old != new_id {
@@ -876,16 +945,25 @@ async fn swap_in(
             task.log(format!("=== {reason} ==="));
             apps::log_journal_tail(&unit, 60, task).await;
             if cur_id.is_none() {
+                if !after.ran_before() {
+                    after.stop_again().await;
+                }
                 return Err(AgentError::Other(anyhow::anyhow!(
                     "{reason}; there was no previous image to roll back to"
                 )));
             }
             task.log("rolling back to the previous image");
             tag(&previous_tag(name), &current_tag(name), task).await?;
-            let _ = apps::app_systemctl(&["restart"], &unit).await;
-            let rollback = match verify_up(&unit, port).await {
-                Ok(()) => "the previous image is running again".to_string(),
-                Err(e) => format!("the previous image did not come back up either: {e}"),
+            let rollback = if !after.ran_before() {
+                after.stop_again().await.to_string()
+            } else if !after.still_wanted().await {
+                "the app was stopped meanwhile, so the previous image is back but not started".to_string()
+            } else {
+                let _ = apps::app_systemctl(&["restart"], &unit).await;
+                match verify_up(&unit, port).await {
+                    Ok(()) => "the previous image is running again".to_string(),
+                    Err(e) => format!("the previous image did not come back up either: {e}"),
+                }
             };
             Err(AgentError::Other(anyhow::anyhow!(
                 "the new image did not stay up ({reason}); {rollback}"

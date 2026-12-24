@@ -5,6 +5,7 @@ import StatusBadge from "@/components/StatusBadge/StatusBadge";
 import InfoTooltip from "@/components/InfoTooltip/InfoTooltip";
 import PendingButton from "@/components/PendingButton/PendingButton";
 import ActionForm from "@/components/ActionForm/ActionForm";
+import ReadFailed from "@/components/ReadFailed/ReadFailed";
 import styles from "@/components/page.module.css";
 import DomainsGroupedTable, {
   type GroupedRow,
@@ -25,6 +26,8 @@ import SiteDeleteButton from "./SiteDeleteButton";
 import SslIssuingBadge from "./SslIssuingBadge";
 import SslTaskButton from "./SslTaskButton";
 import { requireSession } from "@/lib/auth";
+import { isSubdomainName } from "@/lib/domainName";
+import { settleUnwatchedSsl } from "@/lib/sslReconciler";
 
 export const dynamic = "force-dynamic";
 
@@ -44,7 +47,7 @@ const FQDN_RE_PREFILL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-
 export default async function DomainsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ prefill?: string; port?: string; error?: string }>;
+  searchParams: Promise<{ prefill?: string; port?: string; error?: string; warning?: string }>;
 }) {
   await requireSession();
   const sp = await searchParams;
@@ -87,7 +90,8 @@ export default async function DomainsPage({
     ).map((a) => [a.subdomain, a.name]),
   );
   const ipv6StatusP = agent.ipv6.status().catch(() => null);
-  const agentList = await agent.sites.list().catch(() => []);
+  const siteList = await agent.sites.list().catch(() => null);
+  const agentList = siteList ?? [];
   const mailTenants = new Set(
     (await agent.mail.listDomains().catch(() => [])).map((d) => d.name),
   );
@@ -97,7 +101,8 @@ export default async function DomainsPage({
   const kindByDomain = new Map(agentOnly.map((a) => [a.domain, a.kind] as const));
 
   const knownDomains = new Set(rows.map((r) => r.domain));
-  const pdnsZones = await agent.dns.listZones().catch(() => []);
+  const zoneList = await agent.dns.listZones().catch(() => null);
+  const pdnsZones = zoneList ?? [];
   const ipv6Zones = new Set(pdnsZones.filter((z) => z.ipv6 === true).map((z) => z.name));
   const untrackedZones = pdnsZones
     .filter((z) => !knownDomains.has(z.name) && !httpDomainSet.has(z.name))
@@ -158,21 +163,38 @@ export default async function DomainsPage({
   );
   const statusByDomain = new Map(statuses.map((s) => [s.domain, s.status]));
 
+  await settleUnwatchedSsl(
+    httpDomains.filter(
+      (r) => r.ssl_requested === 1 && !statusByDomain.get(r.domain)?.cert_exists,
+    ),
+  );
+
   const managedZoneNames = new Set(
     rows.filter((r) => r.has_dns === 1).map((r) => r.domain),
   );
   const subSiteCountByZone = new Map<string, number>();
   for (const r of rows) {
     if (r.mode === null) continue;
-    const apex = r.domain.split(".").slice(-2).join(".");
     for (const z of managedZoneNames) {
       if (r.domain !== z && r.domain.endsWith(`.${z}`)) {
         subSiteCountByZone.set(z, (subSiteCountByZone.get(z) ?? 0) + 1);
       }
     }
-    void apex;
   }
   const ipv6Status = await ipv6StatusP;
+  const someUnread = !siteList || !zoneList;
+  const groupedRows = buildGroupedRows({
+    rows,
+    agentOnly: agentOnlyDomains,
+    kindByDomain,
+    untrackedZones,
+    dnsSubdomains,
+    statusByDomain,
+    subSiteCountByZone,
+    appBySite,
+    mailTenants,
+    ipv6Zones,
+  });
 
   return (
     <div>
@@ -188,6 +210,12 @@ export default async function DomainsPage({
       {sp.error && (
         <div className={styles.error} style={{ marginBottom: 16 }}>
           Refused: {sp.error.slice(0, 300)}
+        </div>
+      )}
+
+      {sp.warning && (
+        <div className={styles.error} style={{ marginBottom: 16 }}>
+          {sp.warning.slice(0, 600)}
         </div>
       )}
 
@@ -207,38 +235,35 @@ export default async function DomainsPage({
         />
       </div>
 
-      <DomainsGroupedTable
-        scrollX="content"
-        columns={[
-          { key: "domain", label: "Domain", width: "260px" },
-          { key: "mode", label: "Mode", width: "110px" },
-          { key: "target", label: "Target", width: "240px" },
-          { key: "ssl", label: "SSL", width: "320px" },
-          { key: "dns", label: "DNS", width: "110px" },
-          { key: "actions", label: "", width: "180px" },
-        ]}
-        rows={buildGroupedRows({
-          rows,
-          agentOnly: agentOnlyDomains,
-          kindByDomain,
-          untrackedZones,
-          dnsSubdomains,
-          statusByDomain,
-          subSiteCountByZone,
-          appBySite,
-          mailTenants,
-          ipv6Zones,
-        })}
-        empty="No domains yet. Add one above."
-      />
+      {someUnread && (
+        <div style={{ marginBottom: 16 }}>
+          <ReadFailed what="Some domains" />
+        </div>
+      )}
+
+      {(groupedRows.length > 0 || !someUnread) && (
+        <DomainsGroupedTable
+          scrollX="content"
+          columns={[
+            { key: "domain", label: "Domain", width: "260px" },
+            { key: "mode", label: "Mode", width: "110px" },
+            { key: "target", label: "Target", width: "240px" },
+            { key: "ssl", label: "SSL", width: "320px" },
+            { key: "dns", label: "DNS", width: "110px" },
+            { key: "actions", label: "", width: "180px" },
+          ]}
+          rows={groupedRows}
+          empty="No domains yet. Add one above."
+        />
+      )}
     </div>
   );
 }
 
 function getApex(domain: string): string {
-  const labels = domain.split(".");
-  if (labels.length <= 2) return domain;
-  return labels.slice(-2).join(".");
+  let apex = domain;
+  while (isSubdomainName(apex)) apex = apex.slice(apex.indexOf(".") + 1);
+  return apex;
 }
 
 type DnsSubdomainItem = {

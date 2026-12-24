@@ -37,6 +37,7 @@ export default function ConfirmDialog({
   onCancel,
 }: Props) {
   const confirmBtn = useRef<HTMLButtonElement>(null);
+  const pressedBackdrop = useRef(false);
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
 
@@ -69,8 +70,11 @@ export default function ConfirmDialog({
   const dialog = (
     <div
       className={styles.backdrop}
+      onMouseDown={(e) => {
+        pressedBackdrop.current = e.target === e.currentTarget;
+      }}
       onClick={() => {
-        if (!pending && !lockDismiss) onCancel();
+        if (pressedBackdrop.current && !pending && !lockDismiss) onCancel();
       }}
       role="dialog"
       aria-modal="true"

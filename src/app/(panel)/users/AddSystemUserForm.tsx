@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import styles from "@/components/page.module.css";
+import { useDialogBusy } from "@/components/FormDialogButton/dialogBusy";
 import { useFormActionState } from "@/lib/useFormActionState";
 
 type Result = { ok: true } | { ok: false; error: string };
@@ -18,6 +19,7 @@ export default function AddSystemUserForm({
     null,
     formRef,
   );
+  useDialogBusy(pending);
 
   useEffect(() => {
     if (state?.ok === true) {
@@ -95,7 +97,7 @@ export default function AddSystemUserForm({
         directory is created at <span className={styles.code}>/home/&lt;name&gt;</span>.
         Whether <span className={styles.code}>ssh &lt;name&gt;@host</span> with
         the new password works depends on{" "}
-        <a href="/settings#panel-host" className={styles.code}>
+        <a href="/settings#ssh-server" className={styles.code}>
           /settings → SSH server
         </a>{" "}
         — flip{" "}

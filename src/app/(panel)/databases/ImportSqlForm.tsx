@@ -21,6 +21,8 @@ const RESERVED_DBS = new Set([
   "panel",
 ]);
 
+const NO_ANSWER = "The panel did not answer. Check your connection and try again.";
+
 type Phase =
   | { kind: "idle" }
   | { kind: "uploading"; pct: number }
@@ -143,7 +145,7 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
     setError(null);
 
     setPhase({ kind: "uploading", pct: 0 });
-    const prep = await prepareAction();
+    const prep = await prepareAction().catch(() => ({ ok: false as const, error: NO_ANSWER }));
     if (!prep.ok) {
       setError(prep.error);
       setPhase({ kind: "idle" });
@@ -189,7 +191,7 @@ export default function ImportSqlForm({ dbs, maxUploadMb, prepareAction, importA
       targetDb: detected ? undefined : effectiveDb,
       createTarget: !detected && creatingNew,
       dropFirst,
-    });
+    }).catch(() => ({ ok: false as const, error: NO_ANSWER }));
     if (!res.ok) {
       setError(res.error);
       setPhase({ kind: "idle" });

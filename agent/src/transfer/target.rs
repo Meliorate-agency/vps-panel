@@ -104,7 +104,7 @@ async fn free_port(state: &AppState, want: u16, also: &BTreeSet<u16>) -> Option<
     None
 }
 
-async fn pg_has(sql: &str) -> bool {
+pub(crate) async fn pg_has(sql: &str) -> bool {
     crate::handlers::postgres::psql_query(sql).await.map(|s| s.trim() == "1").unwrap_or(false)
 }
 
@@ -120,6 +120,27 @@ async fn name_served(name: &str) -> bool {
         || exists(format!("{SITES_ENABLED}/site-{name}")).await
         || exists(format!("{SITES_AVAILABLE}/{name}")).await
         || exists(format!("{SITES_AVAILABLE}/site-{name}")).await
+}
+
+async fn redirects_here(name: &str) -> bool {
+    non_empty_dir(Path::new(&format!("{REDIRECTS}/{name}"))).await
+}
+
+fn old_redirects(name: &str) -> String {
+    format!("redirects or custom nginx settings for {name} are left here in {REDIRECTS}/{name}: move that folder away first")
+}
+
+fn old_certificate(domain: &str) -> String {
+    format!("an older certificate for {domain} is here: it is kept while it is valid, otherwise the moved one replaces it")
+}
+
+async fn volume_here(a: &AppItem) -> Option<String> {
+    for v in &a.docker_volumes {
+        if exec::run("docker", ["volume", "inspect", v.as_str()]).await.is_ok() {
+            return Some(v.clone());
+        }
+    }
+    None
 }
 
 pub async fn checks(state: &AppState, m: &Manifest, resuming: bool) -> CheckResult {
@@ -200,10 +221,12 @@ pub async fn checks(state: &AppState, m: &Manifest, resuming: bool) -> CheckResu
             .unwrap_or(false);
         if row || name_served(&s.domain).await {
             c = ck("site", &s.domain, "block", format!("{} is served here already", s.domain));
-        } else if s.cert && exists(format!("{CERTS}/{}", s.domain)).await {
-            c = ck("site", &s.domain, "block", format!("a certificate for {} is here already", s.domain));
         } else if s.mode == "folder" && non_empty_dir(Path::new(s.folder_path.as_deref().unwrap_or("/"))).await {
             c = ck("site", &s.domain, "block", format!("its folder {} is not empty here", s.folder_path.clone().unwrap_or_default()));
+        } else if s.redirects && redirects_here(&s.domain).await {
+            c = ck("site", &s.domain, "block", old_redirects(&s.domain));
+        } else if s.cert && exists(format!("{CERTS}/{}", s.domain)).await {
+            c = ck("site", &s.domain, "warn", old_certificate(&s.domain));
         }
         if c.level == "block" {
             blocked_sites.insert(s.domain.clone());
@@ -222,6 +245,8 @@ pub async fn checks(state: &AppState, m: &Manifest, resuming: bool) -> CheckResu
             c = ck("app", &a.name, "block", format!("the site that routes it ({}) cannot be installed", a.subdomain));
         } else if !a.subdomain.is_empty() && !a.routed_by_site && name_served(&a.subdomain).await {
             c = ck("app", &a.name, "block", format!("{} is served here already", a.subdomain));
+        } else if a.redirects && !a.routed_by_site && redirects_here(&a.subdomain).await {
+            c = ck("app", &a.name, "block", old_redirects(&a.subdomain));
         } else if a.mirror && exists(format!("{MIRRORS}/{}.git", a.name)).await {
             c = ck("app", &a.name, "block", format!("a git mirror for {} is here already", a.name));
         } else if let Some(k) = &a.keypair {
@@ -233,11 +258,20 @@ pub async fn checks(state: &AppState, m: &Manifest, resuming: bool) -> CheckResu
                 }
             }
         }
+        if c.level == "ok" && a.cert && !a.routed_by_site && exists(format!("{CERTS}/{}", a.subdomain)).await {
+            c = ck("app", &a.name, "warn", old_certificate(&a.subdomain));
+        }
+        if c.level != "block" && a.runtime == "docker" && here.docker.is_some() {
+            if let Some(v) = volume_here(a).await {
+                c = ck("app", &a.name, "block", format!("the Docker volume {v} is here already"));
+            }
+        }
         if c.level != "block" {
             match free_port(state, a.port, &new_ports).await {
                 Some(p) if p != a.port => {
+                    let before = if c.level == "warn" { format!("{}; ", c.message) } else { String::new() };
                     c.level = "warn".into();
-                    c.message = format!("port {} is taken here: it gets port {p}", a.port);
+                    c.message = format!("{before}port {} is taken here: it gets port {p}", a.port);
                     c.new_port = Some(p);
                     new_ports.insert(p);
                 }
@@ -423,7 +457,7 @@ pub async fn pull(State(state): State<AppState>, Json(req): Json<PullBody>) -> A
     super::source::refuse_overlap(&state)?;
     crate::snapshot::export::ensure_private_dir(Path::new(OUT_DIR)).await?;
     crate::snapshot::export::ensure_private_dir(Path::new(IN_DIR)).await?;
-    let task = state.tasks.create_alone(&format!("transfers.pull:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
+    let task = state.tasks.create_alone(&format!("transfers.pull:{}", req.id), &["backups.", "snapshots.", "transfers.", crate::handlers::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -452,7 +486,9 @@ pub struct Journal {
     pub ports: BTreeMap<String, u16>,
     pub uid_names: BTreeMap<u32, String>,
     pub gid_names: BTreeMap<u32, String>,
+    pub owners_set: bool,
     pub placed: Vec<String>,
+    pub set_aside: Vec<String>,
     pub ssh_config_added: Vec<String>,
     pub apps_rows: Vec<String>,
     pub sites_rows: Vec<String>,
@@ -468,6 +504,7 @@ pub struct Journal {
     pub zones: Vec<String>,
     pub images: Vec<String>,
     pub volumes: Vec<String>,
+    pub loaded: Vec<String>,
     pub units: Vec<String>,
     pub mail_domains: Vec<String>,
     pub mail_vhosts: Vec<String>,
@@ -597,7 +634,7 @@ pub async fn import(State(state): State<AppState>, Json(req): Json<ImportBody>) 
         j.done.push("checks".into());
     }
     save_journal(&j).await?;
-    let task = state.tasks.create_alone(&format!("transfers.import:{}", req.id), &["backups.", "snapshots.", "transfers."])?;
+    let task = state.tasks.create_alone(&format!("transfers.import:{}", req.id), &["backups.", "snapshots.", "transfers.", crate::handlers::server_reset::TASK_KIND])?;
     let task_id = task.id.clone();
     tokio::spawn(async move {
         task.start();
@@ -632,7 +669,7 @@ pub async fn import(State(state): State<AppState>, Json(req): Json<ImportBody>) 
     Ok(Json(TaskAccepted { task_id }))
 }
 
-const STEPS: [&str; 11] = ["unpack", "packages", "files", "panel", "mariadb", "postgres", "dns", "mail", "ssh", "docker", "start"];
+const STEPS: [&str; 11] = ["packages", "unpack", "files", "panel", "mariadb", "postgres", "dns", "mail", "ssh", "docker", "start"];
 
 async fn run_import(state: &AppState, m: &Manifest, passphrase: &str, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     for step in STEPS {
@@ -642,7 +679,7 @@ async fn run_import(state: &AppState, m: &Manifest, passphrase: &str, j: &mut Jo
         }
         task.log(format!("== {step}"));
         match step {
-            "unpack" => Box::pin(step_unpack(m, passphrase, j)).await?,
+            "unpack" => Box::pin(step_unpack(m, passphrase, j, task)).await?,
             "packages" => Box::pin(step_packages(state, m, j, task)).await?,
             "files" => Box::pin(step_files(state, m, j, task)).await?,
             "panel" => Box::pin(step_panel(state, m, j)).await?,
@@ -732,7 +769,7 @@ fn owned_or_below(entry: &Path, owned: &[PathBuf]) -> bool {
     owned.iter().any(|p| abs == *p || abs.starts_with(p))
 }
 
-async fn step_unpack(m: &Manifest, passphrase: &str, j: &mut Journal) -> AgentResult<()> {
+async fn step_unpack(m: &Manifest, passphrase: &str, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let dir = stage(&j.id);
     let _ = tokio::fs::remove_dir_all(&dir).await;
     crate::snapshot::export::ensure_private_dir(&dir).await?;
@@ -745,6 +782,16 @@ async fn step_unpack(m: &Manifest, passphrase: &str, j: &mut Journal) -> AgentRe
         .map_err(|e| AgentError::Other(anyhow::anyhow!("unpack: {e}")))??;
     j.uid_names = users;
     j.gid_names = groups;
+    let (jj, root) = (j.clone(), stage(&j.id).join("fs"));
+    let unknown = tokio::task::spawn_blocking(move || remap(&root, &jj))
+        .await
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("owners: {e}")))?;
+    if !unknown.is_empty() {
+        let note = format!("owners unknown on this server, their files are given to root: {}", unknown.join(", "));
+        task.log(note.clone());
+        j.notes.push(note);
+    }
+    j.owners_set = true;
     Ok(())
 }
 
@@ -782,6 +829,9 @@ fn remap(root: &Path, j: &Journal) -> Vec<String> {
     let mut uids: BTreeMap<u32, u32> = BTreeMap::new();
     let mut gids: BTreeMap<u32, u32> = BTreeMap::new();
     let mut unknown = BTreeSet::new();
+    let mut unknown_uids: BTreeMap<u32, &String> = BTreeMap::new();
+    let mut unknown_gids: BTreeMap<u32, &String> = BTreeMap::new();
+    let volumes = root.join(VOLUMES.trim_start_matches('/'));
     for (old, name) in &j.uid_names {
         match uid_of(name) {
             Some(n) => {
@@ -789,7 +839,7 @@ fn remap(root: &Path, j: &Journal) -> Vec<String> {
             }
             None => {
                 uids.insert(*old, 0);
-                unknown.insert(name.clone());
+                unknown_uids.insert(*old, name);
             }
         }
     }
@@ -800,7 +850,7 @@ fn remap(root: &Path, j: &Journal) -> Vec<String> {
             }
             None => {
                 gids.insert(*old, 0);
-                unknown.insert(name.clone());
+                unknown_gids.insert(*old, name);
             }
         }
     }
@@ -812,6 +862,11 @@ fn remap(root: &Path, j: &Journal) -> Vec<String> {
             Found::Dir(p, m) | Found::File(p, m) | Found::Symlink(p, m) => (p, m),
             _ => return true,
         };
+        if p.starts_with(&volumes) {
+            return true;
+        }
+        unknown.extend(unknown_uids.get(&meta.uid()).map(|n| n.to_string()));
+        unknown.extend(unknown_gids.get(&meta.gid()).map(|n| n.to_string()));
         let nu = uids.get(&meta.uid()).copied();
         let ng = gids.get(&meta.gid()).copied();
         if nu.is_some_and(|u| u != meta.uid()) || ng.is_some_and(|g| g != meta.gid()) {
@@ -826,12 +881,13 @@ use crate::snapshot::plan::Root;
 
 async fn place(path: &Path, j: &mut Journal) -> AgentResult<bool> {
     let staged = stage(&j.id).join("fs").join(path.strip_prefix("/").unwrap_or(path));
+    let p = path.to_string_lossy().into_owned();
+    let started = j.placed.contains(&p);
+    if started && exists(path).await {
+        return Ok(true);
+    }
     if tokio::fs::symlink_metadata(&staged).await.is_err() {
         return Ok(false);
-    }
-    let p = path.to_string_lossy().into_owned();
-    if j.placed.contains(&p) {
-        return Ok(true);
     }
     match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_dir() && !non_empty_dir(path).await => {
@@ -845,21 +901,113 @@ async fn place(path: &Path, j: &mut Journal) -> AgentResult<bool> {
             crate::fs_atomic::ensure_dir(parent, 0o755).await?;
         }
     }
-    j.placed.push(p.clone());
-    save_journal(j).await?;
-    let (from, to) = (staged.clone(), path.to_path_buf());
+    if !started {
+        j.placed.push(p.clone());
+        save_journal(j).await?;
+    }
+    if !j.owners_set {
+        let (jj, from) = (j.clone(), staged.clone());
+        let unknown = tokio::task::spawn_blocking(move || remap(&from, &jj)).await.unwrap_or_default();
+        if !unknown.is_empty() {
+            j.notes.push(format!("{p}: owners unknown on this server, given to root: {}", unknown.join(", ")));
+        }
+    }
+    move_blocking(staged, path.to_path_buf()).await?;
+    Ok(true)
+}
+
+async fn move_blocking(from: PathBuf, to: PathBuf) -> AgentResult<()> {
     tokio::task::spawn_blocking(move || crate::snapshot::import::move_path(&from, &to))
         .await
         .map_err(|e| AgentError::Other(anyhow::anyhow!("move: {e}")))??;
-    let unknown = {
-        let jj = j.clone();
-        let to = path.to_path_buf();
-        tokio::task::spawn_blocking(move || remap(&to, &jj)).await.unwrap_or_default()
-    };
-    if !unknown.is_empty() {
-        j.notes.push(format!("{p}: owners unknown on this server, given to root: {}", unknown.join(", ")));
+    Ok(())
+}
+
+fn aside(id: &str, path: &str) -> PathBuf {
+    stage(id).join("aside").join(path.trim_start_matches('/'))
+}
+
+async fn valid_certificate(dir: &Path) -> bool {
+    exists(dir.join("privkey.pem")).await
+        && crate::handlers::ssl::cert_expiry(&dir.join("fullchain.pem")).await.is_some_and(|(_, days)| days > 0)
+}
+
+fn keep_certificate(here_valid: bool, here: &[String], sent_valid: bool, sent: &[String]) -> bool {
+    here_valid && (!sent_valid || sent.iter().all(|n| here.contains(n)))
+}
+
+async fn place_certificate(path: &Path, j: &mut Journal) -> AgentResult<bool> {
+    let p = path.to_string_lossy().into_owned();
+    if j.placed.contains(&p) || !exists(path).await {
+        return place(path, j).await;
     }
-    Ok(true)
+    let staged = stage(&j.id).join("fs").join(path.strip_prefix("/").unwrap_or(path));
+    if !exists(&staged).await {
+        return Ok(false);
+    }
+    let here = crate::handlers::ssl::cert_san_names(&path.join("fullchain.pem")).await;
+    let sent = crate::handlers::ssl::cert_san_names(&staged.join("fullchain.pem")).await;
+    if keep_certificate(valid_certificate(path).await, &here, valid_certificate(&staged).await, &sent) {
+        j.notes.push(format!("the certificate already here at {p} is kept"));
+        return Ok(false);
+    }
+    if !j.set_aside.contains(&p) {
+        j.set_aside.push(p.clone());
+        save_journal(j).await?;
+    }
+    let old = aside(&j.id, &p);
+    if let Some(parent) = old.parent() {
+        crate::fs_atomic::ensure_dir(parent, 0o700).await?;
+    }
+    move_blocking(path.to_path_buf(), old).await?;
+    place(path, j).await
+}
+
+async fn remove_placed(p: &str) -> std::io::Result<()> {
+    crate::snapshot::import::remove_unfinished_move(Path::new(p))?;
+    match tokio::fs::symlink_metadata(p).await {
+        Ok(m) if m.is_dir() => tokio::fs::remove_dir_all(p).await,
+        Ok(_) => tokio::fs::remove_file(p).await,
+        Err(_) => Ok(()),
+    }
+}
+
+async fn put_aside_back(p: &str, j: &mut Journal) -> AgentResult<()> {
+    if !j.set_aside.iter().any(|x| x == p) {
+        return Ok(());
+    }
+    let old = aside(&j.id, p);
+    if exists(&old).await && !exists(p).await {
+        move_blocking(old, PathBuf::from(p)).await?;
+    }
+    j.set_aside.retain(|x| x != p);
+    Ok(())
+}
+
+fn used_by_others(path: &Path, m: &Manifest, j: &Journal) -> bool {
+    let sites = m.sites.iter().filter(|s| !skipped(j, "site", &s.domain)).flat_map(site_paths);
+    let mail = m.mail.iter().filter(|d| !skipped(j, "mail", &d.name)).flat_map(mail_paths);
+    let apps = m.apps.iter().filter(|a| !skipped(j, "app", &a.name)).flat_map(app_paths);
+    sites.chain(mail).chain(apps).any(|p| p.starts_with(path) || path.starts_with(&p))
+}
+
+async fn take_back(paths: &[PathBuf], m: &Manifest, j: &mut Journal) {
+    for path in paths.iter().rev() {
+        if used_by_others(path, m, j) {
+            continue;
+        }
+        let p = path.to_string_lossy().into_owned();
+        if j.placed.contains(&p) {
+            if let Err(e) = remove_placed(&p).await {
+                j.notes.push(format!("{p} could not be removed again: {e}"));
+                continue;
+            }
+            j.placed.retain(|x| x != &p);
+        }
+        if let Err(e) = put_aside_back(&p, j).await {
+            j.notes.push(format!("{p} could not be put back: {e}"));
+        }
+    }
 }
 
 fn own_unit(a: &AppItem, sent_unit: &str) -> AgentResult<String> {
@@ -955,7 +1103,8 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         }
         let mut failed = None;
         for p in site_paths(s) {
-            if let Err(e) = place(&p, j).await {
+            let placed = if p.starts_with(CERTS) { place_certificate(&p, j).await } else { place(&p, j).await };
+            if let Err(e) = placed {
                 failed = Some(e.to_string());
                 break;
             }
@@ -963,6 +1112,7 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         if let Some(e) = failed {
             task.log(format!("site {}: {e}", s.domain));
             j.skipped.insert(key("site", &s.domain), e);
+            take_back(&site_paths(s), m, j).await;
         }
     }
     for k in &m.keypairs {
@@ -1032,7 +1182,7 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         }
         let mut failed = None;
         for p in mail_paths(d) {
-            if p.starts_with(CERTS) && exists(&p).await {
+            if p.starts_with(CERTS) && exists(&p).await && !j.placed.contains(&p.to_string_lossy().into_owned()) {
                 j.notes.push(format!("mail {}: the certificate here at {} is kept", d.name, p.display()));
                 continue;
             }
@@ -1050,6 +1200,7 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         if let Some(e) = failed {
             task.log(format!("mail {}: {e}", d.name));
             j.skipped.insert(key("mail", &d.name), e);
+            take_back(&mail_paths(d), m, j).await;
         }
     }
     for a in &m.apps {
@@ -1072,7 +1223,8 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
             if p.starts_with(VOLUMES) || p.extension().is_some_and(|x| x == "d") && p.starts_with(UNIT_DIR) {
                 continue;
             }
-            if let Err(e) = place(&p, j).await {
+            let placed = if p.starts_with(CERTS) { place_certificate(&p, j).await } else { place(&p, j).await };
+            if let Err(e) = placed {
                 failed = Some(e.to_string());
                 break;
             }
@@ -1080,6 +1232,7 @@ async fn step_files(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         if let Some(e) = failed {
             task.log(format!("app {}: {e}", a.name));
             j.skipped.insert(key("app", &a.name), e);
+            take_back(&app_paths(a), m, j).await;
             continue;
         }
         if let Some(&new) = j.ports.get(&a.name) {
@@ -1203,6 +1356,7 @@ async fn step_ssh(m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResu
             j.skipped.insert(key("ssh", &name), "the key does not match its fingerprint".into());
             continue;
         }
+        let _guard = crate::handlers::ssh::lock_key_files().await;
         let mut body = crate::handlers::ssh::read_user_file(&path).await?;
         if crate::handlers::ssh::has_key_with_fingerprint(&body, &fp).await {
             j.results.insert(key("ssh", &name), "was here already".into());
@@ -1285,6 +1439,38 @@ fn insert_row(conn: &rusqlite::Connection, table: &str, row: &Map<String, Value>
     Ok(conn.last_insert_rowid())
 }
 
+fn insert_site(conn: &rusqlite::Connection, domain: &str, row: &Map<String, Value>, redirects: &[Map<String, Value>]) -> rusqlite::Result<Vec<i64>> {
+    let tx = conn.unchecked_transaction()?;
+    drop_same_row(&tx, "sites", "domain", domain, row)?;
+    tx.execute("DELETE FROM redirects WHERE domain = ?1 AND NOT EXISTS (SELECT 1 FROM sites WHERE domain = ?1)", [domain])?;
+    insert_row(&tx, "sites", row, &[])?;
+    let mut ids = Vec::new();
+    for r in redirects {
+        ids.push(insert_row(&tx, "redirects", r, &["id"])?);
+    }
+    tx.commit()?;
+    Ok(ids)
+}
+
+fn insert_app(conn: &rusqlite::Connection, name: &str, row: &Map<String, Value>, comment: Option<&str>) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    drop_same_row(&tx, "apps", "name", name, row)?;
+    insert_row(&tx, "apps", row, &["pre_restart_command"])?;
+    if let Some(text) = comment {
+        tx.execute("INSERT OR REPLACE INTO app_comments (name, comment) VALUES (?1, ?2)", rusqlite::params![name, text])?;
+    }
+    tx.commit()
+}
+
+fn drop_same_row(conn: &rusqlite::Connection, table: &str, column: &str, name: &str, row: &Map<String, Value>) -> rusqlite::Result<()> {
+    let Some(created) = row.get("created_at").filter(|v| !v.is_null()) else { return Ok(()) };
+    conn.execute(
+        &format!("DELETE FROM \"{table}\" WHERE \"{column}\" = ?1 AND created_at = ?2"),
+        rusqlite::params![name, to_sql(created)],
+    )?;
+    Ok(())
+}
+
 async fn step_panel(state: &AppState, m: &Manifest, j: &mut Journal) -> AgentResult<()> {
     let mut folder_ids: BTreeMap<String, i64> = BTreeMap::new();
     for f in &m.folders {
@@ -1317,14 +1503,7 @@ async fn step_panel(state: &AppState, m: &Manifest, j: &mut Journal) -> AgentRes
                 }
             }
         }
-        let ids: Vec<i64> = state.panel_db.with(|c| {
-            insert_row(c, "sites", &row, &[])?;
-            let mut ids = Vec::new();
-            for r in &s.redirect_rows {
-                ids.push(insert_row(c, "redirects", r, &["id"])?);
-            }
-            Ok(ids)
-        })?;
+        let ids = state.panel_db.with(|c| insert_site(c, &s.domain, &row, &s.redirect_rows))?;
         j.sites_rows.push(s.domain.clone());
         j.redirect_ids.extend(ids);
         save_journal(j).await?;
@@ -1347,15 +1526,7 @@ async fn step_panel(state: &AppState, m: &Manifest, j: &mut Journal) -> AgentRes
         row.insert("source_dir".into(), Value::from(a.source_dir.clone()));
         row.insert("port".into(), Value::from(*j.ports.get(&a.name).unwrap_or(&a.port)));
         row.insert("folder_id".into(), a.folder.as_ref().and_then(|f| folder_ids.get(f)).map(|id| Value::from(*id)).unwrap_or(Value::Null));
-        let comment = a.comment.clone();
-        let name = a.name.clone();
-        state.panel_db.with(|c| {
-            insert_row(c, "apps", &row, &["pre_restart_command"])?;
-            if let Some(text) = &comment {
-                c.execute("INSERT OR REPLACE INTO app_comments (name, comment) VALUES (?1, ?2)", rusqlite::params![name, text])?;
-            }
-            Ok(())
-        })?;
+        state.panel_db.with(|c| insert_app(c, &a.name, &row, a.comment.as_deref()))?;
         j.apps_rows.push(a.name.clone());
         if a.comment.is_some() {
             j.comments.push(a.name.clone());
@@ -1380,6 +1551,30 @@ fn account_parts(acc: &str) -> Option<(String, String)> {
     Some((u.to_string(), h.to_string()))
 }
 
+#[derive(Debug, PartialEq)]
+enum Load {
+    First,
+    Again,
+    Done,
+}
+
+fn next_load(j: &Journal, kind: &str, name: &str, started: bool) -> Load {
+    let k = key(kind, name);
+    if !started {
+        Load::First
+    } else if j.loaded.contains(&k) || j.results.contains_key(&k) {
+        Load::Done
+    } else {
+        Load::Again
+    }
+}
+
+async fn mark_loaded(j: &mut Journal, kind: &str, name: &str) -> AgentResult<()> {
+    j.loaded.push(key(kind, name));
+    j.results.insert(key(kind, name), "installed".into());
+    save_journal(j).await
+}
+
 async fn step_mariadb(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentResult<()> {
     let dir = stage(&j.id).join("db/mariadb");
     let todo: Vec<&MariaItem> = m.mariadb.iter().filter(|d| !skipped(j, "mariadb", &d.name)).collect();
@@ -1390,14 +1585,21 @@ async fn step_mariadb(state: &AppState, m: &Manifest, j: &mut Journal, task: &Ta
     let here: Vec<(String, String)> = conn.query("SELECT User, Host FROM mysql.user").await?;
     drop(conn);
     for d in &todo {
-        if j.maria_dbs.contains(&d.name) {
-            continue;
+        match next_load(j, "mariadb", &d.name, j.maria_dbs.contains(&d.name)) {
+            Load::Done => continue,
+            Load::Again => {
+                task.log(format!("MariaDB database {}: it was not loaded to its end, so it is loaded again", d.name));
+                let mut conn = state.mariadb.pool().get_conn().await?;
+                conn.query_drop(format!("DROP DATABASE IF EXISTS `{}`", d.name.replace('`', "``"))).await?;
+            }
+            Load::First => {
+                j.maria_dbs.push(d.name.clone());
+                save_journal(j).await?;
+            }
         }
-        j.maria_dbs.push(d.name.clone());
-        save_journal(j).await?;
         task.log(format!("loading MariaDB database {}", d.name));
         crate::snapshot::import::mariadb_file(&dir.join(format!("{}.sql.zst", d.name)), None).await?;
-        j.results.insert(key("mariadb", &d.name), "installed".into());
+        mark_loaded(j, "mariadb", &d.name).await?;
     }
     let users = dir.join("users.sql");
     if users.exists() {
@@ -1476,13 +1678,16 @@ async fn step_postgres(m: &Manifest, j: &mut Journal, task: &TaskHandle) -> Agen
         task.log(format!("PostgreSQL roles: {} added", new_roles.len()));
     }
     for p in &todo {
-        if j.pg_dbs.contains(&p.name) {
-            if pg_has(&format!("SELECT 1 FROM pg_database WHERE datname = '{}'", p.name)).await {
-                continue;
+        match next_load(j, "postgres", &p.name, j.pg_dbs.contains(&p.name)) {
+            Load::Done => continue,
+            Load::Again => {
+                task.log(format!("PostgreSQL database {}: it was not restored to its end, so it is restored again", p.name));
+                crate::handlers::postgres::psql_exec(&format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", p.name)).await?;
             }
-        } else {
-            j.pg_dbs.push(p.name.clone());
-            save_journal(j).await?;
+            Load::First => {
+                j.pg_dbs.push(p.name.clone());
+                save_journal(j).await?;
+            }
         }
         task.log(format!("restoring PostgreSQL database {}", p.name));
         let f = dir.join(format!("{}.dump", p.name)).to_string_lossy().into_owned();
@@ -1491,7 +1696,7 @@ async fn step_postgres(m: &Manifest, j: &mut Journal, task: &TaskHandle) -> Agen
             ["-c", r#"runuser -u postgres -- pg_restore --create --exit-on-error -d postgres < "$1""#, "restore", f.as_str()],
         )
         .await?;
-        j.results.insert(key("postgres", &p.name), "installed".into());
+        mark_loaded(j, "postgres", &p.name).await?;
     }
     Ok(())
 }
@@ -1531,7 +1736,6 @@ async fn step_dns(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHa
         return Ok(());
     }
     let mut conn = crate::handlers::dns::pdns_conn(state).await?;
-    let mut new_ids = Vec::new();
     for z in &todo {
         if j.zones.contains(&z.name) {
             continue;
@@ -1545,7 +1749,6 @@ async fn step_dns(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHa
         let id = insert_zone(&mut conn, &saved).await?;
         j.zone_ids.push(id);
         j.zones.push(z.name.clone());
-        new_ids.push(id);
         save_journal(j).await?;
         task.log(format!("DNS zone {}: {} record(s)", z.name, saved.records.len()));
         j.results.insert(key("zone", &z.name), "installed".into());
@@ -1555,14 +1758,14 @@ async fn step_dns(state: &AppState, m: &Manifest, j: &mut Journal, task: &TaskHa
     let pool = state.mariadb.pool();
     let old_v4: Vec<String> = m.source.ipv4.iter().cloned().collect();
     match &own.v4 {
-        Some(v4) if !new_ids.is_empty() && !old_v4.is_empty() => {
-            let n = crate::snapshot::merge::move_zones_ipv4(pool, &new_ids, &old_v4, v4, chrono::Utc::now()).await?;
+        Some(v4) if !j.zone_ids.is_empty() && !old_v4.is_empty() => {
+            let n = crate::snapshot::merge::move_zones_ipv4(pool, &j.zone_ids, &old_v4, v4, chrono::Utc::now()).await?;
             task.log(format!("DNS: {n} record(s) now point at {v4}"));
         }
-        None if !new_ids.is_empty() => j.notes.push("this server's IPv4 address is unknown: the moved zones still name the old server's".into()),
+        None if !j.zone_ids.is_empty() => j.notes.push("this server's IPv4 address is unknown: the moved zones still name the old server's".into()),
         _ => {}
     }
-    if let (Some(old6), false) = (&m.source.ipv6, new_ids.is_empty()) {
+    if let (Some(old6), false) = (&m.source.ipv6, j.zone_ids.is_empty()) {
         let mut own2 = own.clone();
         if !own2.own_v6.contains(old6) {
             own2.own_v6.push(old6.clone());
@@ -1609,17 +1812,18 @@ async fn step_docker(m: &Manifest, j: &mut Journal, task: &TaskHandle) -> AgentR
         }
         for v in &a.docker_volumes {
             let staged = stage(&j.id).join(format!("fs{VOLUMES}/{v}/_data"));
-            if !staged.exists() || j.volumes.contains(v) {
+            if !staged.exists() {
                 continue;
             }
-            let inspect = exec::run("docker", ["volume", "inspect", v.as_str()]).await;
-            if inspect.is_ok() {
-                j.skipped.insert(key("app", &a.name), format!("the Docker volume {v} is here already"));
-                break;
+            if !j.volumes.contains(v) {
+                if exec::run("docker", ["volume", "inspect", v.as_str()]).await.is_ok() {
+                    j.skipped.insert(key("app", &a.name), format!("the Docker volume {v} is here already"));
+                    break;
+                }
+                j.volumes.push(v.clone());
+                save_journal(j).await?;
             }
             exec::run("docker", ["volume", "create", "--label", &format!("vps-panel.app={}", a.name), v.as_str()]).await?;
-            j.volumes.push(v.clone());
-            save_journal(j).await?;
             let mount = exec::run("docker", ["volume", "inspect", "-f", "{{.Mountpoint}}", v.as_str()]).await?.stdout.trim().to_string();
             let (from, to) = (staged.clone(), PathBuf::from(mount));
             tokio::task::spawn_blocking(move || crate::snapshot::import::move_children(&from, &to, true))
@@ -1657,6 +1861,11 @@ async fn step_start(state: &AppState, m: &Manifest, j: &mut Journal, task: &Task
         }
         let port = *j.ports.get(&a.name).unwrap_or(&a.port);
         let moved = if port != a.port { format!(" on port {port} (was {})", a.port) } else { String::new() };
+        if a.stopped {
+            j.results.insert(key("app", &a.name), format!("installed{moved}, and left stopped as it was on the other server"));
+            save_journal(j).await?;
+            continue;
+        }
         let _ = crate::handlers::apps::app_systemctl(&["enable"], &unit).await;
         if let Err(e) = crate::handlers::apps::app_systemctl(&["restart"], &unit).await {
             j.results.insert(key("app", &a.name), format!("installed{moved}, but it did not start: {e}"));
@@ -1699,6 +1908,9 @@ pub struct DiscardBody {
     pub id: String,
 }
 
+const DISCARD_KIND: &str = "transfers.discard";
+const DISCARD_GOES_ON: &str = "What was installed is still being removed in the background. Press Discard again in a few minutes to finish.";
+
 pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardBody>) -> AgentResult<Json<OkResponse>> {
     if !is_valid_id(&req.id) {
         return Err(AgentError::Invalid("not a transfer id".into()));
@@ -1706,7 +1918,10 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardBody>
     if state.tasks.any_live_with_prefix(&format!("transfers.import:{}", req.id)) {
         return Err(AgentError::Conflict("the transfer is being installed; wait for it to stop".into()));
     }
-    let Some(mut j) = load_journal(&req.id).await else {
+    if state.tasks.any_live_with_prefix(&format!("{DISCARD_KIND}:{}", req.id)) {
+        return Err(AgentError::Conflict(DISCARD_GOES_ON.into()));
+    }
+    let Some(j) = load_journal(&req.id).await else {
         let name = bundle_name(&req.id);
         let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(bundle_file(&name))).await;
         let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(format!("{name}.json"))).await;
@@ -1715,11 +1930,27 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardBody>
     if j.finished {
         return Err(AgentError::Conflict("this transfer finished; remove its items one by one instead".into()));
     }
+    let task = state.tasks.create_alone(&format!("{DISCARD_KIND}:{}", req.id), &["backups.", "snapshots.", "transfers.", crate::handlers::server_reset::TASK_KIND])?;
+    let work = tokio::spawn(async move {
+        task.start();
+        let result = Box::pin(run_discard(&state, j)).await;
+        match &result {
+            Ok(()) => task.log("everything the transfer installed here is removed"),
+            Err(e) => task.log(e.to_string()),
+        }
+        task.finish(result.is_ok());
+        result
+    });
+    crate::snapshot::import::finished_soon(work, DISCARD_GOES_ON).await?;
+    Ok(Json(OkResponse::default()))
+}
+
+async fn run_discard(state: &AppState, mut j: Journal) -> AgentResult<()> {
     j.discarding = true;
     save_journal(&j).await?;
-    let errors = Box::pin(undo(&state, &mut j)).await;
+    let errors = Box::pin(undo(state, &mut j)).await;
+    save_journal(&j).await?;
     if !errors.is_empty() {
-        save_journal(&j).await?;
         return Err(AgentError::Conflict(format!("some of it could not be removed: {}", errors.join("; "))));
     }
     j.discarded = true;
@@ -1728,7 +1959,7 @@ pub async fn discard(State(state): State<AppState>, Json(req): Json<DiscardBody>
     let name = bundle_name(&j.id);
     let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(bundle_file(&name))).await;
     let _ = tokio::fs::remove_file(Path::new(IN_DIR).join(format!("{name}.json"))).await;
-    Ok(Json(OkResponse::default()))
+    Ok(())
 }
 
 async fn undo(state: &AppState, j: &mut Journal) -> Vec<String> {
@@ -1741,11 +1972,12 @@ async fn undo(state: &AppState, j: &mut Journal) -> Vec<String> {
         let _ = exec::run("docker", ["image", "rm", &format!("vps-app-{name}:current")]).await;
     }
     for v in j.volumes.clone() {
-        match exec::run("docker", ["volume", "rm", v.as_str()]).await {
+        match exec::run("docker", ["volume", "rm", "-f", v.as_str()]).await {
             Ok(_) => j.volumes.retain(|x| x != &v),
             Err(e) => errors.push(format!("volume {v}: {e}")),
         }
     }
+    let _ = save_journal(j).await;
     if !j.zone_ids.is_empty() {
         match crate::handlers::dns::pdns_conn(state).await {
             Ok(mut conn) => {
@@ -1801,6 +2033,7 @@ async fn undo(state: &AppState, j: &mut Journal) -> Vec<String> {
     } else if !j.maria_dbs.is_empty() || !j.maria_accounts.is_empty() {
         errors.push("MariaDB is not reachable".into());
     }
+    let _ = save_journal(j).await;
     let apps = j.apps_rows.clone();
     let sites = j.sites_rows.clone();
     let redirects = j.redirect_ids.clone();
@@ -1880,16 +2113,16 @@ async fn undo(state: &AppState, j: &mut Journal) -> Vec<String> {
             Err(e) => errors.push(format!("login key of {user}: {e}")),
         }
     }
+    let _ = save_journal(j).await;
     for p in j.placed.clone().into_iter().rev() {
-        let path = PathBuf::from(&p);
-        let r = match tokio::fs::symlink_metadata(&path).await {
-            Ok(m) if m.is_dir() => tokio::fs::remove_dir_all(&path).await,
-            Ok(_) => tokio::fs::remove_file(&path).await,
-            Err(_) => Ok(()),
-        };
-        match r {
+        match remove_placed(&p).await {
             Ok(()) => j.placed.retain(|x| x != &p),
             Err(e) => errors.push(format!("{p}: {e}")),
+        }
+    }
+    for p in j.set_aside.clone() {
+        if let Err(e) = put_aside_back(&p, j).await {
+            errors.push(format!("{p}: {e}"));
         }
     }
     if !j.ssh_config_added.is_empty() {
@@ -1973,6 +2206,111 @@ mod tests {
         let placed = ["/etc/systemd/system/vps-app-shop.service".to_string()];
         std::fs::remove_file(&unit).unwrap();
         write_own_unit(dir.path(), &shop("node"), &placed).await.unwrap();
+    }
+
+    #[test]
+    fn a_database_that_was_not_loaded_to_its_end_is_loaded_again() {
+        let mut j = Journal::default();
+        assert_eq!(next_load(&j, "mariadb", "shop", false), Load::First);
+        assert_eq!(next_load(&j, "mariadb", "shop", true), Load::Again);
+        j.loaded.push("mariadb:shop".into());
+        assert_eq!(next_load(&j, "mariadb", "shop", true), Load::Done);
+        assert_eq!(next_load(&j, "postgres", "shop", true), Load::Again);
+        j.results.insert("postgres:shop".into(), "installed".into());
+        assert_eq!(next_load(&j, "postgres", "shop", true), Load::Done);
+    }
+
+    #[test]
+    fn a_certificate_that_is_here_stays_only_while_it_is_valid_for_the_same_names() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (one, both) = (names(&["example.com"]), names(&["example.com", "www.example.com"]));
+        assert!(keep_certificate(true, &both, true, &one));
+        assert!(keep_certificate(true, &both, true, &both));
+        assert!(!keep_certificate(true, &one, true, &both));
+        assert!(!keep_certificate(false, &both, true, &both));
+        assert!(!keep_certificate(false, &both, false, &both));
+        assert!(keep_certificate(true, &one, false, &both));
+    }
+
+    fn row(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn panel_tables() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE sites (domain TEXT PRIMARY KEY, mode TEXT, created_at TEXT);
+             CREATE TABLE redirects (id INTEGER PRIMARY KEY, domain TEXT, source_path TEXT, UNIQUE (domain, source_path));
+             CREATE TABLE apps (name TEXT PRIMARY KEY, port INTEGER, created_at TEXT);
+             CREATE TABLE app_comments (name TEXT PRIMARY KEY, comment TEXT);",
+        )
+        .unwrap();
+        c
+    }
+
+    fn count(c: &rusqlite::Connection, table: &str) -> i64 {
+        c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_site_and_its_redirects_are_added_together_or_not_at_all() {
+        let c = panel_tables();
+        let site = row(serde_json::json!({"domain": "example.com", "mode": "proxy", "created_at": "2026-01-02 03:04:05"}));
+        let old = row(serde_json::json!({"id": 7, "domain": "example.com", "source_path": "/old"}));
+        let twice = [old.clone(), old.clone()];
+        assert!(insert_site(&c, "example.com", &site, &twice).is_err());
+        assert_eq!((count(&c, "sites"), count(&c, "redirects")), (0, 0));
+
+        c.execute("INSERT INTO redirects (domain, source_path) VALUES ('example.com', '/old')", []).unwrap();
+        let ids = insert_site(&c, "example.com", &site, std::slice::from_ref(&old)).unwrap();
+        assert_eq!((count(&c, "sites"), count(&c, "redirects"), ids.len()), (1, 1, 1));
+        insert_site(&c, "example.com", &site, std::slice::from_ref(&old)).unwrap();
+        assert_eq!((count(&c, "sites"), count(&c, "redirects")), (1, 1));
+
+        let other = row(serde_json::json!({"domain": "example.com", "mode": "proxy", "created_at": "2026-05-05 05:05:05"}));
+        assert!(insert_site(&c, "example.com", &other, &[]).is_err());
+        assert_eq!((count(&c, "sites"), count(&c, "redirects")), (1, 1));
+    }
+
+    #[test]
+    fn an_app_row_left_by_an_unfinished_run_is_replaced() {
+        let c = panel_tables();
+        let app = row(serde_json::json!({"name": "shop", "port": 3001, "created_at": "2026-01-02 03:04:05"}));
+        insert_app(&c, "shop", &app, Some("note")).unwrap();
+        insert_app(&c, "shop", &app, Some("note")).unwrap();
+        assert_eq!((count(&c, "apps"), count(&c, "app_comments")), (1, 1));
+        let other = row(serde_json::json!({"name": "shop", "port": 3001, "created_at": "2026-05-05 05:05:05"}));
+        assert!(insert_app(&c, "shop", &other, None).is_err());
+    }
+
+    #[test]
+    fn a_journal_written_before_an_update_still_reads() {
+        let j: Journal = serde_json::from_str(r#"{"id":"abc","done":["checks","unpack"],"maria_dbs":["shop"]}"#).unwrap();
+        assert!(!j.owners_set && j.loaded.is_empty() && j.set_aside.is_empty());
+        let a: AppItem = serde_json::from_str(r#"{"name":"shop"}"#).unwrap();
+        assert!(!a.stopped);
+    }
+
+    #[test]
+    fn a_folder_another_moved_item_uses_is_not_taken_back() {
+        let app = |name: &str| AppItem { name: name.into(), source_dir: "/srv/apps/shared".into(), ..Default::default() };
+        let m = Manifest { apps: vec![app("shop"), app("jobs")], ..Default::default() };
+        let mut j = Journal::default();
+        j.skipped.insert(key("app", "jobs"), "its certificate is here already".into());
+        assert!(used_by_others(Path::new("/srv/apps/shared"), &m, &j));
+        assert!(used_by_others(Path::new("/srv/apps/shared/public"), &m, &j));
+        assert!(!used_by_others(Path::new("/etc/vps-panel/apps/jobs.env"), &m, &j));
+        j.skipped.insert(key("app", "shop"), "its port is taken".into());
+        assert!(!used_by_others(Path::new("/srv/apps/shared"), &m, &j));
+    }
+
+    #[tokio::test]
+    async fn a_half_copied_folder_goes_with_the_path_it_was_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let half = dir.path().join(".vps-panel-moving-shop");
+        std::fs::create_dir_all(half.join("uploads")).unwrap();
+        remove_placed(&dir.path().join("shop").to_string_lossy()).await.unwrap();
+        assert!(!half.exists());
     }
 
     #[test]
