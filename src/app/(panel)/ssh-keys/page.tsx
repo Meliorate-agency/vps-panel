@@ -174,6 +174,7 @@ function UserKeysSection({
         </div>
       </div>
       <Table
+        scrollX="content"
         columns={[
           { key: "fp", label: "Fingerprint" },
           { key: "type", label: "Type", width: "100px" },
@@ -181,13 +182,13 @@ function UserKeysSection({
           { key: "actions", label: "", width: "60px" },
         ]}
         rows={keys.map((k) => ({
-          fp: <span className={styles.code}>{k.fingerprint}</span>,
-          type: k.key_type,
+          fp: <span className={styles.code} style={{ whiteSpace: "nowrap" }}>{k.fingerprint}</span>,
+          type: <span style={{ whiteSpace: "nowrap" }}>{k.key_type}</span>,
           comment: k.authorized ? (
-            <span className={styles.muted}>{k.comment}</span>
+            <span className={styles.muted} style={{ whiteSpace: "nowrap" }}>{k.comment}</span>
           ) : (
             <span
-              style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+              style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}
               title={`In ~/.ssh but not in authorized_keys: this server can use it to reach other hosts (a deploy key, for example), but it can't be used to log in as ${user.name}.`}
             >
               <span className={styles.muted}>{k.comment || k.keypair_name}</span>

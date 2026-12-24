@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import styles from "@/components/page.module.css";
+import { copyText } from "@/lib/clipboard";
 import { useFormActionState } from "@/lib/useFormActionState";
 import type { SshUserOption } from "./AddPublicKeyForm";
 
@@ -26,6 +27,14 @@ export default function GenerateKeypairForm({
   const [user, setUser] = useState(
     () => users.find((u) => u.name === "root")?.name ?? users[0]?.name ?? "",
   );
+
+  const [copied, setCopied] = useState(false);
+
+  const copyPublicKey = async (publicKey: string) => {
+    if (!(await copyText(publicKey.trim()))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
 
   const sanitize = (raw: string) =>
     raw
@@ -136,6 +145,14 @@ export default function GenerateKeypairForm({
           >
             {state.publicKey.trim()}
           </pre>
+          <button
+            type="button"
+            className={styles.btn}
+            style={{ marginTop: 10 }}
+            onClick={() => copyPublicKey(state.publicKey)}
+          >
+            {copied ? "Copied!" : "Copy public key"}
+          </button>
         </div>
       )}
 
