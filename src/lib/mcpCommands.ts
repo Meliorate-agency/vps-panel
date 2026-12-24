@@ -3,9 +3,12 @@ import { db } from "./db";
 import { getSetting, setSetting } from "./settings";
 
 const KEY = "mcp.commands";
+const LIMIT_KEY = "mcp.commands_limit";
+const NO_LIMIT = "off";
 
 export const MAX_COMMANDS = 50;
 export const MAX_COMMAND_LENGTH = 200;
+export const MAX_SHELL_COMMAND_BYTES = 8000;
 
 export const DEFAULT_COMMANDS = [
   "npm ci",
@@ -59,7 +62,24 @@ export function appsRunningBeforeRestart(command: string): string[] {
   return rows.map((r) => r.name);
 }
 
-export function approvedCommand(command: string): string {
+export function commandsLimited(): boolean {
+  return getSetting(LIMIT_KEY, "") !== NO_LIMIT;
+}
+
+export function setCommandsLimited(limited: boolean): void {
+  setSetting(LIMIT_KEY, limited ? "on" : NO_LIMIT);
+}
+
+export function allowedCommand(command: string): { command: string; shell: boolean } {
+  if (commandsLimited()) return { command: approvedCommand(command), shell: false };
+  if (!command.trim()) throw new Error("command must not be empty");
+  if (Buffer.byteLength(command, "utf8") > MAX_SHELL_COMMAND_BYTES) {
+    throw new Error(`command is too long (at most ${MAX_SHELL_COMMAND_BYTES} bytes)`);
+  }
+  return { command, shell: true };
+}
+
+function approvedCommand(command: string): string {
   const wanted = normalizeCommand(command);
   const approved = listMcpCommands();
   if (approved.includes(wanted)) return wanted;

@@ -825,7 +825,7 @@ The ordered app update queue over MCP, the same queue as Update all and Update s
 
 ### `apps.list_commands`, `apps.run_command` `call`
 
-`apps.list_commands` returns `{ commands }` from `listMcpCommands()` (read-only). `apps.run_command` passes the command through `approvedCommand` (`src/lib/mcpCommands.ts`), then `agent.apps.runCommand`, and returns `{ task_id }`. It writes its own audit row (`apps.run_command`, target the app, the command and task id, or the refused text). In `DESTRUCTIVE_TOOLS` and `OPEN_WORLD_TOOLS`.
+`apps.list_commands` returns `{ limited, commands }` (read-only); `commands` is empty when there is no limit. `apps.run_command` passes the command through `allowedCommand` (`src/lib/mcpCommands.ts`), then `agent.apps.runCommand`, and returns `{ task_id }`. It writes its own audit row (`apps.run_command`, target the app, the command and task id, or the refused text). In `DESTRUCTIVE_TOOLS` and `OPEN_WORLD_TOOLS`.
 
 ### `apps.list_env_names` `call`
 

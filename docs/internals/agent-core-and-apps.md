@@ -252,7 +252,10 @@ Same lock, env-file and backup steps (`read_env`, `backup_then_write`). The name
 
 ## `agent/src/handlers/app_command.rs`
 
-`POST /apps/{name}/command` `{ command }`: runs one command in a Node app's source folder for the MCP tool `apps.run_command`. Whether a command is approved is decided by the panel (`src/lib/mcpCommands.ts`); this handler makes sure that whatever arrives is a plain command and never runs as root.
+`POST /apps/{name}/command` `{ command, shell }`: runs one command in a Node app's source folder for the MCP tool `apps.run_command`. Whether a command is approved is decided by the panel (`src/lib/mcpCommands.ts`); this handler makes sure that a listed command is a plain one and that nothing runs as root.
+
+- `Command`: what to run and how to treat it. `Command::listed` (`shell` false or missing) goes through `parse_command`. `Command::shell` (the panel's No limit mode) takes any text up to 8,000 bytes and runs it with `/bin/bash -c`. `install` and `clean` are set only when the whole text is one plain command, so `npm ci && npm run build` gets the app's env file; `build` is set when any part of the script installs or builds (`script_replaces_build`). `npm_config_yes=false` is not set for shell commands: there `npx` may download.
+- `Command::shown`: the first line, at most 200 characters, for error messages; the full text is logged once.
 
 - `parse_command`: at most 200 characters, words split on spaces, only letters, digits and `_@:./=,+%-`; the first word is a program name (an optional `./`, no `=`, no absolute path). No shell reads it, so `&&`, `|`, `$` and quotes are refused rather than passed on as text.
 - Refused: an unknown app (404), a Docker app, an app with no source folder, a server without an `apps` user (`apps_user`: uid or gid 0), and an app with a deploy, update, command or build recovery running (`refuse_if_app_task_running`).

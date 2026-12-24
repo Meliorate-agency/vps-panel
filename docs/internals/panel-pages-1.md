@@ -67,7 +67,7 @@ Styles for `McpCommandsForm`. Long commands wrap instead of being cut, so what i
 
 ## `src/app/(panel)/ai-agent/McpCommandsForm.tsx`
 
-The Commands tab of `/ai-agent`, anchor `#mcp-commands`: the commands AI agents may run. Add at the top, Edit and Remove per row, and Reset to defaults (asks first, shown only when the list differs). Every change is saved at once by its server action; errors come from there. Autocorrect and capitalisation are off on the inputs because phones would change the command.
+The Commands tab of `/ai-agent`, anchor `#mcp-commands`: the commands AI agents may run. A switch at the top chooses Limited (the default) or No limit; No limit asks first, hides the list and says what it opens up. While limited: add at the top, Edit and Remove per row, and Reset to defaults (asks first, shown only when the list differs). Every change is saved at once by its server action; errors come from there. Autocorrect and capitalisation are off on the inputs because phones would change the command.
 
 ## `src/app/(panel)/ai-agent/McpKeys.module.css`
 
