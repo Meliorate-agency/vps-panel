@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { agent, AgentError, type SiteMode, type SiteStatus } from "@/lib/agent";
 import { isSubdomainName } from "@/lib/domainName";
+import { changeAppPort, PortChangeError, type PortChange } from "@/lib/appPort";
 import { requireAdmin } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { config } from "@/lib/config";
@@ -536,11 +537,15 @@ export async function deleteSiteAction(domain: string): Promise<ActionResult> {
   return { ok: true };
 }
 
+export type RouteUpdateResult =
+  | ({ ok: true } & Partial<PortChange>)
+  | { ok: false; error: string; log?: string[] };
+
 export async function updateSiteRouteAction(
   domain: string,
-  _prev: ActionResult | null,
+  _prev: RouteUpdateResult | null,
   fd: FormData,
-): Promise<ActionResult> {
+): Promise<RouteUpdateResult> {
   const s = await requireAdmin();
   const mode = String(fd.get("mode") ?? "port");
   const issueSsl = fd.get("issue_ssl") === "on";
@@ -555,20 +560,34 @@ export async function updateSiteRouteAction(
   }
 
   const conn = db();
-  const row = conn
-    .prepare(`SELECT upstream_port FROM sites WHERE domain = ?`)
-    .get(domain) as { upstream_port: number | null } | undefined;
-  if (!row) return { ok: false, error: "site not found" };
+  if (!conn.prepare(`SELECT 1 FROM sites WHERE domain = ?`).get(domain)) {
+    return { ok: false, error: "site not found" };
+  }
 
   const boundApp = boundAppFor(domain);
-  if (
-    boundApp &&
-    (route.mode !== "port" || route.upstreamPort !== row.upstream_port)
-  ) {
+  if (boundApp && route.mode !== "port") {
     return {
       ok: false,
-      error: `${domain} is bound to app "${boundApp}" on port ${row.upstream_port} - change the app's domain on /apps/${boundApp} first, or keep the port.`,
+      error: `${domain} is the domain of app "${boundApp}", so it cannot show a folder - remove the domain on /apps/${boundApp} first.`,
     };
+  }
+
+  let moved: PortChange | null = null;
+  if (boundApp && route.upstreamPort !== null) {
+    try {
+      moved = await changeAppPort(s.userId, domain, route.upstreamPort);
+    } catch (e: unknown) {
+      return {
+        ok: false,
+        error: e instanceof Error ? e.message : String(e),
+        log: e instanceof PortChangeError && e.log.length > 0 ? e.log : undefined,
+      };
+    } finally {
+      revalidatePath("/apps");
+      revalidatePath(`/apps/${encodeURIComponent(boundApp)}`);
+      revalidatePath("/domains");
+      revalidatePath(`/domains/${encodeURIComponent(domain)}`);
+    }
   }
 
   let sslTaskId: string | null = null;
@@ -590,7 +609,11 @@ export async function updateSiteRouteAction(
       result: "error",
       message: msg,
     });
-    return { ok: false, error: msg };
+    return {
+      ok: false,
+      error: moved ? `${moved.message} The other settings were not saved: ${msg}` : msg,
+      log: moved?.log,
+    };
   }
   conn
     .prepare(
@@ -626,7 +649,7 @@ export async function updateSiteRouteAction(
   });
   revalidatePath("/domains");
   revalidatePath(`/domains/${encodeURIComponent(domain)}`);
-  return { ok: true };
+  return { ok: true, ...moved };
 }
 
 export async function renewSslAction(domain: string): Promise<ActionResult> {

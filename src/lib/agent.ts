@@ -278,7 +278,7 @@ export const agent = {
       }),
     setRouting: (
       name: string,
-      body: { subdomain: string | null; port: number | null },
+      body: { subdomain: string | null; port: number | null; port_change?: boolean },
     ) =>
       agentRequest<AppRoutingResp>({
         method: "PATCH",
@@ -1503,7 +1503,7 @@ export type CreateApp = {
 
 export type AppRoutingResp = {
   ok: boolean;
-  state: "assigned" | "unassigned";
+  state: "assigned" | "unassigned" | "stopped" | "kept";
   bound: boolean;
   log: string[];
 };
