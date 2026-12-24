@@ -375,6 +375,18 @@ Per-method notes (methods with no note here have none):
 - `SiteStatus.covered_by`: set when the name has no certificate of its own but the parent domain's certificate lists it as a SAN (`mail.<d>` or `www.<d>` riding on `<d>`).
 - `SiteListEntry.kind`: `"site"` = panel-managed, `"app"` = a panel-deployed app, `"panel-host"` = the panel UI vhost, `"external"` = a manual deploy. The UI shows the "Remove from agent" action only for `"site"` and `"external"`.
 
+## `src/lib/appPort.ts`
+
+### `changeAppPort`
+
+Changes the port of a domain that is bound to an app, keeping the `apps` row, the `sites` row, the unit and the vhost on the same port. Used by the domain page (`updateSiteRouteAction`) and MCP `sites.update`. Returns `null` when no app is bound or the app is already on that port (the caller then only updates the site).
+
+- Refused before anything is touched: ports below 1024, a quick-install service's port, a port recorded for another app (that app may be stopped, so the agent's in-use check would not see it).
+- Order: the vhost first, so nginx has accepted the new route before the app is stopped and the domain is down only while the app restarts. This step leaves SSL and Force www as they are (`issue_ssl: false` keeps the HTTPS the site has): a certificate task started here would block pointing the vhost back.
+- Then `agent.apps.setRouting` with `port_change`. `kept` (the app did not come up and is back on its old port) or an agent error points the vhost back and throws `PortChangeError`, whose `log` is the journal of the failed start.
+- `panel.db` is written only after both moved. Other port-mode sites that still point to the old port are named in `warning`; they are not bound to the app, so they are not changed.
+- Audited as `apps.port.set`.
+
 ## `src/lib/appRouting.ts`
 
 ### `applyAppRouting`

@@ -109,6 +109,15 @@ export default function DomainForm({ current, slots, unavailable, action, docker
           )}{" "}
           Only slots not
           bound to another app are listed.
+          {current && (
+            <>
+              {" "}To keep the domain and change only its port, open{" "}
+              <Link href={`/domains/${encodeURIComponent(current.domain)}`} className={styles.code}>
+                {current.domain}
+              </Link>
+              .
+            </>
+          )}
           {slots.length === 0 && !current && (
             <> No free slot right now - add a port-mode site first.</>
           )}

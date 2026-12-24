@@ -894,7 +894,9 @@ Rewrites the `ExecStart=` line of a panel-managed app's systemd unit, then `daem
 
 `SetRouting.subdomain`: the FQDN of the port-mode site to bind to, or null to take the app off its slot; must be given together with `port`. `SetRouting.port`: the site's `upstream_port`, what the app must listen on.
 
-`SetRoutingResp.state`: `"assigned"` or `"unassigned"`. `bound`: assign only, the app came up on the new port within the wait window. `log`: the journalctl tail (40 lines, after the reason) when `bound` is false, so the panel can show why.
+`SetRouting.port_change`: the app keeps its domain and only the port changes (default false).
+
+`SetRoutingResp.state`: `"assigned"`, `"unassigned"`, and with `port_change` also `"stopped"` (the app was not running: new port written, not started) or `"kept"` (it did not come up on the new port and is back on the old one; `bound` says whether it answers there). `bound`: assign only, the app came up on the new port within the wait window. `log`: the journalctl tail (40 lines, after the reason) when `bound` is false, so the panel can show why.
 
 `ROUTING_BIND_WAIT_SECS` is `45`, the same window `run_deploy` gives a fresh app: it covers compile-on-start and first-run migrations.
 
@@ -911,6 +913,8 @@ Moves a panel-managed app onto another routing slot (a port-mode site from `/dom
 - Unassign: `systemctl disable` and return `unassigned`.
 - Assign with a changed port: a Docker app's port is the host side of its `-p` publish, so its unit is rendered again (`docker_apps::write_unit`); the container keeps listening on its own port and `PORT` in its env file is the container's business. A Node app gets `write_unit_port` and `rewrite_env_file_port`. Then `daemon-reload`, and `enable --now`.
 - Verification: `docker_apps::verify_up` or `verify_app_up` with `ROUTING_BIND_WAIT_SECS`. If the app does not come up, the binding itself is what the operator asked for and stays; only the app is misbehaving (typically a start script with its own hard-coded `-p`). The journal goes back in `log` and the crash loop is ended: stopped AND disabled, so it does not return on reboot either.
+
+- With `port_change`: an app that was not running stays stopped. An app that answered on its old port and does not come up on the new one gets its unit and env file back as they were and is started again (`go_back_to_port`). One that did not answer on the old port either stays on the new port, stopped and disabled, as in an ordinary assign: the old port may be what was wrong.
 
 ### `ensure_has_slot`
 

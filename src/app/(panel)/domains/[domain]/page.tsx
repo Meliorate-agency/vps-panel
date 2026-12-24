@@ -358,8 +358,8 @@ function RoutingEditor({
           <Link href={`/apps/${encodeURIComponent(boundApp)}`} className={styles.code}>
             {boundApp}
           </Link>
-          . Port changes and &quot;Remove HTTP routing&quot; are refused while
-          it is bound - move or remove the domain on the app page first.
+          . Change the port here and the app moves with it. To remove the
+          routing, take the domain off on the app page first.
         </div>
       )}
       <div style={{ display: "flex", gap: 12, marginBottom: 14, flexWrap: "wrap" }}>
@@ -382,6 +382,7 @@ function RoutingEditor({
         initialFolderPath={site.folder_path}
         initialIssueSsl={site.ssl_requested === 1}
         initialForceWwwRedirect={site.force_www_redirect === 1}
+        boundApp={boundApp}
         action={updateSiteRouteAction.bind(null, site.domain)}
       />
       <div style={{ marginTop: 12 }}>

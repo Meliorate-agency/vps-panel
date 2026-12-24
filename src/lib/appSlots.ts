@@ -53,3 +53,7 @@ export function slotUnavailableReason(s: RoutingSlot, appName: string): string |
   if (s.boundTo && s.boundTo !== appName) return `app ${s.boundTo}`;
   return null;
 }
+
+export function serviceOnPort(port: number): string | null {
+  return SERVICE_BY_PORT.get(port) ?? null;
+}

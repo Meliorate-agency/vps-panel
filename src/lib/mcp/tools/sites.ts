@@ -1,5 +1,6 @@
 import "server-only";
 import { agent, type CreateSite, type CreateSiteResponse } from "@/lib/agent";
+import { boundAppOf, changeAppPort } from "@/lib/appPort";
 import { db } from "@/lib/db";
 import { pollSslTaskAndReconcile } from "@/lib/sslReconciler";
 import {
@@ -114,7 +115,8 @@ export const TOOLS: Tool[] = [
   {
     page: "Domains",
     name: "sites.update",
-    description: "Modify an existing site's routing mode/target and optionally re-issue SSL.",
+    description: 
+      "Modify an existing site's routing mode/target and optionally re-issue SSL. When the site is an app's domain and upstream_port changes, the app moves with it: PORT is rewritten and a running app is restarted (a stopped one stays stopped). If the app does not come up on the new port, app and domain go back to the old one and the call fails with the reason.",
     inputSchema: {
       type: "object",
       properties: {
@@ -131,17 +133,17 @@ export const TOOLS: Tool[] = [
     call: async (args) => {
       const domain = requireString(args, "domain");
       const route = routeArgs(args);
-      const bound = db().prepare(`SELECT name, port FROM apps WHERE subdomain = ?`).get(domain) as
-        | { name: string; port: number }
-        | undefined;
-      if (bound && (route.mode !== "port" || route.upstream_port !== bound.port)) {
+      const bound = boundAppOf(domain);
+      if (bound && route.mode !== "port") {
         throw new Error(
-          `${domain} is bound to app "${bound.name}" on port ${bound.port} - move the app with apps.set_domain first, or keep the port`,
+          `${domain} is the domain of app "${bound.name}", so it cannot show a folder - take the app off it with apps.set_domain first`,
         );
       }
+      const moved =
+        bound && route.upstream_port ? await changeAppPort(null, domain, route.upstream_port) : null;
       const resp = await agent.sites.update(domain, route);
       recordSite(domain, route, resp);
-      return resp;
+      return moved ? { ...resp, app: moved } : resp;
     },
   },
   {

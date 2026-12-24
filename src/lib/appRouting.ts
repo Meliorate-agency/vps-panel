@@ -68,7 +68,7 @@ export async function applyAppRouting(
   });
 
   return {
-    state: resp.state,
+    state: target ? "assigned" : "unassigned",
     domain: target?.domain ?? app.subdomain,
     port: target?.port ?? app.port,
     bound: resp.bound,

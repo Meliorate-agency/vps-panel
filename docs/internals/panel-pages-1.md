@@ -958,6 +958,7 @@ The agent re-normalises whatever the operator types on submit, so the worst case
 ### `EditRoutingForm`
 
 - `onSubmit`: submitted by hand rather than through `<form action>`. React resets a form after its action ran, and the Mode select (no default option) snapped to "Static folder" while the Upstream port field stayed on screen; the next Save then turned a reverse-proxy site into a static folder.
+- `boundApp`: the app this domain belongs to. Static folder is then not selectable, and a changed port turns Save into "Save & restart app" with a line on what happens.
 
 ## `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
 

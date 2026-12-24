@@ -2564,6 +2564,8 @@ pub async fn set_entrypoint(
 pub struct SetRouting {
     pub subdomain: Option<String>,
     pub port: Option<u16>,
+    #[serde(default)]
+    pub port_change: bool,
 }
 
 #[derive(Serialize)]
@@ -2616,6 +2618,10 @@ pub async fn set_routing(
     };
 
     let was_up = is_up(&unit).await;
+    let start = !req.port_change || was_up;
+    let served = req.port_change && was_up && port_answers(old_port).await;
+    let env_file = PathBuf::from(format!("/etc/vps-panel/apps/{name}.env"));
+    let old_env = tokio::fs::read(&env_file).await.ok();
     let _ = exec::run("systemctl", ["stop", &unit]).await;
 
     if let Some((_, port)) = &target {
@@ -2649,22 +2655,22 @@ pub async fn set_routing(
     };
 
     let docker = docker_apps::read_config(&name).await;
-    if port != old_port {
-        match &docker {
-            Some(spec) => docker_apps::write_unit(&name, port, spec).await?,
-            None => {
-                write_unit_port(&unit_path, &unit_body, port).await?;
-                rewrite_env_file_port(&state.config, &name, port).await?;
-            }
+    let mut up = match adopt_port(&state, &name, &unit, &unit_body, (old_port, port), docker.as_ref(), start).await {
+        Ok(()) if !start => {
+            return Ok(Json(SetRoutingResp {
+                ok: true,
+                state: "stopped".into(),
+                bound: false,
+                log: Vec::new(),
+            }))
         }
-        exec::run("systemctl", ["daemon-reload"]).await?;
-    }
-    app_systemctl(&["enable", "--now"], &unit).await?;
-
-    let up = match docker {
-        Some(_) => docker_apps::verify_up(&unit, port).await,
-        None => verify_app_up(&unit, port, Duration::from_secs(ROUTING_BIND_WAIT_SECS)).await,
+        Ok(()) => Ok(()),
+        Err(e) if req.port_change => Err(e.to_string()),
+        Err(e) => return Err(e),
     };
+    if up.is_ok() {
+        up = verify_routed(&unit, port, docker.is_some()).await;
+    }
     let bound = up.is_ok();
     let mut log = Vec::new();
     if let Err(reason) = up {
@@ -2677,6 +2683,22 @@ pub async fn set_routing(
         {
             log.extend(out.stdout.lines().map(str::to_string));
         }
+        if served {
+            let back = go_back_to_port(&state.config, &unit, &unit_path, &unit_body, &env_file, old_env.as_deref()).await;
+            let back = match back {
+                Ok(()) => verify_routed(&unit, old_port, docker.is_some()).await,
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(reason) = &back {
+                log.insert(1, format!("back on port {old_port}: {reason}"));
+            }
+            return Ok(Json(SetRoutingResp {
+                ok: true,
+                state: "kept".into(),
+                bound: back.is_ok(),
+                log,
+            }));
+        }
         let _ = exec::run("systemctl", ["disable", "--now", &unit]).await;
     }
 
@@ -2686,6 +2708,64 @@ pub async fn set_routing(
         bound,
         log,
     }))
+}
+
+async fn port_answers(port: u16) -> bool {
+    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+}
+
+async fn adopt_port(
+    state: &AppState,
+    name: &str,
+    unit: &str,
+    unit_body: &str,
+    (old_port, port): (u16, u16),
+    docker: Option<&docker_apps::DockerSpec>,
+    start: bool,
+) -> AgentResult<()> {
+    if port != old_port {
+        match docker {
+            Some(spec) => docker_apps::write_unit(name, port, spec).await?,
+            None => {
+                let unit_path = PathBuf::from(format!("/etc/systemd/system/{unit}"));
+                write_unit_port(&unit_path, unit_body, port).await?;
+                rewrite_env_file_port(&state.config, name, port).await?;
+            }
+        }
+        exec::run("systemctl", ["daemon-reload"]).await?;
+    }
+    if start {
+        app_systemctl(&["enable", "--now"], unit).await?;
+    }
+    Ok(())
+}
+
+async fn verify_routed(unit: &str, port: u16, docker: bool) -> Result<(), String> {
+    if docker {
+        docker_apps::verify_up(unit, port).await
+    } else {
+        verify_app_up(unit, port, Duration::from_secs(ROUTING_BIND_WAIT_SECS)).await
+    }
+}
+
+async fn go_back_to_port(
+    cfg: &crate::config::Config,
+    unit: &str,
+    unit_path: &std::path::Path,
+    unit_body: &str,
+    env_file: &std::path::Path,
+    old_env: Option<&[u8]>,
+) -> AgentResult<()> {
+    let _ = exec::run("systemctl", ["stop", unit]).await;
+    fs_atomic::write(unit_path, unit_body.as_bytes(), 0o644).await?;
+    if let Some(body) = old_env {
+        fs_atomic::write(env_file, body, 0o640).await?;
+        if cfg.apps_uid != 0 {
+            let _ = fs_atomic::chown_blocking(env_file, 0, cfg.apps_gid);
+        }
+    }
+    exec::run("systemctl", ["daemon-reload"]).await?;
+    app_systemctl(&["start"], unit).await
 }
 
 async fn ensure_has_slot(state: &AppState, name: &str) -> AgentResult<()> {

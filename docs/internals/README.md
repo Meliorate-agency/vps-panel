@@ -361,6 +361,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/accent.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/agent.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/agentEnv.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
+| `src/lib/appPort.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/appRouting.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/appRows.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/appSlots.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
