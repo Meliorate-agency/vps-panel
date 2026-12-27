@@ -7,20 +7,20 @@ When you change a file, update its section in the same change. A new file gets a
 ## Docs
 
 - [agent-core-and-apps.md](agent-core-and-apps.md): 14 files, from `agent/src/auth.rs` to `agent/src/handlers/apps/`
-- [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md): 6 files, from `agent/src/handlers/backups.rs` to `agent/src/handlers/dns_check.rs`
+- [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md): 9 files, from `agent/src/handlers/backups.rs` to `agent/src/handlers/dns_check.rs`
 - [agent-docker-files-firewall-network.md](agent-docker-files-firewall-network.md): 6 files, from `agent/src/handlers/docker_apps.rs` to `agent/src/handlers/logs.rs`
 - [agent-mail.md](agent-mail.md): 3 files, from `agent/src/handlers/mail.rs` to `agent/src/handlers/mail_check.rs`
 - [agent-mail-ip-nginx-panel-access.md](agent-mail-ip-nginx-panel-access.md): 6 files, from `agent/src/handlers/mail_ip.rs` to `agent/src/handlers/panel_access.rs`
 - [agent-postgres-privacy.md](agent-postgres-privacy.md): 3 files, from `agent/src/handlers/postgres.rs` to `agent/src/handlers/privacy_subject.rs`
 - [agent-quick-install-sites.md](agent-quick-install-sites.md): 4 files, from `agent/src/handlers/quick_install.rs` to `agent/src/handlers/sites.rs`
 - [agent-ssh-ssl-swap-system.md](agent-ssh-ssl-swap-system.md): 4 files, from `agent/src/handlers/ssh.rs` to `agent/src/handlers/system.rs`
-- [agent-services-and-runtime.md](agent-services-and-runtime.md): 9 files, from `agent/src/handlers/systemd.rs` to `agent/src/server_ip.rs`
+- [agent-services-and-runtime.md](agent-services-and-runtime.md): 10 files, from `agent/src/handlers/systemd.rs` to `agent/src/server_ip.rs`
 - [agent-snapshots.md](agent-snapshots.md): 12 files, from `agent/src/snapshot/archive.rs` to `agent/src/validate.rs`
-- [panel-pages-1.md](panel-pages-1.md): 72 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
+- [panel-pages-1.md](panel-pages-1.md): 77 files, from `next.config.ts` to `src/app/(panel)/domains/[domain]/Ipv6Card.tsx`
 - [panel-pages-2.md](panel-pages-2.md): 90 files, from `src/app/(panel)/domains/[domain]/NginxCustomCard.tsx` to `src/app/(panel)/ssh-keys/page.tsx`
 - [panel-pages-3-and-components.md](panel-pages-3-and-components.md): 63 files, from `src/app/(panel)/tasks/[id]/LiveTaskLog.tsx` to `src/components/StatusBadge/StatusBadge.module.css`
-- [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 43 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
-- [panel-lib-2.md](panel-lib-2.md): 37 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
+- [panel-components-and-lib-1.md](panel-components-and-lib-1.md): 44 files, from `src/components/Table/Table.module.css` to `src/lib/mcp/types.ts`
+- [panel-lib-2.md](panel-lib-2.md): 40 files, from `src/lib/mcpToken.ts` to `src/server-actions/appFolders.ts`
 - [server-reset.md](server-reset.md): 6 files, the server reset feature (agent handler, uninstall and backup helpers, panel lib, action and section)
 - [server-transfer.md](server-transfer.md): 4 files, the server transfer engine in the agent (`agent/src/transfer/`)
 - [panel-transfer.md](panel-transfer.md): 14 files, the server transfer screens, peer routes, background driver and MCP tools
@@ -45,6 +45,9 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/handlers/apps/names.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/apps/previous.rs` | [agent-core-and-apps.md](agent-core-and-apps.md) |
 | `agent/src/handlers/backups.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
+| `agent/src/handlers/backup_offsite.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
+| `agent/src/handlers/backup_schedule.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
+| `agent/src/handlers/backup_space.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
 | `agent/src/handlers/cron.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
 | `agent/src/handlers/databases.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
 | `agent/src/handlers/diag.rs` | [agent-backups-cron-databases-dns.md](agent-backups-cron-databases-dns.md) |
@@ -85,6 +88,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `agent/src/main.rs` | [agent-services-and-runtime.md](agent-services-and-runtime.md) |
 | `agent/src/nginx_template.rs` | [agent-services-and-runtime.md](agent-services-and-runtime.md) |
 | `agent/src/notify.rs` | [agent-services-and-runtime.md](agent-services-and-runtime.md) |
+| `agent/src/notify/agent_channel.rs` | [agent-services-and-runtime.md](agent-services-and-runtime.md) |
 | `agent/src/server_ip.rs` | [agent-services-and-runtime.md](agent-services-and-runtime.md) |
 | `agent/src/snapshot/archive.rs` | [agent-snapshots.md](agent-snapshots.md) |
 | `agent/src/snapshot/dumps.rs` | [agent-snapshots.md](agent-snapshots.md) |
@@ -154,6 +158,11 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/app/(panel)/audit/audit.module.css` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/audit/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/backups/BackupRunner.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/backups/OffsiteSection.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/backups/PasswordDialog.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/backups/PasswordNotice.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/backups/ScheduleSection.tsx` | [panel-pages-1.md](panel-pages-1.md) |
+| `src/app/(panel)/backups/backups.module.css` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/backups/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/cron/CronForm.tsx` | [panel-pages-1.md](panel-pages-1.md) |
 | `src/app/(panel)/cron/page.tsx` | [panel-pages-1.md](panel-pages-1.md) |
@@ -381,6 +390,7 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/mcp/tools/apps.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/appsDocker.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/backups.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
+| `src/lib/mcp/tools/backups.test.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/cron.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/dashboard.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
 | `src/lib/mcp/tools/domains.ts` | [panel-components-and-lib-1.md](panel-components-and-lib-1.md) |
@@ -404,6 +414,9 @@ When you change a file, update its section in the same change. A new file gets a
 | `src/lib/networks/store.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/networks/sync.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/notificationEvents.ts` | [panel-lib-2.md](panel-lib-2.md) |
+| `src/lib/backups.ts` | [panel-lib-2.md](panel-lib-2.md) |
+| `src/lib/backups.test.ts` | [panel-lib-2.md](panel-lib-2.md) |
+| `src/lib/confirmUser.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/nsPair.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/panelAccess.ts` | [panel-lib-2.md](panel-lib-2.md) |
 | `src/lib/panelAutoUpdate.ts` | [panel-lib-2.md](panel-lib-2.md) |

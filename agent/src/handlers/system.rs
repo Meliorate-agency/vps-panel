@@ -1325,7 +1325,7 @@ async fn self_update_exit_code() -> Option<i32> {
         .and_then(|s| s.trim().parse().ok())
 }
 
-async fn self_update_unit_active() -> bool {
+pub(crate) async fn self_update_unit_active() -> bool {
     exec::run(
         "systemctl",
         ["is-active", "--quiet", &format!("{SELF_UPDATE_UNIT}.service")],

@@ -62,7 +62,7 @@ const FLAGS: ResetFlag[] = [
   {
     key: "backups",
     title: "Backups",
-    hint: "Every snapshot in the restic backup repository (local or remote).",
+    hint: "Every snapshot in the restic backup repository (local or remote). A copy outside the server, if you set one up, stays.",
   },
   { key: "drive", title: "Drive", hint: "Every file and folder in Drive (/srv/drive)." },
   { key: "trash", title: "File trash", hint: "Empty the trash, including deleted mailboxes. Runs last." },

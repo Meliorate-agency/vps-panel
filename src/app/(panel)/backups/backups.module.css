@@ -1,0 +1,88 @@
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.toggle input {
+  width: 18px;
+  height: 18px;
+}
+
+.facts {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.fact {
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  gap: 10px;
+}
+
+.fact dt {
+  color: var(--text-dim);
+}
+
+.fact dd {
+  margin: 0;
+}
+
+.problem {
+  color: var(--danger);
+}
+
+.hint {
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 0 0 12px;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.password {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.stack {
+  display: grid;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.stack p,
+.stack ul {
+  margin: 0;
+}
+
+.stack ul {
+  padding-left: 18px;
+}
+
+@media (pointer: coarse), (max-width: 768px) {
+  .buttons button,
+  .area input:not([type="checkbox"]),
+  .area select {
+    min-height: 44px;
+  }
+
+  .fact {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+}

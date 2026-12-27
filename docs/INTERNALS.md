@@ -74,9 +74,9 @@ the doc that describes it. Read the matching doc before changing a file; this pa
 | `db.rs` | `panel.db` handle. |
 | `ipc/tasks.rs` | Task tracker. |
 | `nginx_template.rs`, `systemd_template.rs` | Renderers for vhosts and units. |
-| `notify.rs` | Email and webhook notifications. |
+| `notify.rs`, `notify/agent_channel.rs` | Email, webhook and Telegram notifications; the agent webhook with its outbox. |
 | `server_ip.rs` | The server's own addresses and private range checks. |
-| `handlers/*` | One module per feature (apps, app_git, docker_apps, app_update_queue, sites, redirects, ssl, dns, dns_check, mail, mail_aliases, mail_check, mail_ip, mail_log, databases, postgres, backups, files, firewall, ssh, terminal, cron, system, systemd, logs, diag, health, hostname, ipv6, nginx, nginx_custom, panel_access, privacy, privacy_subject, quick_install, server_reset, server_snapshots, swap, tailscale, tasks). `mail_schema.sql` and `pdns_schema.sql` are the mail and PowerDNS schemas. |
+| `handlers/*` | One module per feature (apps, app_git, docker_apps, app_update_queue, sites, redirects, ssl, dns, dns_check, mail, mail_aliases, mail_check, mail_ip, mail_log, databases, postgres, backups, backup_schedule, backup_offsite, backup_space, files, firewall, ssh, terminal, cron, system, systemd, logs, diag, health, hostname, ipv6, nginx, nginx_custom, panel_access, privacy, privacy_subject, quick_install, server_reset, server_snapshots, swap, tailscale, tasks). `mail_schema.sql` and `pdns_schema.sql` are the mail and PowerDNS schemas. |
 | `snapshot/*` | Whole-server snapshot export, import, merge and pull. |
 
 ## Panel request path
@@ -200,7 +200,8 @@ out of the read-only set are in SECURITY.md ("MCP server"). What the code adds:
   tools and `IDEMPOTENT_TOOLS`; `openWorldHint` from `OPEN_WORLD_TOOLS`. A read token sees and calls
   only read-only tools.
 - **Never on MCP**, on purpose: creating a cron job (it runs as root, so it is remote code execution;
-  `src/lib/mcp/tools/cron.ts`), a backup run with custom `paths` (`src/lib/mcp/tools/backups.ts`), SSH
+  `src/lib/mcp/tools/cron.ts`), a backup run with custom `paths`, how many backups are kept, the copy
+  outside the server and the backup password (`src/lib/mcp/tools/backups.ts`), SSH
   key and config writes (`src/lib/mcp/tools/ssh.ts`) and restarting or stopping system services
   (`src/lib/mcp/tools/services.ts`).
 
@@ -296,6 +297,11 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   Database dumps go to the root-only `/var/backups/vps-panel-db-dumps`; `panel.db` is copied with
   `VACUUM INTO` so the copy is consistent while the panel writes. Listing uses `--no-lock`; a run first
   clears stale locks with `restic unlock`; `forget` groups by host.
+- Automatic backups (`handlers/backup_schedule.rs`) are off by default. One loop looks every minute: settings
+  `backups.schedule` (what was chosen) and `backups.state` (when a time was last handled, the last result).
+  One missed time or many are one backup. It starts nothing beside another task or a panel update.
+- The copy outside the server (`handlers/backup_offsite.rs`) is no task: it resumes by itself, so updates do
+  not wait for it. `backups::REPOSITORY` keeps it and backups apart, and a starting backup stops it.
 
 ### Apps, Git and builds
 
@@ -436,7 +442,8 @@ SECURITY.md covers process isolation, app isolation, Docker publishing, the netw
   formats; erasing a person from logs writes a cleaned copy and swaps it in with `RENAME_EXCHANGE`, then
   sends USR1 to nginx so it reopens its logs; the searched value is never passed to a shell.
 - `agent/src/notify.rs`: SMTP and webhook secrets reach `curl` through a config on stdin (`-K -`) or a
-  temporary config file, never on argv. `notify_state` keys each condition so a repeat is not sent
+  temporary config file, never on argv. An agent webhook message waits in `notify_outbox` with its
+  idempotency key until it is delivered, so it survives a restart. `notify_state` keys each condition so a repeat is not sent
   twice.
 
 ### Snapshots and My Networks

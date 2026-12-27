@@ -690,6 +690,7 @@ A rule line from `ufw show added` (`ufw allow 8080/tcp comment 'x'`) as argument
 - Swap, when this server has none (`/proc/swaps` has only its header): the size of the old server's first swap (third field, KiB, divided by 1024 for MB) and its swappiness (default 60), through `swap::set`, then `wait_task`. A refusal is a note.
 - The MCP token (AI agents), if the old server had one in its `.env`: written with `set_env_key`; a failure is a note. Left alone when the snapshot has named MCP keys, which come with `merge_panel_part_b`.
 - Always a note: Settings > Panel access is this server's own, so the old server's allowed addresses must be entered again if they were used.
+- Always a note: automatic backups and the copy outside the server are not taken over; turn them on again here if they were used.
 
 ### `wait_task`
 
@@ -856,7 +857,7 @@ Folding an imported server's records into this one: panel.db, the PowerDNS and m
 
 ### `KEEP_SETTINGS`
 
-Settings that belong to this machine, not to the server being moved: kept from this panel whatever the snapshot says. `ipv6.address`, `ipv6.migrated`, `panel.setup_complete`, `panel.setup_step`, and `panel.access_allowlist` / `panel.ip_allowlist`: those two are applied by the import itself, only when the importing browser stays allowed (or the operator would lock themselves out). Settings under `networks.%` are also kept in part A (see `NETWORK_TABLES`).
+Settings that belong to this machine, not to the server being moved: kept from this panel whatever the snapshot says. `ipv6.address`, `ipv6.migrated`, `panel.setup_complete`, `panel.setup_step`, and `panel.access_allowlist` / `panel.ip_allowlist`: those two are applied by the import itself, only when the importing browser stays allowed (or the operator would lock themselves out). `backups.schedule`, `backups.state` and `backups.copy` too: this server has a repository and a place outside the server of its own. Settings under `networks.%` are also kept in part A (see `NETWORK_TABLES`).
 
 ### `NETWORK_TABLES`
 
@@ -967,7 +968,7 @@ What is true of this server, gathered before planning (so planning itself touche
 In order:
 
 - `config`, "Panel and service settings":
-  - `/etc/vps-panel` except `.env`, `agent.token`, `backup.key`: certificates, app env files, the ACME account. Never the per-install secrets: the importing panel keeps its own.
+  - `/etc/vps-panel` except `.env`, `agent.token`, `backup.key`, `backup-offsite.json`: certificates, app env files, the ACME account. Never the per-install secrets: the importing panel keeps its own.
   - `/etc/nginx`: only `sites-available`, `sites-enabled`, `vps-redirects`, `vps-panel-access.conf`.
   - `/etc/systemd/system` with prefix `vps-app-` or `mariadb.service.d`: the apps' units and their drop-ins, MariaDB's Docker bridge drop-in; not the provider's own units.
   - `/etc/postfix`, `/etc/dovecot`, `/etc/rspamd`, `/etc/powerdns`, `/var/lib/rspamd/dkim` whole.
@@ -1006,7 +1007,7 @@ Apparent size and file count of one section: bytes of regular files; folders, fi
 ### Tests
 
 - `drive_only_when_asked`: the `drive` section exists only with `include_drive`.
-- `secrets_and_machine_identity_are_never_planned`: no root under `/var/lib/tailscale` or `/etc/ssh/ssh_host*`, nor `/etc/ssh` itself or `/etc/shadow`; `/etc/vps-panel` never takes `.env`, `agent.token`, `backup.key` but takes `certs`; `/etc/systemd/system` takes `vps-app-shop.service` and its `.d` folder but not `ssh.service` or `multi-user.target.wants`.
+- `secrets_and_machine_identity_are_never_planned`: no root under `/var/lib/tailscale` or `/etc/ssh/ssh_host*`, nor `/etc/ssh` itself or `/etc/shadow`; `/etc/vps-panel` never takes `.env`, `agent.token`, `backup.key`, `backup-offsite.json` but takes `certs`; `/etc/systemd/system` takes `vps-app-shop.service` and its `.d` folder but not `ssh.service` or `multi-user.target.wants`.
 - `walk_follows_filters_excludes_and_order`: the `Except` filter drops `skipme`; `.next/cache` is excluded; `node_modules` is kept; `app.db` comes before `app.db-wal`; links are reported; the estimate is 5 bytes (`index.js` 2, `app.db` 2, `app.db-wal` 1).
 
 ## `agent/src/snapshot/pull.rs`

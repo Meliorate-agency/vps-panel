@@ -74,6 +74,7 @@ pub fn plan_sections(facts: &Facts, opts: &PlanOptions) -> Vec<Section> {
                         ".env",
                         "agent.token",
                         "backup.key",
+                        "backup-offsite.json",
                         "installed-commit",
                         "installed-commit.pending",
                         "failed-update",
@@ -337,7 +338,7 @@ mod tests {
             assert!(p != "/etc/shadow", "{p}");
         }
         let vps = roots.iter().find(|r| r.path == Path::new("/etc/vps-panel")).unwrap();
-        for secret in [".env", "agent.token", "backup.key"] {
+        for secret in [".env", "agent.token", "backup.key", "backup-offsite.json"] {
             assert!(!vps.children.keeps(secret), "{secret}");
         }
         assert!(vps.children.keeps("certs"));

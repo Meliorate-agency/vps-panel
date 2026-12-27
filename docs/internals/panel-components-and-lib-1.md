@@ -857,7 +857,11 @@ The Docker settings `apps.create` sends, or `undefined` when nothing changes the
 
 ## `src/lib/mcp/tools/backups.ts`
 
-The MCP tools of the Backups page: `backups.list` (restic snapshots) and `backups.run`.
+The MCP tools of the Backups page: `backups.list` (restic snapshots), `backups.run`, `backups.status` (read-only: schedule, last result, state of the copy, without its address) and `backups.set_schedule`.
+
+### `backups.set_schedule`, `scheduleChange`
+
+On or off, interval, time and weekday, like the privacy settings an agent with a full key may change. SECURITY: how many backups are kept, the copy outside the server and the backup password are not arguments: with them a key could remove old backups or send them away. Tested in `backups.test.ts`.
 
 ### `backups.run`
 

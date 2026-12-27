@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+pub mod agent_channel;
+
 static HOST: OnceLock<String> = OnceLock::new();
 
 pub fn init(panel_host: &str) {
@@ -89,6 +91,7 @@ fn describe_task(kind: &str) -> String {
         ("ssl.renew", d) => format!("Certificate renewal for {d}"),
         ("sites.ssl", d) => format!("Certificate for {d}"),
         ("mail.ssl", d) => format!("Mail certificate for mail.{d}"),
+        ("backups.run", "auto") => "Automatic backup".to_string(),
         ("backups.run", _) => "Backup".to_string(),
         ("backups.restore", s) => format!("Restore of snapshot {s}"),
         ("apps.create", a) => format!("Deploy of the app {a}"),
@@ -112,6 +115,10 @@ fn reported(kind: &str) -> bool {
 
 fn retried_daily(kind: &str) -> bool {
     kind.starts_with("ssl.renew:") || kind.starts_with("mail.ssl:")
+}
+
+fn reported_once(kind: &str) -> bool {
+    retried_daily(kind) || kind == crate::handlers::backups::AUTO_KIND
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +422,7 @@ fn check_channel(ch: &Channel) -> Result<(), String> {
                 Ok(())
             }
         }
+        agent_channel::CHANNEL => agent_channel::check(ch),
         other => Err(format!("unknown channel {other}")),
     }
 }
@@ -464,6 +472,7 @@ async fn attempt(ch: &Channel, from: Option<&str>, msg: &Message) -> Attempt {
         match ch.channel.as_str() {
             "email" => send_email(ch.target.trim(), from, msg).await,
             "telegram" => send_telegram(ch, msg).await,
+            agent_channel::CHANNEL => agent_channel::send_test(ch, msg).await,
             _ => send_webhook(ch, msg).await,
         }
     };
@@ -645,6 +654,13 @@ fn send(db: &PanelDb, key: Option<String>, msg: Message) {
         for ch in channels {
             let (db, msg, from, key) = (db.clone(), msg.clone(), from.clone(), key.clone());
             sending.spawn(async move {
+                if let (agent_channel::CHANNEL, Some(id)) = (ch.channel.as_str(), ch.id) {
+                    let waits = agent_channel::enqueue(&db, id, &msg, ch.with_detail());
+                    if let (Ok(()), Some((key, _))) = (&waits, &key) {
+                        let _ = db.with(|conn| sent(conn, key));
+                    }
+                    return waits.is_ok();
+                }
                 let result = deliver(&ch, from.as_deref(), &msg, RETRY_DELAYS).await;
                 if let Err(e) = &result {
                     tracing::warn!(channel = %ch.channel, event = msg.event, error = %e, "notification not delivered");
@@ -732,7 +748,8 @@ pub fn ensure_schema(db: &PanelDb) -> AgentResult<()> {
                 value     TEXT
             );
             UPDATE notify_state SET reported = 0, value = NULL WHERE reported = 1 AND value LIKE 'sending:%';",
-        )
+        )?;
+        conn.execute_batch(agent_channel::SCHEMA)
     })
 }
 
@@ -881,6 +898,11 @@ fn task_message(kind: &str, id: &str, log_tail: &str) -> Message {
             " The panel tries again every day; you hear about it again once it has worked \
              and fails anew, or when the certificate is close to expiry.",
         );
+    } else if reported_once(kind) {
+        body.push_str(
+            " The Backups page says why and when the next one runs. You hear about this again once a \
+             backup has worked and one fails anew.",
+        );
     }
     Message::new(event_for_task(kind), format!("{what} failed"), body)
         .look("Tasks", format!("/tasks/{id}"))
@@ -891,7 +913,7 @@ pub fn task_failed(db: &PanelDb, kind: &str, id: &str, log_tail: &str) {
     if !reported(kind) {
         return;
     }
-    if retried_daily(kind) {
+    if reported_once(kind) {
         match db.with(|conn| mark_once(conn, &format!("task:{kind}"), Utc::now())) {
             Ok(false) => return,
             Ok(true) | Err(_) => {}
@@ -903,7 +925,7 @@ pub fn task_failed(db: &PanelDb, kind: &str, id: &str, log_tail: &str) {
 }
 
 pub fn task_succeeded(db: &PanelDb, kind: &str) {
-    if retried_daily(kind) {
+    if reported_once(kind) {
         let _ = db.with(|conn| unmark(conn, &format!("task:{kind}")));
     }
 }
@@ -926,7 +948,7 @@ pub fn interrupted_tasks(db: &PanelDb) {
 
 fn interrupted_messages(rows: &[(String, String)]) -> Vec<Message> {
     let mut by_event: BTreeMap<&'static str, Vec<&(String, String)>> = BTreeMap::new();
-    for row in rows.iter().filter(|r| reported(&r.1)) {
+    for row in rows.iter().filter(|r| reported(&r.1) && r.1 != crate::handlers::backups::AUTO_KIND) {
         by_event.entry(event_for_task(&row.1)).or_default().push(row);
     }
     by_event
@@ -984,17 +1006,36 @@ pub fn self_update_failed(db: &PanelDb, task_id: &str, log: &str) {
     );
 }
 
-pub fn backup_stale(db: &PanelDb, key: &str, days: i64) {
+pub fn backup_overdue(db: &PanelDb, key: &str, every: &str, since: DateTime<Utc>) {
     problem(
         db,
         key,
         Message::new(
             "backup.fail",
-            format!("The newest backup is {days} days old"),
+            "No automatic backup finished in time",
             format!(
-                "The newest backup of {} is {days} days old, and no newer one was made. \
-                 Run a backup on the Backups page if this server's files and databases have to be \
-                 recoverable. You hear about this again only after a newer backup has also aged.",
+                "Automatic backups of {} are on ({every}), and none has finished since {}. The Backups \
+                 page shows what the last one said. You hear about this again only after a backup has \
+                 finished and the ones after it are late.",
+                host(),
+                fmt_time(since)
+            ),
+        )
+        .look("Backups", "/backups"),
+    );
+}
+
+pub fn backup_not_copied(db: &PanelDb, key: &str, why: &str) {
+    problem(
+        db,
+        key,
+        Message::new(
+            "backup.fail",
+            "A backup was not copied outside the server",
+            format!(
+                "The newest backup of {} could not be copied outside the server. {why} The backup on the \
+                 server itself is fine, and the panel tries the copy again by itself. You hear about this \
+                 again once a copy has worked and one fails anew.",
                 host()
             ),
         )
@@ -1714,6 +1755,22 @@ fn test_message() -> Message {
         "Log lines",
         "A real notification puts the last lines of the task log or the service's journal here.",
     )
+}
+
+pub async fn check(Json(req): Json<TestReq>) -> AgentResult<Json<OkResponse>> {
+    let ch = Channel {
+        id: None,
+        channel: req.channel,
+        target: req.target,
+        events: String::new(),
+        secret: req.secret,
+        log_lines: false,
+    };
+    check_channel(&ch).map_err(AgentError::Invalid)?;
+    if ch.channel == agent_channel::CHANNEL {
+        agent_channel::check_reachable(&ch).await.map_err(AgentError::Invalid)?;
+    }
+    Ok(Json(OkResponse::default()))
 }
 
 pub async fn test(

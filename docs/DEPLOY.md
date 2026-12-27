@@ -79,7 +79,29 @@ Stops both services and `vps-panel.socket`, removes the systemd units, the panel
 
 ## Backups
 
-On the Backups page. The restic repository is `/var/backups/vps-panel`, on the same server: copy it somewhere else yourself until off-server destinations are supported. Backups run only when you start one; the page and the notifications say when the newest one is 3 days old or more. When a database dump fails, the backup ends as failed and no older backup is removed.
+On the Backups page. The restic repository is `/var/backups/vps-panel`, on the same server. When a database dump fails, the backup ends as failed and no older backup is removed.
+
+- **Run backup now** always works. **Automatic backups** are off until you turn them on: every 6 or 12 hours, every day or every week, at a time in the panel's time zone. A server that was down catches up with one backup. An automatic backup waits while another task runs, and a failed one is tried twice more, an hour apart.
+- **What is kept**: 7 daily, 4 weekly and 6 monthly backups (with a 6- or 12-hour interval also the newest 4 or 2), or only the newest ones, at least 3.
+- **Notifications**: with automatic backups on you hear about a failed one, and about none finishing in time. With them off, nothing is said about the age of the newest backup.
+- **Disk space**: a backup does not start with less than 5% of the disk free (at least 1 GiB, at most 2 GiB), and stops when half of that is left. What it had written is removed again.
+
+### A copy outside the server
+
+Optional, off by default: Backups > Copy outside this server. It works with any S3-compatible storage. Create a bucket and a key that may read, write and delete in it, and use one folder per server. After every complete backup the newest one is copied there, encrypted with the same backup password, and the folder keeps as many backups as the server does. A copy that fails is tried again after 10 minutes, 1 hour, 6 hours and then daily. A copy in progress stops when a backup starts and goes on afterwards.
+
+**If the server is lost, you need three things that you kept somewhere else**: the backup password (Backups > Show the backup password), the address, bucket and folder, and a working access key and secret key. On any Linux computer with [restic](https://restic.net) installed:
+
+```bash
+export RESTIC_REPOSITORY='s3:https://s3.example.com/my-bucket/my-server'
+export RESTIC_PASSWORD='the backup password'
+export AWS_ACCESS_KEY_ID='the access key'
+export AWS_SECRET_ACCESS_KEY='the secret key'
+restic snapshots
+restic restore latest --target ./restored
+```
+
+The database dumps are then in `restored/var/backups/vps-panel-db-dumps`. If your provider names a region, also set `AWS_DEFAULT_REGION`. Try this once before you need it.
 
 ## Manual recovery
 

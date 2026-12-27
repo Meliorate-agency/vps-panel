@@ -3,22 +3,26 @@ import { agent } from "@/lib/agent";
 import Table from "@/components/Table/Table";
 import styles from "@/components/page.module.css";
 import { runBackupAction } from "@/server-actions/backups";
+import { when } from "@/lib/backups";
+import { needsTotp } from "@/lib/confirmUser";
+import { getPanelTimezone } from "@/lib/audit";
 import BackupRunner from "./BackupRunner";
+import OffsiteSection from "./OffsiteSection";
+import PasswordNotice from "./PasswordNotice";
+import ScheduleSection from "./ScheduleSection";
 import { requireSession } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
-const STALE_AFTER_DAYS = 3;
-
-function ageInDays(times: string[]): number | null {
-  const newest = Math.max(...times.map((t) => Date.parse(t)).filter((t) => Number.isFinite(t)));
-  return Number.isFinite(newest) ? Math.floor((Date.now() - newest) / 86_400_000) : null;
-}
-
 export default async function BackupsPage() {
-  await requireSession();
-  const backups = await agent.backups.list().catch(() => null);
-  const age = backups ? ageInDays(backups.map((b) => b.time)) : null;
+  const s = await requireSession();
+  const [backups, status] = await Promise.all([
+    agent.backups.list().catch(() => null),
+    agent.backups.status().catch(() => null),
+  ]);
+  const canManage = s.role === "admin";
+  const totpRequired = needsTotp(s.userId);
+  const timeZone = status?.time_zone ?? getPanelTimezone();
   return (
     <div>
       <div className={styles.head}>
@@ -36,9 +40,8 @@ export default async function BackupsPage() {
       <div className={styles.muted} style={{ fontSize: 13, marginBottom: 12 }}>
         Each backup holds the apps, the static website folders, Drive, mailboxes and their DKIM keys, the
         panel&apos;s settings and a dump of every database.
-        Older ones are thinned out on their own (7 daily, 4 weekly, 6 monthly are kept). They are stored
-        on this server, so they do not help if the server itself is lost. To move the whole server to
-        another one, use <Link href="/server-snapshots">Server snapshots</Link>.
+        Older ones are thinned out on their own{status?.enabled ? "" : " (7 daily, 4 weekly, 6 monthly are kept)"}.
+        To move the whole server to another one, use <Link href="/server-snapshots">Server snapshots</Link>.
       </div>
 
       <div
@@ -59,22 +62,28 @@ export default async function BackupsPage() {
         encrypted backups themselves. If this server is lost, nobody can open the backups
         without a copy kept somewhere else, such as your password manager. As root on the
         server: <span className={styles.code}>grep ^RESTIC_PASSWORD= /etc/vps-panel/.env</span>
+        {canManage && <PasswordNotice offsite={!!status?.offsite.enabled} totpRequired={totpRequired} />}
       </div>
 
-      {age !== null && age >= STALE_AFTER_DAYS && (
-        <div
-          role="status"
-          style={{
-            marginBottom: 16,
-            padding: "10px 12px",
-            background: "rgba(255, 196, 0, 0.08)",
-            border: "1px solid rgba(255, 196, 0, 0.28)",
-            borderRadius: 6,
-            fontSize: 13,
-          }}
-        >
-          <strong>The newest backup is {age} days old.</strong> Changes made since then are in no
-          backup. Backups are not made on a schedule: run one here when you need a fresh copy.
+      {status ? (
+        <>
+          <ScheduleSection
+            key={[status.enabled, status.every, status.time, status.weekday, status.keep].join()}
+            status={status}
+            canManage={canManage}
+          />
+          {status.offsite.available && (
+            <OffsiteSection
+              offsite={status.offsite}
+              timeZone={timeZone}
+              canManage={canManage}
+              totpRequired={totpRequired}
+            />
+          )}
+        </>
+      ) : (
+        <div role="alert" className={styles.error}>
+          The settings for automatic backups could not be read. Reload the page in a moment.
         </div>
       )}
 
@@ -94,7 +103,12 @@ export default async function BackupsPage() {
           ]}
           rows={backups.map((s) => ({
             id: <span className={styles.code}>{s.id}</span>,
-            time: <span className={styles.muted}>{s.time}</span>,
+            time: (
+              <span className={styles.muted}>
+                {when(s.time, timeZone)}
+                {s.incomplete && " (without a complete copy of the databases)"}
+              </span>
+            ),
             paths: <span className={styles.code}>{s.paths.join(", ")}</span>,
             host: s.hostname,
           }))}

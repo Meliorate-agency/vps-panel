@@ -3,7 +3,11 @@ export const NOTIFICATION_EVENTS = [
     id: "ssl.fail",
     label: "SSL: a certificate order or renewal failed, or a certificate in use expires within 14 days",
   },
-  { id: "backup.fail", label: "Backup: a backup or restore failed, or the newest backup is more than 3 days old" },
+  {
+    id: "backup.fail",
+    label:
+      "Backup: a backup, a restore or a copy outside the server failed, or automatic backups are on and none finished in time",
+  },
   { id: "deploy.fail", label: "Apps: a deploy, update or build recovery failed" },
   {
     id: "task.fail",

@@ -89,7 +89,8 @@ export default async function NotificationsPage() {
             and, for services, disks and the mail queue, once when it is fine again. Every
             message says what failed, on which server, since when and where to look in the
             panel. Webhooks get JSON (Slack and Discord webhook URLs work as is); Telegram
-            messages come from your own bot. Send test goes out the way a real message does.
+            messages come from your own bot; a Human2Human agent is woken with a short
+            instruction and the details of the alert. Send test goes out the way a real message does.
           </div>
           <div className={styles.subtitle}>
             Email goes out through this server&apos;s Postfix: when Postfix itself is down, or
@@ -125,7 +126,7 @@ export default async function NotificationsPage() {
         ]}
         rowKey={(_r, i) => rows[i].id}
         rows={rows.map((r) => ({
-          channel: <strong>{r.channel}</strong>,
+          channel: <strong>{r.channel === "agent" ? "Human2Human agent" : r.channel}</strong>,
           target:
             r.channel === "telegram" ? (
               <span>
@@ -190,6 +191,8 @@ export default async function NotificationsPage() {
                     messages from this server.
                     {r.channel === "telegram" &&
                       " The saved bot token is deleted too: you need it again to add this channel back."}
+                    {r.channel === "agent" &&
+                      " The saved secret is deleted too, with the messages that still wait: you need the secret again to add this agent back."}
                   </p>
                 }
               />

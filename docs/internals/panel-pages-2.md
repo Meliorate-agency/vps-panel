@@ -504,6 +504,7 @@ Checks the session itself (see the note at the top).
 ### `NotificationForm`
 
 - A refused add keeps the fields; an added one clears them, while the channel stays on the last pick.
+- "Human2Human agent" (channel `agent`) takes a webhook address and its secret.
 - The `log_lines` checkbox is keyed on the channel: switching the channel starts it from off again.
 
 ## `src/app/(panel)/notifications/TestButton.tsx`
@@ -526,7 +527,7 @@ The last delivery to a channel, as the agent recorded it ("Nothing sent yet" whe
 
 - Admins only: a webhook URL is a credential (whoever has it can post to the channel), and the rows carry the Telegram bot tokens, so like the logs this page is not for other roles.
 - `rowKey={(_r, i) => rows[i].id}`: each row's Send test keeps its answer; keyed by channel id so the answer stays on its row when a channel is added above or removed.
-- Remove asks first (`ConfirmDeleteButton`), and says for Telegram that the bot token goes too.
+- Remove asks first (`ConfirmDeleteButton`), and says for Telegram that the bot token goes too, and for an agent the secret and the waiting messages.
 - A Telegram row shows "via bot <id>" from `r.secret.split(":")[0]`: the part before `:` is the bot's public ID, not the secret.
 
 ## `src/app/(panel)/redirects/EditRedirectRow.tsx`

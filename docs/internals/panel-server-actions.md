@@ -190,10 +190,12 @@ Validation: required, no whitespace, an `@` that is neither first nor last, at m
 
 ## `src/server-actions/backups.ts`
 
-Manual backup run and restore.
+Backups: run, restore, schedule, the copy outside the server and the backup password.
 
 - `runBackupAction`: returns the agent's refusal (e.g. a backup already running) as `{ ok: false, error }` instead of throwing it into the page's error screen. The message is `agentErrorMessage(e)` with a leading `conflict: ` or `invalid input: ` stripped.
 - `restoreBackupAction(snapshot, target)`: like `runBackupAction`, returns the refusal instead of throwing it. Audit target `<snapshot>-><target>`.
+- `saveScheduleAction`, `testOffsiteAction`, `saveOffsiteAction`, `turnOffOffsiteAction`: admin only, checked by the agent, audited without the keys, errors as plain sentences (`plainError`).
+- `showBackupPasswordAction(password, totp)`: `confirmUser` first (its own rate limit bucket `backup-password`), audited each time.
 
 ## `src/server-actions/cron.ts`
 
@@ -544,7 +546,7 @@ Owner only. Every member is told right away and drops the network when the signe
 
 ## `src/server-actions/notifications.ts`
 
-Notification channels (email, webhook, Telegram) stored in the panel's `notifications` table; the agent sends them.
+Notification channels (email, webhook, Telegram, agent webhook) stored in the panel's `notifications` table; the agent sends them.
 
 ### `EMAIL_RE`, `CHAT_ID_RE`, `BOT_TOKEN_RE`, `validTarget`
 
@@ -555,7 +557,7 @@ Notification channels (email, webhook, Telegram) stored in the panel's `notifica
 
 ### `addNotificationAction`
 
-Channel is `email`, `webhook` or `telegram`; events are filtered to the ids in `NOTIFICATION_EVENTS` and stored comma separated. Telegram needs a bot token in `secret` ("the bot token looks like 123456789:AAH... (from @BotFather)").
+Channel is `email`, `webhook`, `telegram` or `agent` (an agent webhook: https address and secret, checked by the agent's `/notifications/check` before it is saved); events are filtered to the ids in `NOTIFICATION_EVENTS` and stored comma separated. Telegram needs a bot token in `secret` ("the bot token looks like 123456789:AAH... (from @BotFather)").
 
 `log_lines`: email is sent from this server, which keeps the logs anyway, so an email channel always gets the log lines of a failure (1). A webhook or a Telegram chat is somewhere else: log lines (which can hold email and IP addresses) go there only when the form's checkbox asked for them.
 

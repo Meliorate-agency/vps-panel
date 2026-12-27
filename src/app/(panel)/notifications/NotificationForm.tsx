@@ -33,6 +33,7 @@ export default function NotificationForm({
             <option value="email">email</option>
             <option value="webhook">webhook</option>
             <option value="telegram">telegram</option>
+            <option value="agent">Human2Human agent</option>
           </select>
         </label>
         {channel === "telegram" ? (
@@ -59,6 +60,24 @@ export default function NotificationForm({
               />
             </label>
           </>
+        ) : channel === "agent" ? (
+          <>
+            <label className={styles.field}>
+              Webhook address
+              <input
+                name="target"
+                className={styles.input}
+                required
+                inputMode="url"
+                autoComplete="off"
+                placeholder="https://..."
+              />
+            </label>
+            <label className={styles.field}>
+              Webhook secret
+              <input name="secret" type="password" autoComplete="off" className={styles.input} required />
+            </label>
+          </>
         ) : (
           <label className={styles.field}>
             Target
@@ -76,6 +95,13 @@ export default function NotificationForm({
           Make a bot with @BotFather, then open it in Telegram and press Start: a bot can only
           message people who started it. Your numeric user ID comes from @userinfobot. Only
           that ID gets the messages.
+        </div>
+      )}
+      {channel === "agent" && (
+        <div className={styles.muted} style={{ fontSize: 12, margin: "-4px 0 12px" }}>
+          An alert wakes the agent directly, and it can look into the problem with the tools you gave it. Make a
+          webhook for the agent in Human2Human, then copy its address and secret here. Any other service that takes
+          the same kind of message works too. A message that cannot be delivered is tried again for a day.
         </div>
       )}
       {channel !== "email" && (

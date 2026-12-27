@@ -24,6 +24,7 @@ askama.workspace = true
 nix.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 rand.workspace = true
 sha2.workspace = true
 sha-crypt.workspace = true

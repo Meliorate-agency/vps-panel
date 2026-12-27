@@ -4,11 +4,7 @@ import { revalidatePath } from "next/cache";
 import { agent } from "@/lib/agent";
 import { requireAdmin } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
-import { db } from "@/lib/db";
-import { verifyPassword } from "@/lib/crypto";
-import { verifyTotp } from "@/lib/totp";
-import { checkLogin, markLoginSucceeded, recordLoginAttempt } from "@/lib/rateLimit";
-import { getClientIp } from "@/lib/getClientIp";
+import { confirmUser, needsTotp } from "@/lib/confirmUser";
 import { agentErrorMessage } from "@/lib/redirects";
 import { TransferError, accept, decline, discardIncoming, peerOf, preflight, retryIncoming, send, syncMail } from "@/lib/transfers/flow";
 import { pointDns, pointDnsBack, removeFromOld } from "@/lib/transfers/cutover";
@@ -36,8 +32,7 @@ export async function loadTransferInventoryAction(networkId: string, to: string)
   try {
     const { member } = peerOf(networkId, to);
     const inventory = await agent.transfers.inventory();
-    const row = db().prepare(`SELECT totp_enabled FROM users WHERE id = ?`).get(s.userId) as { totp_enabled: number } | undefined;
-    return { ok: true, inventory, totpRequired: !!row?.totp_enabled, target: { name: member.live_name || member.name, url: member.url } };
+    return { ok: true, inventory, totpRequired: needsTotp(s.userId), target: { name: member.live_name || member.name, url: member.url } };
   } catch (e) {
     return { ok: false, error: errText(e) };
   }
@@ -55,39 +50,6 @@ export async function checkTransferAction(networkId: string, to: string, selecti
   } catch (e) {
     return { ok: false, error: errText(e) };
   }
-}
-
-async function confirmUser(
-  s: { userId: number; email: string },
-  password: string,
-  totp: string,
-  bucket: string,
-  action: string,
-): Promise<string | null> {
-  const ip = await getClientIp();
-  const key = `${bucket}:${s.email}`;
-  const rate = checkLogin(ip, key);
-  if (!rate.allowed) return rate.reason;
-  const attempt = recordLoginAttempt(ip, key, false);
-  const user = db()
-    .prepare(`SELECT password_hash, totp_secret, totp_enabled FROM users WHERE id = ?`)
-    .get(s.userId) as { password_hash: string; totp_secret: string | null; totp_enabled: number } | undefined;
-  if (!user || !(await verifyPassword(user.password_hash, String(password ?? "")))) {
-    writeAudit({ actorId: s.userId, action, result: "error", message: "wrong password" });
-    return "The password is wrong.";
-  }
-  if (user.totp_enabled) {
-    const step = user.totp_secret ? verifyTotp(user.totp_secret, String(totp ?? "").trim()) : null;
-    const fresh =
-      step !== null &&
-      db().prepare(`UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?`).run(step, s.userId, step).changes === 1;
-    if (!fresh) {
-      writeAudit({ actorId: s.userId, action, result: "error", message: "bad 2FA code" });
-      return step === null ? "The two-factor code is wrong." : "That code was already used - wait for the next one.";
-    }
-  }
-  markLoginSucceeded(attempt);
-  return null;
 }
 
 export async function sendTransferAction(input: {

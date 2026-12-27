@@ -1933,6 +1933,7 @@ async fn step_settings(state: &AppState, stage: &Path, j: &mut Journal, task: &T
         }
     }
     j.notes.push("Settings > Panel access is this server's own: enter the old server's allowed addresses again if you used them".into());
+    j.notes.push("Automatic backups and the copy outside the server are this server's own: turn them on under Backups if you used them".into());
     Ok(())
 }
 

@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const KEEP_SETTINGS: &[&str] = &[
+    "backups.copy",
+    "backups.schedule",
+    "backups.state",
     "ipv6.address",
     "ipv6.migrated",
     "panel.setup_complete",
@@ -460,6 +463,29 @@ mod tests {
             .unwrap();
         let row = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
         assert_eq!(rows, [row("mine", "full", "[]"), row("agent", "read", "[\"apps_stop\"]")]);
+    }
+
+    #[test]
+    fn automatic_backups_of_the_old_server_are_not_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.db");
+        let src = panel_db(&src_path);
+        src.execute_batch(
+            "INSERT INTO settings VALUES ('backups.schedule', 'old'), ('backups.state', 'old'), ('backups.copy', 'old');",
+        )
+        .unwrap();
+        drop(src);
+        let main = panel_db(&dir.path().join("main.db"));
+        main.execute_batch("INSERT INTO settings VALUES ('backups.schedule', 'new');").unwrap();
+        merge_panel_part_a(&main, &src_path).unwrap();
+        let kept: Vec<(String, String)> = main
+            .prepare("SELECT key, value FROM settings WHERE key LIKE 'backups.%'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kept, vec![("backups.schedule".to_string(), "new".to_string())]);
     }
 
     #[test]

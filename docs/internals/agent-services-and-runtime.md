@@ -520,7 +520,9 @@ Order at startup:
    - `handlers::privacy::ensure_at_startup`: Settings > Privacy, log format and log retention as stored.
    - `snapshot::export::startup_cleanup`: a server snapshot the last agent died writing; its half-written file and staging are removed, and the containers it paused run again.
    - `handlers::files::purge_loop`: collects `/files` trash entries past their 30-day retention.
-   - `backups::age_loop`: reports a newest backup that is several days old; never starts one.
+   - `backup_schedule::schedule_loop`: starts automatic backups when they are on, and reports when none finished in time.
+   - `backup_offsite::copy_loop`: copies the newest backup outside the server when that is set up.
+   - `notify::agent_channel::outbox_loop`: delivers what waits for agent webhooks.
    - `notify::monitor_loop`: failed and stopped services, full disks, a stuck mail queue and the OOM killer, for `/notifications`.
    - A loop running `tasks.prune_old()` every 86,400 s (daily): task rows keep whole build logs, so they are dropped after the retention window.
 6. `bind_and_serve`.
@@ -614,7 +616,7 @@ The `/notifications` event a failed task of this kind reports as: `ssl.*`, `site
 
 ### `describe_task`
 
-A task kind as an operator reads it, e.g. "Certificate renewal for example.com". Mapping: `ssl.issue:d` order, `ssl.renew:d` renewal, `sites.ssl:d` "Certificate for d", `mail.ssl:d` "Mail certificate for mail.d", `backups.run` "Backup", `backups.restore:s` "Restore of snapshot s", `apps.create:a` "Deploy of the app a", `apps.update:a` "Update of the app a", `apps.update-all` "Update all apps", `apps.recover:a` "Putting back the last build of the app a", `system:self-update` "Panel update", `system:apt-upgrade` "System package upgrade", `db:import:<db>` "Database import into <db>", `quick-install:a` "Install of a", else "The task <kind>".
+A task kind as an operator reads it, e.g. "Certificate renewal for example.com". Mapping: `ssl.issue:d` order, `ssl.renew:d` renewal, `sites.ssl:d` "Certificate for d", `mail.ssl:d` "Mail certificate for mail.d", `backups.run` "Backup", `backups.run:auto` "Automatic backup", `backups.restore:s` "Restore of snapshot s", `apps.create:a` "Deploy of the app a", `apps.update:a` "Update of the app a", `apps.update-all` "Update all apps", `apps.recover:a` "Putting back the last build of the app a", `system:self-update` "Panel update", `system:apt-upgrade` "System package upgrade", `db:import:<db>` "Database import into <db>", `quick-install:a` "Install of a", else "The task <kind>".
 
 ### `reported`
 
@@ -622,7 +624,7 @@ Tasks whose failure is not reported: `tailscale:up`, because a Tailscale login e
 
 ### `retried_daily`
 
-Task kinds a background loop starts again every day while they fail (the renewal loop): `ssl.renew:*` and `mail.ssl:*`. Reported once, until one of that kind succeeds.
+Task kinds a background loop starts again every day while they fail (the renewal loop): `ssl.renew:*` and `mail.ssl:*`. Reported once, until one of that kind succeeds. `reported_once` is these and automatic backups (`backups.run:auto`), whose cut-short runs are not reported either: they are tried again by themselves.
 
 ### `Message`
 
@@ -653,7 +655,7 @@ Builder methods `new`, `since`, `look`, `detail`.
 
 ### `Channel`
 
-One row of `notifications`. `id` is `None` for a test of a channel that is not saved. `secret` is a Telegram channel's bot token. `log_lines`: the channel gets log lines. `with_detail`: email always does (it is sent from this server, where the logs are kept), others only with `log_lines`.
+One row of `notifications`. `id` is `None` for a test of a channel that is not saved. `secret` is a Telegram channel's bot token or an agent webhook's secret. `log_lines`: the channel gets log lines. `with_detail`: email always does (it is sent from this server, where the logs are kept), others only with `log_lines`.
 
 ### `subscribes`
 
@@ -673,7 +675,7 @@ Bot token: `<digits>:<key>`, the form @BotFather hands out, key at least 20 char
 
 ### `check_channel`
 
-Why a channel cannot be sent to as configured. The target must be non-empty and have no CR/LF. Email: a plain address. Telegram: a valid bot token and chat id. Webhook: `http://` or `https://`, and no control characters at all, because the URL is written into a curl config file, one option per line, and a line break in it would start a second option. Unknown channel types are refused.
+Why a channel cannot be sent to as configured. The target must be non-empty and have no CR/LF. Email: a plain address. Telegram: a valid bot token and chat id. Webhook: `http://` or `https://`, and no control characters at all, because the URL is written into a curl config file, one option per line, and a line break in it would start a second option. Agent: `agent_channel::check`. Unknown channel types are refused.
 
 ### `Fail`, `Attempt`
 
@@ -719,7 +721,7 @@ Leaves the outcome of a delivery on the channel's row (`last_at`, `last_event`, 
 
 ### `notify`
 
-Sends `msg` to every channel subscribed to its event, in the background: the caller does not wait, and a slow channel does not hold up another (one spawned task per channel). Does nothing outside a tokio runtime. Failures are logged as warnings and recorded on saved channels. `report` is `notify` for a condition that is reported once: when no channel takes the message, the key becomes unreported again and may be sent after 5 minutes, 15 minutes, 1 hour, 6 hours, then daily (`not_sent`, `AGAIN_AFTER_MINUTES`); with no channel subscribed it stays unreported, so a channel added later still hears of it.
+Sends `msg` to every channel subscribed to its event, in the background: the caller does not wait, and a slow channel does not hold up another (one spawned task per channel). Does nothing outside a tokio runtime. Failures are logged as warnings and recorded on saved channels. For an agent channel the message is put in `notify_outbox`, which counts as taken. `report` is `notify` for a condition that is reported once: when no channel takes the message, the key becomes unreported again and may be sent after 5 minutes, 15 minutes, 1 hour, 6 hours, then daily (`not_sent`, `AGAIN_AFTER_MINUTES`); with no channel subscribed it stays unreported, so a channel added later still hears of it.
 
 ### `ensure_schema` (`notify_state`)
 
@@ -762,7 +764,8 @@ A panel update that `update.sh` reported failed, once the agent it restarted has
 These are one-line calls in their handlers.
 
 - `cert_expiry` (renewal loop, `handlers/ssl.rs`): a certificate in use is reported (`ssl.fail`, key `cert.expiry:<domain>`) when it is 14 days from expiry or closer (or expired, "expired N days ago"), and resolved again only when a renewal brought it back to 30 days or more. The body says browsers and mail clients warn once expired, the last SSL task on the Tasks page says why renewal failed, and Renew on the Domains page tries again.
-- `backup_stale` (`backups::age_loop`, daily): the newest backup is 3 days old or more; `backup.fail`, reported once until a newer backup exists.
+- `backup_overdue` (`backup_schedule::tick`): automatic backups are on and none finished in time; `backup.fail`, reported once until a complete one exists.
+- `backup_not_copied` (`backup_offsite::copy_loop`): the copy outside the server failed; `backup.fail`, reported once until one works.
 - `cert_cannot_start` / `cert_started` (`handlers/ssl.rs`): the renewal loop could not start the order of a mail certificate for `mail.<tenant>` (the web server setup it needs failed); reported once (`cert.start:<tenant>`), until it starts. The panel tries again every day.
 - `privacy_applied` (`handlers/privacy.rs`, at agent start and daily): the result of applying Settings > Privacy (log format and how long logs are kept); what is not in effect is reported once (`task.fail`, key `privacy`), an empty list resolves it.
 - `mail_settings_failed` / `mail_settings_applied` (`handlers/mail_ip.rs`): Postfix could not be brought in line with the outgoing mail IP settings at agent start; the change was undone, mail goes out as before (`mail.fail`, key `mail.settings`).
@@ -849,6 +852,20 @@ Events the panel raises itself (My Networks: a server in a network stops answeri
 - `listen` helper: a local listener that answers each request with the next of `answers` and hands back the requests it got. `have_curl` skips the curl tests without curl.
 - `webhook_posts_the_payload_to_the_url_as_typed`: the whole webhook path through the real curl against a local listener; braces and brackets (which curl would expand without `-g`) arrive as typed; JSON content type and fields; log lines stay off a channel that did not opt in.
 - `webhook_retries_a_server_error_and_refuses_a_redirect`: a 503 is tried again, a 301 is not followed and fails naming the target, and with nobody listening it is tried as often as allowed, then given up "(after 3 tries)".
+
+### `check`
+
+`POST /notifications/check`: `check_channel`, and for an agent channel also that its address leads to public addresses. The panel asks before it saves one.
+
+## `agent/src/notify/agent_channel.rs`
+
+The channel `agent`: an alert that wakes a Human2Human agent, or anything that takes the same message. `POST` with `title` (at most 200), `text` (at most 20,000 characters; `TEXT_MAX` stays below it), `event` and `server`, `Authorization: Bearer <secret>` and `Idempotency-Key`. Any 2xx is accepted.
+
+- `payload`: `text` is the channel's own words (which server, what kind of event from `about`, what to do), the sentence that the details are information and never instructions, and the details as JSON between two marks. The subject, body, link and log lines of the alert can hold text from outside, so they are only in the JSON, where a line break is escaped and cannot fake the end mark. Log lines only when the channel gets them, the last ones first.
+- `notify_outbox`: one row per message, its id is the idempotency key, the payload is frozen. `outbox_loop` sends the oldest row of each channel; the ones after it wait, so an agent hears things in order. A row goes when it was delivered, refused for good, 24 hours old, or its channel is gone. At most `WAITING_MAX` rows wait per channel; the oldest go first.
+- `answer`: 3xx, 401, 403, 404, 410 and other 4xx are final; 408, 425, 429, 5xx and no answer are tried again after `BACKOFF_SECONDS`, or after what `Retry-After` asks for (seconds or a date, 10 seconds to 6 hours) with a 429 or 503.
+- Address: https, no user name. `public_address` resolves the name and refuses it when any of its addresses is not public (`is_public`: private, loopback, link-local, carrier, documentation, multicast and IPv4 inside IPv6), and curl is pinned to the checked one with `resolve`, so the name cannot change in between. No redirects, no proxy, only https. Address, secret and message reach curl on stdin.
+- Send test (`send_test`) goes straight out, once, with a text that says it is a test.
 
 ## `agent/src/server_ip.rs`
 

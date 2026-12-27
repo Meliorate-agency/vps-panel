@@ -17,6 +17,9 @@ const BOT_TOKEN_RE = /^\d+:[A-Za-z0-9_-]{20,}$/;
 
 function validTarget(channel: string, target: string): string | null {
   if (channel === "email") return EMAIL_RE.test(target) ? null : "not a valid email address";
+  if (channel === "agent") {
+    return target.startsWith("https://") ? null : "The address has to start with https://.";
+  }
   if (channel === "telegram") {
     return CHAT_ID_RE.test(target) ? null : "the Telegram user ID is a number, like 123456789";
   }
@@ -41,8 +44,8 @@ export async function addNotificationAction(
     .map(String)
     .filter((e) => known.has(e))
     .join(",");
-  if (!["email", "webhook", "telegram"].includes(channel)) {
-    return { ok: false, error: "channel must be email, webhook or telegram" };
+  if (!["email", "webhook", "telegram", "agent"].includes(channel)) {
+    return { ok: false, error: "channel must be email, webhook, telegram or agent" };
   }
   if (!target) return { ok: false, error: "target required" };
   const bad = validTarget(channel, target);
@@ -52,6 +55,14 @@ export async function addNotificationAction(
     secret = String(fd.get("secret") ?? "").trim();
     if (!BOT_TOKEN_RE.test(secret)) {
       return { ok: false, error: "the bot token looks like 123456789:AAH... (from @BotFather)" };
+    }
+  }
+  if (channel === "agent") {
+    secret = String(fd.get("secret") ?? "").trim();
+    try {
+      await agent.notifications.check(channel, target, secret);
+    } catch (e: unknown) {
+      return { ok: false, error: agentErrorMessage(e).replace(/^invalid input: /, "") };
     }
   }
   const logLines = channel === "email" || fd.get("log_lines") === "on" ? 1 : 0;

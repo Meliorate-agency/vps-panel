@@ -20,6 +20,7 @@ type RequestOptions = {
 
 const QUICK_MS = 15_000;
 const READ_MS = 60_000;
+const STORAGE_MS = 90_000;
 const SUBJECT_SEARCH_MS = 280_000;
 const IPV6_STATUS_MS = 15_000;
 const ZONE_IPV6_MS = 120_000;
@@ -627,6 +628,8 @@ export const agent = {
   },
 
   notifications: {
+    check: (channel: string, target: string, secret: string | null) =>
+      agentRequest<Ok>({ method: "POST", path: "/notifications/check", body: { channel, target, secret } }),
     test: (channel: string, target: string, secret: string | null) =>
       agentRequest<Ok>({ method: "POST", path: "/notifications/test", body: { channel, target, secret } }),
     send: (event: string, subject: string, body: string) =>
@@ -643,6 +646,25 @@ export const agent = {
         path: "/backups/restore",
         body: { snapshot, target },
       }),
+    status: () => agentRequest<BackupStatus>({ method: "GET", path: "/backups/status", timeoutMs: READ_MS }),
+    saveSchedule: (change: BackupScheduleChange) =>
+      agentRequest<BackupStatus>({ method: "PUT", path: "/backups/schedule", body: change }),
+    testOffsite: (place: BackupPlace) =>
+      agentRequest<Ok>({
+        method: "POST",
+        path: "/backups/offsite/test",
+        body: { ...place, enabled: true },
+        timeoutMs: STORAGE_MS,
+      }),
+    saveOffsite: (place: BackupPlace) =>
+      agentRequest<Ok>({
+        method: "PUT",
+        path: "/backups/offsite",
+        body: { ...place, enabled: true },
+        timeoutMs: STORAGE_MS,
+      }),
+    turnOffOffsite: () => agentRequest<Ok>({ method: "PUT", path: "/backups/offsite", body: { enabled: false } }),
+    password: () => agentRequest<BackupPassword>({ method: "POST", path: "/backups/password" }),
   },
 
   serverSnapshots: {
@@ -1743,7 +1765,65 @@ export type DbImportAccepted = {
 export type PgRole = { user: string; superuser: boolean };
 export type PgDatabase = { name: string; owner: string };
 
-export type Snapshot = { id: string; time: string; paths: string[]; hostname: string };
+export type Snapshot = { id: string; time: string; paths: string[]; hostname: string; incomplete: boolean };
+
+export type BackupEvery = "6h" | "12h" | "day" | "week";
+
+export type BackupScheduleChange = {
+  enabled?: boolean;
+  every?: BackupEvery;
+  time?: string;
+  weekday?: number;
+  keep?: number;
+};
+
+export type BackupPlace = {
+  address: string;
+  bucket: string;
+  folder: string;
+  region: string;
+  access_key: string;
+  secret_key: string;
+};
+
+export type BackupPassword = { password: string; repository: string | null; region: string };
+
+export type BackupStatus = {
+  enabled: boolean;
+  every: BackupEvery;
+  time: string;
+  weekday: number;
+  keep: number;
+  time_zone: string;
+  next_at: string | null;
+  last: {
+    task_id: string;
+    automatic: boolean;
+    started_at: string;
+    finished_at: string | null;
+    outcome: "ok" | "partial" | "failed" | null;
+    message: string | null;
+    total_bytes: number | null;
+    added_bytes: number | null;
+  } | null;
+  last_complete_at: string | null;
+  repository_bytes: number | null;
+  offsite: {
+    available: boolean;
+    enabled: boolean;
+    address: string;
+    bucket: string;
+    folder: string;
+    region: string;
+    copying: boolean;
+    waiting: boolean;
+    copied_at: string | null;
+    backup_at: string | null;
+    error: string | null;
+    error_at: string | null;
+    retry_at: string | null;
+  };
+};
 
 export type ListeningPort = {
   proto: "tcp" | "udp";

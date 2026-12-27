@@ -24,7 +24,7 @@ net.ipv4.ip_forward = 1\n\
 net.ipv6.conf.all.forwarding = 1\n";
 const ADMIN_MACHINES: &str = "https://login.tailscale.com/admin/machines";
 
-const LOGIN_KIND: &str = "tailscale:up";
+pub(crate) const LOGIN_KIND: &str = "tailscale:up";
 const LOGIN_WAIT: Duration = Duration::from_secs(15 * 60);
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const CLI_TIMEOUT: Duration = Duration::from_secs(45);

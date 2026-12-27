@@ -54,28 +54,32 @@ SECURITY: `restic restore <snapshot> --target <target>` runs as root and writes 
 
 ### `list`
 
-Returns no snapshots (empty list) when `is_repo_initialized` says there is no repository; otherwise `restic snapshots --no-lock --json`, mapping `short_id`, `time`, `paths`, `hostname`.
+Returns no snapshots (empty list) when `is_repo_initialized` says there is no repository; otherwise `restic snapshots --no-lock --json`, mapping `short_id`, `time`, `paths`, `hostname` and `incomplete` (the tag).
 
-### `run`
+### `run`, `start`, `back_up`, `write_backup`
 
-Validates every explicit path with `validate_backup_path`, refuses while any `backups.` or `snapshots.` task (a server snapshot being made, pulled or imported) or a server reset is live (`create_alone`), then spawns task `backups.run`:
+`run` (by hand) validates every explicit path with `validate_backup_path` and refuses while any `backups.` or `snapshots.` task (a server snapshot being made, pulled or imported) or a server reset is live. `start` makes the task with `create_alone`: `backups.run`, or `backups.run:auto` (`AUTO_KIND`) for one the schedule started. It tells `backup_schedule` when the run began and ended, holds `REPOSITORY` while it works, and after a complete backup marks the copy outside the server as wanted. `back_up` does the work and returns a `Finished` with a plain sentence for the page; the technical lines go into the task log.
 
 1. `ensure_repo`; failure ends the task ("cannot open the backup repository").
 2. `adopt_old_dump_root(OLD_DUMP_ROOT, DUMP_ROOT)`, logging the move when it happened.
-3. Dumps: `dump_mariadb`, `dump_postgres`, `dump_panel_db`. A failed dump fails the task (it used to be only a warning under a "succeeded" task), but the files are still backed up: failures are collected into `problems` and the run continues.
-4. With a failed dump the snapshot gets the tag `vps-panel-no-database-dump` (`INCOMPLETE_TAG`). `restic backup --json` with one `--exclude=` per `BACKUP_EXCLUDES` entry over the requested paths or `default_backup_paths()`; output goes through `StatusThrottle`.
-5. Exit code 3 means the snapshot was made, but some files could not be read (`/srv/apps` and Docker volumes are copied live, and files there change or vanish meanwhile). It still counts as a problem ("restic could not read some files, so this snapshot is incomplete"), but the run continues: ending there used to skip forget/prune, so on a server where this happens every run no snapshot was ever removed. Any other non-zero exit fails the task immediately.
-6. When the dumps all succeeded and `DUMP_ROOT` was among the backed-up paths, the dumps of this run are in a snapshot from their new folder, so what an earlier version left in the old one (where it could not be moved) can go: `remove_old_dump_root`. The tagged snapshots of earlier runs go too (`forget_incomplete`), and `list` and `backed_up_until` do not count one as a backup of today.
-7. `restic forget <RETENTION> --prune` (`prune_args`), only when every dump succeeded. With a failed dump nothing is removed and the task ends as failed: this snapshot has no complete database dump, so it must not push out an older one that has. The repository lives on the same disk by default: without pruning, every snapshot was kept forever until the disk filled. A failed prune is a problem ("old snapshots were kept").
-8. The task succeeds only when `problems` is empty; otherwise it logs "backup finished with problems: ..." and fails.
+3. Free space (`backup_space`), for the dump folder and, when it is a folder on this server, the repository. When it is short, `make_room` first applies the retention with `--max-repack-size 0` (which needs no space), only when a complete snapshot exists and no incomplete one, so it can never remove the only good one. Still short: the task fails and nothing was written.
+4. `write_backup` under `Space::guard`: when the disk is almost full the running program is stopped, the dumps it was writing are deleted (`remove_cut_off_dumps`; the last dump of a stopped PostgreSQL stays, it cannot be made again) and `give_space_back` (`restic unlock`, `restic prune --max-repack-size 0`) removes the packs no snapshot refers to.
+5. Dumps: `dump_mariadb`, `dump_postgres`, `dump_panel_db`. A failed dump fails the task (it used to be only a warning under a "succeeded" task), but the files are still backed up: failures are collected into `problems` and the run continues.
+6. With a failed dump the snapshot gets the tag `vps-panel-no-database-dump` (`INCOMPLETE_TAG`). `restic backup --json` (`backup_args`) with one `--exclude=` per `BACKUP_EXCLUDES` entry over the requested paths or `default_backup_paths()`; output goes through `StatusThrottle`, and the sizes come from its `summary` line (`parse_summary`).
+7. Exit code 3 means the snapshot was made, but some files could not be read (`/srv/apps` and Docker volumes are copied live, and files there change or vanish meanwhile). It still counts as a problem ("restic could not read some files, so this snapshot is incomplete"), but the run continues: ending there used to skip forget/prune, so on a server where this happens every run no snapshot was ever removed. Any other non-zero exit fails the task immediately.
+8. When the dumps all succeeded and `DUMP_ROOT` was among the backed-up paths, the dumps of this run are in a snapshot from their new folder, so what an earlier version left in the old one (where it could not be moved) can go: `remove_old_dump_root`. The tagged snapshots of earlier runs go too (`forget_incomplete`), and `newest_complete` never picks one.
+9. `restic forget <retention> --prune` (`prune_args`), only when every dump succeeded. With a failed dump nothing is removed and the task ends as failed: this snapshot has no complete database dump, so it must not push out an older one that has. The repository lives on the same disk by default: without pruning, every snapshot was kept forever until the disk filled. A failed prune is a problem ("old snapshots were kept").
+10. The outcome is `ok` only when `problems` is empty; otherwise `partial` (it logs "backup finished with problems: ..."), and the task fails. `complete` is true when every dump worked and the default paths were used.
 
 ### `STATUS_EVERY` / `StatusThrottle`
 
 `STATUS_EVERY` is 10 seconds: how often one of restic's progress lines goes into the task log. `restic backup --json` prints a `status` line many times a second for as long as it runs. Each one used to go into the task log, and the whole log is rewritten to panel.db every two seconds: an hour-long first backup left hundreds of thousands of lines there and in the browser. `StatusThrottle::keep` keeps one line starting with `{"message_type":"status"` per `STATUS_EVERY`; every other line (errors, the summary, plain text) is always kept.
 
-### `RETENTION`
+### `RETENTION`, `retention`
 
-`--group-by host --keep-daily 7 --keep-weekly 4 --keep-monthly 6`: the snapshots kept after each backup (restic forget). Counted per host, not per host and list of paths, which is restic's default: the snapshots made before a path joined the list (the dump folder, Docker's volumes) were a group of their own that no later backup added to, so its last seven days and six months were kept for ever.
+`retention` turns the schedule into what restic keeps. Automatic backups off, or the usual choice (`keep` 0): `RETENTION`, plus `--keep-last 4` for every 6 hours and `--keep-last 2` for every 12, or only the last backup of a day would stay. A chosen number: `--group-by host --keep-last N`, for backups started by hand too.
+
+`RETENTION` is `--group-by host --keep-daily 7 --keep-weekly 4 --keep-monthly 6`: the snapshots kept after each backup (restic forget). Counted per host, not per host and list of paths, which is restic's default: the snapshots made before a path joined the list (the dump folder, Docker's volumes) were a group of their own that no later backup added to, so its last seven days and six months were kept for ever.
 
 ### `BACKUP_EXCLUDES`
 
@@ -117,7 +121,7 @@ Deletes the previous dump so the new one is a new file of root's. Written over i
 
 ### `dump_postgres`
 
-`pg_dumpall` as the postgres user, when PostgreSQL runs (`systemctl is-active --quiet postgresql`). Installed but stopped (`postgres_installed`: a cluster folder under `/etc/postgresql`), its last dump stays in the backup and the run ends as failed with a sentence saying from when it is; without an earlier dump it counts as a failed dump. Uninstalled, the old dump is removed and there is nothing to do. Databases created on `/pg` were never backed up before this. Writes `DUMP_ROOT/postgres/all-databases.sql` via `sh -c 'umask 077 && runuser -u postgres -- pg_dumpall > "$1"'`: runuser drops to postgres for the dump; root's shell writes the file into the root-only directory.
+`pg_dumpall` as the postgres user, when PostgreSQL runs (`systemctl is-active --quiet postgresql`). Installed but stopped (`postgres_installed`: a cluster folder under `/etc/postgresql`), its last dump stays in the backup and the run ends as failed with a sentence saying from when it is; without an earlier dump it counts as a failed dump. Uninstalled, the old dump is removed and there is nothing to do. Databases created on `/pg` were never backed up before this. Runs in a process group of its own (`run_streaming_limited`), so stopping it for lack of space stops `pg_dumpall` too and not only the shell. Writes `DUMP_ROOT/postgres/all-databases.sql` via `sh -c 'umask 077 && runuser -u postgres -- pg_dumpall > "$1"'`: runuser drops to postgres for the dump; root's shell writes the file into the root-only directory.
 
 ### `dump_panel_db`
 
@@ -131,9 +135,13 @@ Validates with `validate_restore`, refuses while a `backups.` or `snapshots.` ta
 
 `restic snapshots --no-lock --latest 1 --json`, read by `repo_exists`: only `repo_is_missing` means there is no repository. Any other failure (a wrong password, a store that cannot be reached) is returned as an error, so the page and `backups.list` never show it as "no backups yet". `--no-lock`: reading the list needs none, and with a lock the page showed "No snapshots yet" for as long as a prune held its exclusive lock.
 
-### `age_loop`, `report_age`, `backed_up_until`, `stale_days`
+### `newest_complete`
 
-Started by `main.rs`: 15 minutes after the agent starts and then once a day it lists the snapshots (read-only, no lock) and reports the newest one when it is `STALE_AFTER_DAYS` (3) days old or more (`notify::backup_stale`), once until a newer backup exists. When there are only backups without a complete database dump, the oldest of them counts: that long there has been no full one. A server without any backup, or a repository that cannot be read, is not reported here. It never starts a backup: there is no backup schedule.
+The newest snapshot without `INCOMPLETE_TAG`, from `restic snapshots --json`: the one that is copied outside the server.
+
+### `REPOSITORY`
+
+Held by a backup, the copy outside the server and `forget_all`, one at a time: pruning needs the repository alone, and a copy holds a lock in it.
 
 ### `remove_stale_locks`
 
@@ -167,12 +175,42 @@ The restic environment: `RESTIC_PASSWORD` and `RESTIC_REPOSITORY` from the agent
 - `static_websites_and_dkim_keys_are_backed_up_when_the_box_has_them`: pins `WEBSITES` and `DKIM_KEYS` values; a box without mail has no DKIM folder (restic would fail on it), so it is left out while `/var/www` stays; with every folder present both are in; the always-there roots (e.g. `/var/vmail`) do not depend on the check, and with no optional folder neither `WEBSITES` nor `DUMP_ROOT` is in. An explicit run may name either root or a site or key inside it, but not the rest of rspamd's state (`/var/lib/rspamd`, `bayes.sqlite`) or a look-alike of either root (`/var/wwwx`, `/var/lib/rspamd/dkim-old`). The ACME webroot under `/var/www` (`/var/www/vps-panel-acme`, equal to `ACME_WEBROOT`) is excluded because it holds only challenge files.
 - `restores_only_into_a_new_folder_under_the_restore_root`: `/`, `/etc`, the root itself, `..` and `//` targets are refused; a trailing slash is trimmed; an empty target gets `<root>/<snapshot>-...`; a non-hex snapshot is refused.
 - `restic_progress_lines_are_thinned_out_and_nothing_else`: status lines are kept once per `STATUS_EVERY`; error, summary and plain lines are always kept.
-- `old_backups_are_only_pruned_after_complete_database_dumps`, `a_repository_that_cannot_be_read_is_an_error_and_not_an_empty_list`, `the_newest_backup_decides_whether_backups_are_old`, `an_old_backup_is_reported_once_until_there_is_a_new_one` (and never without a backup).
+- `old_backups_are_only_pruned_after_complete_database_dumps`, `a_repository_that_cannot_be_read_is_an_error_and_not_an_empty_list`, `a_backup_without_a_database_dump_does_not_count_as_the_newest_owner_2026_12_23`, `what_is_kept_only_changes_when_automatic_backups_are_on`, `the_size_comes_from_the_last_line_restic_writes`, `only_a_folder_on_this_server_is_watched_for_free_space`.
+- `only_the_newest_backups_are_kept_and_never_none_of_them` (ignored, needs restic): the retention and the give-back prune against a real repository.
 - `docker_volumes_are_a_backup_root_but_not_the_rest_of_docker`: volumes and paths inside them are allowed; `/var/lib/docker`, `/var/lib/docker/image`, a `..` escape and `/etc/shadow` are refused.
 - `dumps_have_a_backup_root_of_their_own_outside_the_repository`: pins `DUMP_ROOT`; the repository itself (`/var/backups/vps-panel`), the rest of `/var/backups` and a look-alike are refused. The old place is still inside a backup root, because snapshots made before the move restore their dumps under it; pins both `restored_dump_dirs` paths. One retention for all of this host's snapshots, whatever paths they were made with (`RETENTION` starts with `--group-by host`).
 - `the_old_dump_folder_moves_to_the_new_place_once`: nothing to move returns false; a real folder moves with its contents; never over what is already at the new place, and never a link (a symlink at the old place is left alone and nothing appears at the new one).
 - `a_repository_is_only_created_where_there_is_none`: uses restic 0.16.4's error text word for word. Missing for: no folder, an empty folder (what the installer leaves), the `local:` form, and exit 10 (restic 0.17+ has an exit code for it). Not missing for: wrong password (exit 1 or 12), locked (exit 1 or 11), restic itself not installed (an `Io` NotFound). A repository that lost its config but still has keys is not empty (an empty `keys/` folder still counts as missing); one whose config is there was not missing, whatever restic said. A remote repository cannot be looked at, so restic's word counts.
 - `a_wrong_password_is_reported_and_a_missing_repository_created` (ignored, "needs restic (cargo test -- --ignored)"): the same against the real restic (0.16.4 is what Ubuntu 24.04 has). Creates the repository; a second run finds it; a wrong password is reported as "wrong password" and never as "already exists"; damaged (the config is gone, the keys are not) is left alone with "unable to open config file" and no new config.
+
+## `agent/src/handlers/backup_schedule.rs`
+
+Automatic backups: when they run, what the last one said, and the report when none finishes in time. Off unless someone turned them on, and then nothing is said about the age of the newest backup.
+
+- Settings (panel.db `settings`, JSON): `backups.schedule` (`Schedule`: `enabled`, `every`, `time`, `weekday` 0 = Monday, `keep` 0 = the usual thinning, `since` = when the times last changed) and `backups.state` (`RunState`: `handled_at`, `retry_at`, `retries`, `last`, `last_complete_at`, `repository_bytes`). Unreadable values count as the defaults. `load` and `update` are shared with `backup_offsite`.
+- `slots`: the run times from 8 days before to 8 days after now, in the panel's time zone (`panel.timezone`, what the clock in the top bar shows; unknown = UTC). A time the clock change skips is an hour later, a repeated one is its first.
+- `due`: the newest slot that has passed is newer than `handled_at`, or `retry_at` has passed. `handled_at` is the time a run started, so any number of missed slots is one backup. Saving other times sets it to now, so turning backups on does not start one at once.
+- `RunState::end`: a failed automatic run is tried again after 60 minutes, at most twice per slot; a complete one, also by hand, ends the retries. A `partial` run is not tried again.
+- `schedule_loop` / `tick`: every minute. `settle` ends a run that has no live task any more (an agent restart) as failed, so it is tried again, and pulls `handled_at` back when the clock went back. It starts nothing while any task is live (a waiting Tailscale login aside) or a panel update runs; `BLOCKS` closes the gap between that look and `create_alone`.
+- `overdue`: automatic backups are on, and since the last complete one (or since the times changed) more than the interval plus a quarter of it (2 to 24 hours) has passed. Not in the first two hours after the agent started, which are for catching up.
+- Routes: `GET /backups/status`, `PUT /backups/schedule` (only the fields sent change; unknown fields are refused).
+
+## `agent/src/handlers/backup_space.rs`
+
+Keeps a backup from filling the disk. `Room::reserve` is 5% of the filesystem, between 1 and 2 GiB: with less free a backup does not start (`shortage`), and with less than half of it free `guard` drops the running work, which kills its program. `room` measures the nearest folder that exists.
+
+## `agent/src/handlers/backup_offsite.rs`
+
+The optional copy to S3-compatible storage. `/etc/vps-panel/backup-offsite.json` (root, 0600) holds the address, bucket, folder, region and keys; the file being there is the "on". Turning it off deletes the file; what is in the storage stays. `backups.copy` in `settings` is the state (`CopyState`). Neither goes to another server with a server snapshot.
+
+- `place_from`: https only and no path in the address; empty keys keep the saved ones, but only for the same address.
+- `connect`: `restic cat config`, and only when the storage says the file is not there `restic init --from-repo ... --copy-chunker-params` (the same chunks, so later copies stay small). Test connection and Save both do this, so they also prove that writing works. The repository gets the same backup password; a folder that opens with another password is refused.
+- `plain_reason`: restic's error as one sentence for the page. The original goes to the journal; restic never prints the keys.
+- `copy_loop`: every 20 seconds, when a copy is wanted and its waiting time is over. It copies the newest complete snapshot, then applies the same retention there with `--prune`. It is not a task: it goes on by itself after a restart, so a panel update need not wait for it. `copy_unless_needed` drops it as soon as a backup, restore, server snapshot or reset starts; it begins again afterwards and skips what is already there.
+- Failures: `RETRY_MINUTES`, reported once until a copy works (`notify::backup_not_copied`).
+- `CACHE` (`/var/cache/vps-panel-backup-copy`): restic's cache for the storage, or every prune would download its index again.
+- `password`: the backup password for the page, asked for behind the panel password (`confirmUser`).
+- `a_backup_is_copied_to_s3_and_can_be_read_back` (ignored) needs restic and an S3 test server, e.g. `moto_server` with a bucket `backup-test`: `TEST_S3_ADDRESS=http://127.0.0.1:5000 cargo test -- --ignored s3`.
 
 ## `agent/src/handlers/cron.rs`
 

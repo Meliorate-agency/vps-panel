@@ -44,7 +44,8 @@ Every privacy setting starts at the behaviour the panel had before the settings 
 | Audit log: time, account, action, target, result and a message. Targets include email addresses typed at a failed sign-in (also ones with no account), mailbox and forwarder addresses, and an old address when an account's email is changed. Calls from AI clients (MCP) record the client's IP address. **Every command run in the web terminal is recorded word for word** (up to 2,000 characters) with the folder it ran in, before it runs. Commands AI clients run in an app's folder (`apps.run_command`) are recorded the same way. | `audit_log` | No limit. With a log retention set: that many days. |
 | Terminal history: per account and per folder, the last 100 commands, word for word | `terminal_history` | Until 100 newer commands in that folder push it out, or the account is deleted. No time limit. |
 | Task history: the kind of task, its status, times, and its whole log (build output, backup output, certificate orders) | `tasks` | 30 days from the start of the task. The agent deletes older finished tasks when it starts and every 24 hours. With a shorter log retention, housekeeping deletes finished tasks after that many days; a task that is still running keeps its row. |
-| Notification channels: email addresses, webhook URLs, Telegram user IDs and bot tokens | `notifications` | Until the channel is removed. |
+| Notification channels: email addresses, webhook URLs, Telegram user IDs and bot tokens, addresses and secrets of agent webhooks | `notifications` | Until the channel is removed. |
+| Messages that wait for an agent webhook | `notify_outbox` | Until delivered or refused, at most about a day, or until the channel is removed. |
 | Settings that name people: the SSL contact email (`panel.acme_email`), the sender of notification email (`notifications.email_from`), trusted IP addresses (`panel.ip_allowlist`), the panel access list | `settings` | Until changed. |
 | My Networks: the name, URL and public key of every server in your networks, when each was last heard from, its uptime, load, memory and disk use, and whether its MCP endpoint is on (and read-only or full) | `networks`, `network_members`, `network_invites` | Until the network is deleted or the server leaves it. The final member list of a network this server deleted (`networks_dissolved`): 90 days. |
 | The address that opened a snapshot link or pulled an app transfer | `snapshot_links` | A week after the link ended. The row without the address stays. |
@@ -89,18 +90,18 @@ Your apps (`/srv/apps`), their databases in MariaDB and PostgreSQL, the files in
 
 ### Backups
 
-Backups are made with restic when you start one (Backups > Run backup now, or the `backups.run` MCP tool). The panel does not run them on a schedule by itself.
+Backups are made with restic when you start one (Backups > Run backup now, or the `backups.run` MCP tool), and on a schedule if you turn automatic backups on (Backups, or the `backups.set_schedule` MCP tool). They are off by default.
 
 | | |
 |---|---|
 | What a snapshot holds | `/etc/nginx/sites-available`, `/etc/systemd/system`, `/etc/vps-panel`, `/etc/postfix`, `/etc/dovecot`, `/etc/rspamd`, `/etc/powerdns`, `/var/lib/vps-panel` (panel.db and the Files trash, so also deleted mailboxes still in it), `/var/vmail` (all mail), `/srv/apps`, `/srv/drive`, Docker's volumes (`/var/lib/docker/volumes`, when Docker is installed), and fresh dumps of every MariaDB and PostgreSQL database and of panel.db. Left out: `node_modules`, `.next/cache` and build snapshots. **Logs are not in snapshots.** |
-| Where | The restic repository `/var/backups/vps-panel` (`RESTIC_REPOSITORY` in `/etc/vps-panel/.env`), on the same server. |
+| Where | The restic repository `/var/backups/vps-panel` (`RESTIC_REPOSITORY` in `/etc/vps-panel/.env`), on the same server. If you set one up, also a copy in S3 storage of your choice (Backups > Copy outside this server), off by default. |
 | Encryption | Every snapshot is encrypted by restic with one password, stored in `/etc/vps-panel/.env` (`RESTIC_PASSWORD`) and `/etc/vps-panel/backup.key`. |
-| Kept | After each backup, restic keeps the newest snapshot of each of the last 7 days, 4 weeks and 6 months that have one, and deletes the rest (`forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune`). With a backup every day, the oldest snapshot is about six months old. |
+| Kept | After each backup, restic keeps the newest snapshot of each of the last 7 days, 4 weeks and 6 months that have one, and deletes the rest (`forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune`). With a backup every day, the oldest snapshot is about six months old. With automatic backups on you can keep only a number of the newest ones instead (`--keep-last`). The copy outside the server is thinned out the same way. |
 
 Three things follow from how this works:
 
-- Old snapshots are only removed when a new backup runs and all its database dumps worked. If backups stop, the last snapshots stay until you delete them.
+- Old snapshots are only removed when a new backup runs and all its database dumps worked. If backups stop, the last snapshots stay until you delete them. The copy outside the server stays when you turn it off: delete it at your provider.
 - restic counts days, weeks and months that have a snapshot. With irregular backups, a snapshot can be older than six months and still be one of the six "monthly" ones.
 - The database dumps are also left on disk in plain text, readable by root only, in `/var/backups/vps-panel-db-dumps/` (`mariadb/`, `postgres/`, `panel/`), until the next backup replaces them. A restored snapshot stays in `/srv/drive/restores/` until you delete it.
 
@@ -136,6 +137,7 @@ Three things follow from how this works:
 | ipinfo.io, and GeoJS (`get.geojs.io`) when ipinfo.io does not answer | The IP address of each server in your My Networks networks, this one included, in the request URL. Nothing about visitors or users. | When the My Networks page is shown. A found location is cached for 24 hours, a failed lookup for 10 minutes, in memory. | Yes: Settings > Privacy, outside lookups. |
 | api.ipify.org | An empty request; it answers with the server's public IPv4 address | Only when the panel's hostname does not resolve to a public IPv4 address: on the Dashboard, Apps, Databases and MCP pages and when a domain is added; cached 5 minutes | No (not covered by the outside-lookups switch). Make the panel hostname's A record point at the server. |
 | Telegram (`api.telegram.org`), if you add a Telegram channel | The bot token, the user ID and the message: the subject and text of the event (what failed, on which server, since when). Log lines only when the channel's Log lines setting is on: the last lines of a failed task, the last 20 journal lines of a failed service and the reasons mail is waiting in the queue, which for Postfix or Dovecot name addresses and IP addresses. The setting is off for channels added from this version on, and on for channels that existed before. | When an event the channel subscribes to happens | Notifications > the channel's Log lines switch. Or remove the channel, or subscribe it to fewer events. |
+| The webhook of a Human2Human agent (or another service that takes the same message), if you add one | An instruction with the server's name and the kind of event, and as marked details the same subject and text, with log lines under the same setting | Same; tried again for a day when it cannot be delivered | Same |
 | Webhook URLs, if you add one | The same subject and text, as JSON, with log lines under the same setting | Same | Same |
 | Notification email | The same text, always with the log lines, sent by the server's Postfix to the address you set | Same | Remove the channel, or subscribe it to fewer events. |
 | The other servers in your My Networks networks | This server's name, URL, uptime, load, CPU count, memory and disk use, and whether its MCP endpoint is on (off, read-only or full; never the token), signed | Every 10 seconds, to each member | Leave or delete the network. |
@@ -143,12 +145,13 @@ Three things follow from how this works:
 | Your apps' sources and registries | `git fetch` to each app's repository, downloads from the npm registry, `docker pull` and image update checks against Docker registries | On deploy and update, and when the Apps page checks for updates (on each load, unless switched off there) | The page-load check can be switched off on the Apps page. |
 | Other mail servers | The mail your users send, with its headers | When they send it | That is what a mail server does. |
 | A remote backup store, if you set `RESTIC_REPOSITORY` to one (`sftp:`, `s3:`, `b2:` and similar) | The encrypted snapshots | On each backup | It is local (`/var/backups/vps-panel`) unless you change it. |
+| The S3 storage of your backup copy, if you set one up | The encrypted snapshots. The provider sees the server's IP address and the size and time of the copies, not what is in them. | After each complete backup | Off by default: Backups > Copy outside this server. |
 
 Nothing else leaves the server on the panel's initiative. In particular:
 
 - No analytics, no usage statistics, no crash reports, nothing to the panel's authors.
 - The panel's pages load scripts, styles, fonts and images only from the panel itself (its Content-Security-Policy is `default-src 'self'`), so a visit to the panel tells no third party anything.
-- Backups stay on the server unless you configure a remote repository or copy them yourself.
+- Backups stay on the server unless you set up the copy outside the server, configure a remote repository or copy them yourself.
 
 ## Privacy settings
 
@@ -232,7 +235,7 @@ What the tool does not do, and where you have to act yourself:
 - **Backups.** Snapshots already made keep what they hold until they expire: with the default retention, up to about six months after the last backup that contains it (see [Backups](#backups)). The plain-text dumps in `/var/backups/vps-panel-db-dumps/` keep it until the next backup.
 - **What the tool does not search:** your apps' databases and files, Drive files, Docker volumes and container logs; webmail's database (Roundcube's address books, identities and settings); Rspamd's history of checked messages; wtmp, btmp and lastlog; mail in other mailboxes that was sent by or to the address; the terminal history; and configuration you typed in yourself, such as firewall rules, the trusted IP list (`panel.ip_allowlist`), notification channels and the SSL contact email.
 - **Mail already sent** to other servers, and copies people keep in their own mail clients.
-- **Other servers and services**: the other servers in your networks, Let's Encrypt, Telegram, webhook receivers, your backup store if it is remote.
+- **Other servers and services**: the other servers in your networks, Let's Encrypt, Telegram, webhook receivers, your backup store if it is remote and the copy of your backups outside the server.
 
 ## Cookies
 
@@ -255,9 +258,9 @@ These are recommendations from how the panel works. They are not legal advice.
 2. **Set a log retention** you can justify, for example 30 days. It also limits the audit log, so pick a number that leaves you the audit trail you need. For the log files logrotate turns over it is the time they are kept, not only a ceiling: a number over 15 keeps nginx's logs longer than Ubuntu's rotation would.
 3. **Switch outside lookups off** unless you use the server locations on My Networks. They send your servers' addresses (not your visitors') to ipinfo.io or GeoJS.
 4. **Use a role address as the SSL contact email** (Settings > DNS & SSL), not a person's.
-5. **Keep personal data out of notifications** to outside services. Telegram and webhook messages carry log lines only while the channel's Log lines setting is on (Notifications); leave it off, or switch it off on channels added before the setting existed. Email to a mailbox on your own server keeps them here.
+5. **Keep personal data out of notifications** to outside services. Telegram, webhook and agent messages carry log lines only while the channel's Log lines setting is on (Notifications); leave it off, or switch it off on channels added before the setting existed. Email to a mailbox on your own server keeps them here.
 6. **Keep personal data out of terminal commands.** They are kept word for word in the audit log and the terminal history.
-7. **Write the backup window into your policy**: data deleted on the server stays in snapshots for up to about six months. If you copy the repository elsewhere, record where.
+7. **Write the backup window into your policy**: data deleted on the server stays in snapshots for up to about six months. If you use the copy outside the server or copy the repository elsewhere, record where.
 8. **Have a data processing agreement with your hosting provider**: it runs the machine all of this is on.
 9. **Use the tables on this page for your record of processing**, and add what your own apps and sites hold. Their visitors' web logs are covered by the settings above; their own data and cookies are not.
 10. **For a request about one person**, use the request tool, then the places listed under [Requests about one person](#requests-about-one-person) that it cannot reach.

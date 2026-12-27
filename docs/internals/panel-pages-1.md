@@ -656,10 +656,29 @@ Renders the Actor cell, with three states:
 Backups: restic copies of this server's files and databases, kept on this server for getting things back. Restic calls each copy a "snapshot"; the page says "backup" so it is never mistaken for a server snapshot (the move to another server, `/server-snapshots`).
 
 - A list that cannot be read shows an error; "No backups yet" appears only when the agent says there are none.
-- A banner shows when the newest backup is `STALE_AFTER_DAYS` (3, as in the agent's `backups.rs`) days old or more. The page never starts a backup by itself.
-
+- The list and the settings are read separately, so one that fails does not hide the other. Times are in the panel's time zone.
 - `await requireSession()` is checked here, not only in the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - The repository-password note says where the password lives (`install.sh` writes it; the agent reads `RESTIC_PASSWORD` from `.env`), never the key itself.
+
+## `src/app/(panel)/backups/ScheduleSection.tsx`
+
+Automatic backups: the switch, the interval, time and what is kept, then the next run, the last result and the sizes (also of a backup by hand, with automatic ones off). Save shows only when something changed. The page keys it on the saved values, so a change made elsewhere (MCP) replaces what the form shows. While a backup or a copy runs, the page reloads its data every 5 seconds.
+
+## `src/app/(panel)/backups/OffsiteSection.tsx`
+
+The copy outside the server: form, Test connection, state, Turn off. The key fields are never filled in. After the first Save it opens `PasswordDialog` once, because a copy without the backup password is worth nothing. Hidden when the server's own repository is already remote.
+
+## `src/app/(panel)/backups/PasswordDialog.tsx`
+
+What to keep outside the server, in plain words, and the backup password after the panel password and two-factor code. With a copy set up also the lines that restore it; they name the place but never hold the password or keys.
+
+## `src/app/(panel)/backups/PasswordNotice.tsx`
+
+The button that opens it from the note on the page.
+
+## `src/app/(panel)/backups/backups.module.css`
+
+Layout of these sections; 44 px controls on touch and phones.
 
 ## `src/app/(panel)/cron/CronForm.tsx`
 

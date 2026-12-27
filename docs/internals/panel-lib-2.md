@@ -1170,3 +1170,11 @@ Toggles the folder's `collapsed` flag. Persisted so the UI state survives a page
 ## `src/lib/panelAutoUpdate.ts`
 
 `PANEL_AUTO_UPDATE_KEY` = `panel.auto_update`. `getPanelAutoUpdateStatus()` reads it (on unless `"0"`) and what the agent's `auto_update_loop` saved: `panel.auto_update.checked_at` (unix seconds, formatted in the panel timezone), `.result` and `.task`.
+
+## `src/lib/backups.ts`
+
+What the Backups page and its MCP tools share: intervals, weekdays, `runTimes` (every time of day a schedule runs), `plainError` (an agent refusal as a sentence), `bytes`, `when` and `restoreCommands` (without password or keys). Tested in `backups.test.ts` (`node --import tsx --test src/lib/backups.test.ts`).
+
+## `src/lib/confirmUser.ts`
+
+Asks the signed-in admin again: panel password and, when on, a two-factor code that was not used before, rate limited per bucket and audited. Used for app transfers and for showing the backup password. `needsTotp` tells a form whether to ask for the code.

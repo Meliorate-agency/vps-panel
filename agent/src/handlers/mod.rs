@@ -3,6 +3,9 @@ pub mod app_command;
 pub mod app_git;
 pub mod app_update_queue;
 pub mod apps;
+pub mod backup_offsite;
+pub mod backup_schedule;
+pub mod backup_space;
 pub mod backups;
 pub mod cron;
 pub mod databases;
@@ -185,6 +188,11 @@ pub fn router(state: AppState) -> Router {
         .route("/backups", get(backups::list).post(backups::run))
         .route("/backups/run", post(backups::run))
         .route("/backups/restore", post(backups::restore))
+        .route("/backups/status", get(backup_schedule::status))
+        .route("/backups/schedule", put(backup_schedule::save))
+        .route("/backups/offsite", put(backup_offsite::save))
+        .route("/backups/offsite/test", post(backup_offsite::test))
+        .route("/backups/password", post(backup_offsite::password))
         .route("/server-snapshots", get(server_snapshots::list).post(server_snapshots::create))
         .route("/server-snapshots/estimate", get(server_snapshots::estimate))
         .route("/server-snapshots/pull", post(server_snapshots::pull))
@@ -193,6 +201,7 @@ pub fn router(state: AppState) -> Router {
         .route("/server-snapshots/import/discard", post(crate::snapshot::import::discard))
         .route("/server-snapshots/{name}", delete(server_snapshots::delete))
         .route("/server-snapshots/{name}/file", get(server_snapshots::file))
+        .route("/notifications/check", post(crate::notify::check))
         .route("/notifications/test", post(crate::notify::test))
         .route("/notifications/send", post(crate::notify::send_event))
         .route("/firewall/status", get(firewall::status))

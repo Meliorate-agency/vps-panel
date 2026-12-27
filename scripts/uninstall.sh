@@ -90,7 +90,7 @@ if [[ "$PURGE" -eq 1 ]]; then
   # it and leave nginx unable to reload, apps unable to start and DNS and
   # mail dead. Backups stay too, with the key needed to read them.
   echo "purging panel state"
-  rm -rf /var/lib/vps-panel /var/log/vps-panel
+  rm -rf /var/lib/vps-panel /var/log/vps-panel /var/cache/vps-panel-backup-copy
   # The plain-SQL dumps a backup takes before restic picks them up. They used
   # to go with /var/lib/vps-panel; the encrypted copies stay in the repository.
   rm -rf /var/backups/vps-panel-db-dumps
@@ -106,6 +106,7 @@ if [[ "$PURGE" -eq 1 ]]; then
   cat <<'EOF'
 kept (still in use by nginx, apps, DNS and mail, or needed for restores):
   /etc/vps-panel/certs, /etc/vps-panel/apps, /etc/vps-panel/backup.key
+  /etc/vps-panel/backup-offsite.json (keys of the backup copy outside the server, if you set one up)
   /var/backups/vps-panel (restic repository)
   MariaDB databases pdns and mail; site vhosts; vps-app-* units
   /etc/ssh/sshd_config.d/00-vps-panel.conf (your SSH settings)
