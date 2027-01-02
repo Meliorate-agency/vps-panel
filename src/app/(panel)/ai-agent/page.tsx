@@ -29,6 +29,8 @@ import { requireSession } from "@/lib/auth";
 export const metadata = { title: "MCP" };
 export const dynamic = "force-dynamic";
 
+const LIST_TOOLS = ["apps.add_command", "apps.remove_command"];
+
 type PreviewTool = Omit<Tool, "call">;
 
 export default async function AiAgentPage() {
@@ -54,6 +56,12 @@ export default async function AiAgentPage() {
   }));
   const mcpKeys = listMcpKeys();
   const commands = listMcpCommands();
+  const listEditors = mcpKeys
+    .filter(
+      (k) =>
+        k.scope === "full" && LIST_TOOLS.some((t) => !k.disabledTools.includes(t)),
+    )
+    .map((k) => k.name);
   const totalTools = groups.reduce((acc, g) => acc + g.tools.length, 0);
   const readOnlyTools = groups.reduce((acc, g) => acc + g.tools.filter((t) => t.readOnly).length, 0);
 
@@ -128,6 +136,20 @@ export default async function AiAgentPage() {
                   run as the apps user, never as root, and get the app&apos;s own variables. To stop one key from running any, turn
                   off <span className={styles.code}>apps.run_command</span> for it under Keys.
                 </p>
+                {mcpKeys.length > 0 && (
+                  <p className={styles.muted} style={{ marginTop: 8, overflowWrap: "anywhere" }}>
+                    {listEditors.length > 0 ? (
+                      <>
+                        Keys that can also change the list over MCP: <strong>{listEditors.join(", ")}</strong>. To
+                        stop one, turn off <span className={styles.code}>apps.add_command</span>{" "}
+                        and <span className={styles.code}>apps.remove_command</span> for it
+                        under <a href="#mcp-keys">Keys</a>.
+                      </>
+                    ) : (
+                      "No key can change the list over MCP."
+                    )}
+                  </p>
+                )}
                 <McpCommandsForm
                   limited={commandsLimited()}
                   commands={commands}
@@ -154,8 +176,8 @@ export default async function AiAgentPage() {
                   them turned off under Keys. A read-only key sees at most the {readOnlyTools} tools
                   that list and check status. A full-access key can also get the rest: deploy,
                   rebuild, start, stop and restart apps, run commands (see Commands), edit app env files, open and close firewall
-                  ports, change DNS records and mailbox passwords. No tool deletes anything or
-                  touches SSH keys. Treat a full-access key like a root password.
+                  ports, change DNS records and mailbox passwords. Apart from taking a command off the
+                  approved list, no tool deletes anything or touches SSH keys. Treat a full-access key like a root password.
                 </div>
                 <ToolPreview groups={groups} />
               </div>

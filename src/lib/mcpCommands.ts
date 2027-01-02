@@ -62,6 +62,35 @@ export function appsRunningBeforeRestart(command: string): string[] {
   return rows.map((r) => r.name);
 }
 
+export function commandInUse(command: string): string | null {
+  const apps = appsRunningBeforeRestart(command);
+  if (apps.length === 0) return null;
+  return `"${command}" runs before the restart of ${apps.join(", ")}: choose another command on the app's page first`;
+}
+
+export type ListChange = { ok: true; command: string; changed: boolean } | { ok: false; error: string };
+
+export function addCommand(requested: string): ListChange {
+  const command = normalizeCommand(requested);
+  const problem = checkCommand(command);
+  if (problem) return { ok: false, error: problem };
+  const commands = listMcpCommands();
+  if (commands.includes(command)) return { ok: true, command, changed: false };
+  if (commands.length >= MAX_COMMANDS) return { ok: false, error: `at most ${MAX_COMMANDS} commands` };
+  saveMcpCommands([...commands, command]);
+  return { ok: true, command, changed: true };
+}
+
+export function removeCommand(requested: string): ListChange {
+  const command = normalizeCommand(requested);
+  const commands = listMcpCommands();
+  if (!commands.includes(command)) return { ok: true, command, changed: false };
+  const used = commandInUse(command);
+  if (used) return { ok: false, error: used };
+  saveMcpCommands(commands.filter((c) => c !== command));
+  return { ok: true, command, changed: true };
+}
+
 export function commandsLimited(): boolean {
   return getSetting(LIMIT_KEY, "") !== NO_LIMIT;
 }
@@ -85,7 +114,7 @@ function approvedCommand(command: string): string {
   if (approved.includes(wanted)) return wanted;
   throw new Error(
     approved.length === 0
-      ? "no commands are approved: an admin adds them on the panel's MCP page, Commands tab"
-      : `not an approved command. Approved: ${approved.join(" | ")}. An admin can add more on the panel's MCP page, Commands tab`,
+      ? "no commands are approved: add one with apps.add_command if this key has it, or on the panel's MCP page, Commands tab"
+      : `not an approved command. Approved: ${approved.join(" | ")}. Add one with apps.add_command if this key has it, or on the panel's MCP page, Commands tab`,
   );
 }

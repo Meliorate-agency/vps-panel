@@ -9,6 +9,7 @@ The commands AI agents may run with `apps.run_command`: one list for every Node 
 - No saved value means `DEFAULT_COMMANDS`; a saved empty list means nothing is allowed. An unreadable value also allows nothing, never the defaults.
 - `checkCommand` returns what is wrong with a command, or null. It mirrors `parse_command` in `agent/src/handlers/app_command.rs`: change both together. Entries that no longer pass are left out when the list is read.
 - `commandsLimited` / `setCommandsLimited`: the mode, settings key `mcp.commands_limit`. Only the exact value `off` means no limit; a missing or unknown value is limited.
+- `addCommand` / `removeCommand`: the one place that checks and saves a change, used by the Commands tab's actions and by `apps.add_command` / `apps.remove_command`. `changed: false` means the list was already so. `commandInUse` refuses to take away a command an app runs before its restart.
 - `allowedCommand` is what `apps.run_command` calls: `approvedCommand` while limited, else the command as given with `shell: true`. The list also decides which commands an app may run before its restart, in both modes.
 - `approvedCommand` is the gate while limited: the requested command, with repeated spaces collapsed, must equal an entry. No prefixes, wildcards or extra arguments. Its error lists what is approved, so an agent can correct itself.
 - `appsRunningBeforeRestart`: the apps that run this command before the restart of an update (`apps.pre_restart_command`).
