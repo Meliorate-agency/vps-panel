@@ -199,7 +199,7 @@ out of the read-only set are in SECURITY.md ("MCP server"). What the code adds:
   `destructiveHint` only for a non-read-only tool in `DESTRUCTIVE_TOOLS`; `idempotentHint` for read-only
   tools and `IDEMPOTENT_TOOLS`; `openWorldHint` from `OPEN_WORLD_TOOLS`. A read token sees and calls
   only read-only tools.
-- **Never on MCP**, on purpose: creating a cron job (it runs as root, so it is remote code execution;
+- **Never on MCP**, on purpose: switching AI commands to No limit, creating a cron job (it runs as root, so it is remote code execution;
   `src/lib/mcp/tools/cron.ts`), a backup run with custom `paths`, how many backups are kept, the copy
   outside the server and the backup password (`src/lib/mcp/tools/backups.ts`), SSH
   key and config writes (`src/lib/mcp/tools/ssh.ts`) and restarting or stopping system services

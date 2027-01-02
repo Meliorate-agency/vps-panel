@@ -3,7 +3,14 @@ import { agent, AgentError, type CreateApp, type DockerSpec } from "@/lib/agent"
 import { applyAppRouting } from "@/lib/appRouting";
 import { recordAppDeploy, recordedApp, slotConflict } from "@/lib/appRows";
 import { writeAudit } from "@/lib/audit";
-import { allowedCommand, commandsLimited, listMcpCommands } from "@/lib/mcpCommands";
+import {
+  addCommand,
+  allowedCommand,
+  commandsLimited,
+  listMcpCommands,
+  removeCommand,
+  type ListChange,
+} from "@/lib/mcpCommands";
 import { checkAgentEnvKey, checkAgentEnvValue, checkReplaceEnvKey } from "@/lib/agentEnv";
 import {
   optionalBoolean,
@@ -360,7 +367,7 @@ export const TOOLS: Tool[] = [
     page: "Apps",
     name: "apps.list_commands",
     description:
-      "What apps.run_command may run, the same for every Node app; an admin sets it on the panel's MCP page (Commands tab). Returns { limited, commands }: with limited true (the default) only the entries of commands may run, e.g. 'npm run db:migrate'; with limited false any command may run and commands is empty.",
+      "What apps.run_command may run, the same for every Node app; change the list with apps.add_command and apps.remove_command, or on the panel's MCP page (Commands tab). Returns { limited, commands }: with limited true (the default) only the entries of commands may run, e.g. 'npm run db:migrate'; with limited false any command may run and commands is empty. Only an admin in the panel can change limited.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     call: async () => {
       const limited = commandsLimited();
@@ -395,6 +402,38 @@ export const TOOLS: Tool[] = [
         audit("error", `${JSON.stringify(requested.slice(0, 200))}: ${e instanceof Error ? e.message : String(e)}`);
         throw e;
       }
+    },
+  },
+  {
+    page: "Apps",
+    name: "apps.add_command",
+    description:
+      "Add ONE command to the approved list apps.run_command runs from, e.g. 'npm run db:seed'. The list is shared by every Node app on this server, so add only what the user asked for or the task needs. One plain command of at most 200 characters: letters, digits, spaces and _ @ : . / = , + % - only, starting with a program name; no shell syntax (&&, |, ;, quotes, $VAR) and no VAR=value in front. At most 50 commands. Nothing is run. Returns { command, added, commands }: added is false when it was already there, commands is the list after the change.",
+    inputSchema: {
+      type: "object",
+      properties: { command: { type: "string", description: "The command exactly as it will be run, e.g. 'npm run db:seed'." } },
+      required: ["command"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const r = changeCommands("added", requireString(args, "command"), addCommand);
+      return { command: r.command, added: r.changed, commands: listMcpCommands() };
+    },
+  },
+  {
+    page: "Apps",
+    name: "apps.remove_command",
+    description:
+      "Take ONE command off the approved list, so apps.run_command refuses it while the list applies. Refused while an app is set to run it before its restart. To change a command, add the new one and remove the old one. Returns { command, removed, commands }: removed is false when it was not on the list, commands is the list after the change.",
+    inputSchema: {
+      type: "object",
+      properties: { command: { type: "string", description: "A command exactly as on the list." } },
+      required: ["command"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const r = changeCommands("removed", requireString(args, "command"), removeCommand);
+      return { command: r.command, removed: r.changed, commands: listMcpCommands() };
     },
   },
   {
@@ -461,6 +500,28 @@ export const TOOLS: Tool[] = [
       envWrite(args, "apps.replace_env", checkReplaceEnvKey, (n, k, v) => agent.apps.replaceAgentEnv(n, k, v)),
   },
 ];
+
+function changeCommands(done: "added" | "removed", requested: string, change: (command: string) => ListChange) {
+  const r = change(requested);
+  if (!r.ok) {
+    writeAudit({
+      actorId: null,
+      action: "mcp.commands.update",
+      result: "error",
+      message: `via=mcp; not ${done}: ${JSON.stringify(requested.slice(0, 200))}: ${r.error}`,
+    });
+    throw new Error(r.error);
+  }
+  if (r.changed) {
+    writeAudit({
+      actorId: null,
+      action: "mcp.commands.update",
+      result: "ok",
+      message: `via=mcp; ${done} ${JSON.stringify(r.command)}`,
+    });
+  }
+  return r;
+}
 
 async function envWrite(
   args: Record<string, unknown>,

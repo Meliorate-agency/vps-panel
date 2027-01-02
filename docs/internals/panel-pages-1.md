@@ -123,7 +123,7 @@ The `/ai-agent` page (title "MCP").
 - `await requireSession()` is checked here, not only in the `(panel)` layout: a client-side navigation renders the page without re-running the layout.
 - The token is stored only as a hash, so the config snippet carries a placeholder: `token` is `"<YOUR_MCP_TOKEN>"` when `getMcpTokenInfo()` resolves, else `null`.
 - The endpoint is `${scheme}://${host}/api/mcp`, with `host` = the server's domain, else its IP, else `<panel-host>`, and `scheme` `https` when `config.cookieSecure`.
-- Four tabs through `SettingsTabs`: Connection (`ConnectionInfo`), Keys (`McpKeysForm`, anchors `#mcp-keys` and the old `#mcp-token`), Commands (`McpCommandsForm`, anchor `#mcp-commands`) and Tools (`ToolPreview`). `keyGroups` is the tool list reduced to name, description and `readOnly` for `McpKeysForm`; `mcpKeys` is key metadata only (tokens are stored as hashes).
+- Four tabs through `SettingsTabs`: Connection (`ConnectionInfo`), Keys (`McpKeysForm`, anchors `#mcp-keys` and the old `#mcp-token`), Commands (`McpCommandsForm`, anchor `#mcp-commands`, with the names of the keys that can change the list over MCP: full access and at least one of `LIST_TOOLS` on) and Tools (`ToolPreview`). `keyGroups` is the tool list reduced to name, description and `readOnly` for `McpKeysForm`; `mcpKeys` is key metadata only (tokens are stored as hashes).
 
 ## `src/app/(panel)/apps/AppFolderSection.module.css`
 

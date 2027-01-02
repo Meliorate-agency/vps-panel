@@ -804,7 +804,7 @@ Looks up a tool by its dotted JSON-RPC name. Returns null when missing; the rout
 
 ## `src/lib/mcp/tools/apps.ts`
 
-The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.update_queue`, `apps.update_queue_status`, `apps.update_queue_stop`, `apps.list_commands`, `apps.run_command`, `apps.list_env_names`, `apps.add_env`, `apps.replace_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env values over MCP are write-only by design: nothing returns a value, nothing deletes a variable or `.env` file, and `apps.list_env_names` gives names only (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
+The MCP tools of the Apps page: `apps.list`, `apps.get`, `apps.git_status`, `apps.source_state`, `apps.create`, `apps.start`, `apps.stop`, `apps.restart`, `apps.set_domain`, `apps.update`, `apps.update_queue`, `apps.update_queue_status`, `apps.update_queue_stop`, `apps.list_commands`, `apps.run_command`, `apps.add_command`, `apps.remove_command`, `apps.list_env_names`, `apps.add_env`, `apps.replace_env`. Each is a thin adapter over `agent.apps.*`; the behaviour each one has for the AI client is spelled out in its `description` string in the code. Env values over MCP are write-only by design: nothing returns a value, nothing deletes a variable or `.env` file, and `apps.list_env_names` gives names only (`apps.getEnv`, `patchEnv`, `listEnvFiles`, `saveEnvFile` stay panel-only). History: `apps.patch_env`, `apps.list_env_files` and `apps.save_env_file` used to be tools and let an agent read every secret and overwrite any variable.
 
 ### `APPS_BASE_DIR`
 
@@ -826,6 +826,10 @@ The ordered app update queue over MCP, the same queue as Update all and Update s
 ### `apps.list_commands`, `apps.run_command` `call`
 
 `apps.list_commands` returns `{ limited, commands }` (read-only); `commands` is empty when there is no limit. `apps.run_command` passes the command through `allowedCommand` (`src/lib/mcpCommands.ts`), then `agent.apps.runCommand`, and returns `{ task_id }`. It writes its own audit row (`apps.run_command`, target the app, the command and task id, or the refused text). In `DESTRUCTIVE_TOOLS` and `OPEN_WORLD_TOOLS`.
+
+### `apps.add_command`, `apps.remove_command` `call`
+
+Change the approved list through `addCommand` / `removeCommand` (`src/lib/mcpCommands.ts`) and return the list after the change, in both modes. `changeCommands` writes an `mcp.commands.update` audit row with no actor and `via=mcp` for a change or a refusal, none when nothing changed; the route's `mcp.call` row next to it names the key. There is no MCP tool for the Limited / No limit mode, on purpose. Both are idempotent; only the removal is in `DESTRUCTIVE_TOOLS`.
 
 ### `apps.list_env_names` `call`
 

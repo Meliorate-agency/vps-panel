@@ -69,6 +69,7 @@ const DESTRUCTIVE_TOOLS = new Set([
   "apps.update",
   "apps.update_queue",
   "apps.replace_env",
+  "apps.remove_command",
   "apps.run_command",
   "apps.set_domain",
   "backups.set_schedule",
@@ -84,6 +85,8 @@ const DESTRUCTIVE_TOOLS = new Set([
 ]);
 
 const IDEMPOTENT_TOOLS = new Set([
+  "apps.add_command",
+  "apps.remove_command",
   "apps.start",
   "apps.stop",
   "apps.update_queue_stop",
